@@ -97,6 +97,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   dead `Copy` of the raw K projection), and collapses Llama4's
   `Rope → QkNorm → WriteKv` chain into one kernel; fused writes stay
   bit-identical to the unfused paths.
+- **Vulkan tuning parameter `attn_decode.short_pipeline`** (`off`, `hd128`,
+  `hd256` or `all`; default `off`, `hd128` for discrete Intel Xe1 under Mesa
+  ANV, measured on an Arc A750): the decode attention of those head dims keeps
+  half as many keys in registers at a time, for GPUs whose threads spill inside
+  the full loop. Bit-identical to the default builds. On that card, Qwen3-0.6B
+  decodes at 80.10 instead of 59.64 t/s at depth 16384.
 - **Vulkan EXL3 multi-row GEMV (`exl3_mmv_mrow_w{1,2,4}` for `m = 2..=8`)**:
   added `-DMROW` to `exl3_mmv.comp` so small multi-row EXL3 projections
   (`2..=8` rows) decode each trellis tile once per `(kt, strip)` and multiply
