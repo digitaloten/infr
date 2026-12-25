@@ -231,6 +231,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Faster, more accurate prompts on discrete Intel Arc Xe1 (DG2) cards under
+  Mesa ANV**: on an Arc A750, prefill runs 1.01 to 1.99 times faster in every
+  measured cell, and int8 prompts pass the 8,192-token deep-context accuracy
+  check that the previous default failed.
 - **Vulkan fused Q8 activation quantization on remaining producers**:
   `mul_sigmoid_q8`, `gelu_mul_q8`, `head_gate_q8`, `shortconv_q8` /
   `shortconv_par_q8`, and MoE `small_m` multi-row `Q4_K` SiLU/GELU outputs

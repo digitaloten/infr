@@ -13,14 +13,17 @@ and passed with 0 UNEXPECTED. The ceiling is deliberate (it keeps vocab-sized
 heads off the int8 multi-row GEMV), not a device row, so every device in the
 bucket mixes. The MX550 entry holds its whole bucket. The Xe1 entry holds
 integrated parts only: its set also names two-code int8, which comes from
-`gemm.mmq_lo`, and a row turns that on for an integrated Xe1 only. Not run on
-the MX550 with the ceiling lifted. The
+`gemm.mmq_lo`; rows turn that on for integrated Xe1
+(`intel-xe-lp-anv-integrated-mmq-lo`) and for the 16 formats on discrete Xe1
+(`intel-xe1-discrete-gemm-mmq-lo`). The
 `ernie-0.3b-q4-gpu-ub32-int8-prefill-mixed-xe1` and `-mx550` entries in
 `crates/infr-llama/src/tolerance/known_defects/defects.rs` hold the cells until
-this is decided.
+this is decided. Not run on the MX550 with the ceiling lifted.
 
-**Not run:** a discrete Arc. The ceiling is the same there, so its tail mixes
-too, but it has no entry: the first run on one records its own set.
+**Not run on a discrete Arc:** the ceiling is the same there, and with
+`intel-xe1-discrete-gemm-mmq-lo` active the ERNIE `gpu-ub32` tail is expected to
+mix on the A750 too; the known-defect entry covers integrated parts only, so
+the first A750 gate is expected to report that mixed line.
 
 **Decision it waits on:**
 

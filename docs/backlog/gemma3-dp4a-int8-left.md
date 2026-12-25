@@ -31,6 +31,11 @@ they keep the speed. What is left:
   `infr tune check --dev <Intel iGPU> unsloth/ERNIE-4.5-21B-A3B-PT-GGUF:Q4_K_M`
   on an Intel Xe1 machine with enough memory, or on a smaller MoE once one is
   supported.
+- **Discrete Xe1 (Arc A750) turns `gemm.mmq_lo` on for 16 formats**
+  (`intel-xe1-discrete-gemm-mmq-lo`, 2026-12-26) but leaves Q2_0 and PQ2_0 on
+  one code because their accuracy there is unmeasured:
+  `gpu_seam_tolerance_bonsai2` and `gpu_seam_tolerance_bonsai2_pq2_0` with
+  `gemm.mmq_lo=false` have not been run on the A750. This is open.
 - **The one-code investigation on the Raptor Lake-U iGPU, and llama.cpp's KLD
   there:** recorded in `docs/testing/gpu-tolerance.md`, "gemma-3 on the
   non-coopmat dp4a tier".

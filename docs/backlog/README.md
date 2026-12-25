@@ -116,7 +116,7 @@ the change that closes it; `git log` is the history. Rules: `AGENTS.md`,
 - [Confirm `ernie-21b-moe` tolerance gate on RX 9060 XT after VRAM settle](tolerance-gate-vram-settle.md)
 - [Kernels that add across lanes at a width the driver picks](unpinned-subgroup-width.md)
 - [Three CPU-vs-Vulkan tests still pass or fail on a whole-vocab logit cosine](vocab-cosine-tests.md)
-- [On the Xe1 the 8-row Q4_K verify kernel is compiled at another subgroup width than decode](xe1-verify-subgroup-width.md)
+- [On the Xe1 a `native_mmv_mrow` pin fixes the 8-row verify mismatch and over-pins the `_m16` rows](xe1-verify-subgroup-width.md)
 
 ## Vulkan kernels and performance
 
@@ -343,6 +343,7 @@ the change that closes it; `git log` is the history. Rules: `AGENTS.md`,
 - [Head-128 models without a window can hold more split-K scratch than the reserve charges](head128-no-window-reserve-gaps.md)
 - [Model downloads: what is unmeasured and untested](hub-download-left.md)
 - [`infr tune check`: untested on Windows, and plan 10 section 3.5 naming](hub-file-name-without-fetch.md)
+- [On i915 without CAP_PERFMON the live VRAM budget ignores other processes](i915-budget-blind-to-other-processes.md)
 - [Never run: the cache tripwire on NFS, cgroup headroom in a container](kernel-cache-and-cgroup-unverified.md)
 - [What the KV estimate still misses](kv-estimate-left.md)
 - [One KV buffer of placement granularity, unmeasured on large-buffer devices](kv-granularity-cost.md)
@@ -361,6 +362,7 @@ the change that closes it; `git log` is the history. Rules: `AGENTS.md`,
 - [A run started right after another paged its experts](paged-experts-slow-start.md)
 - [Paged MoE decode: no queue drain per layer, and replay](paged-moe-decode-without-drains.md)
 - [The paged and streamed ring prices are routed; the paged load is unmeasured](paged-ring-heap-charge.md)
+- [A pager arena can exceed `maxBufferSize`](pager-arena-over-max-buffer.md)
 - [Pager survey leftovers: MoE touch costs, test-only GPU pager surface, MoE DRAM policy](pager-survey-leftovers.md)
 - [The slot-indexed pager was only run on the RX 7900 XTX](pager-unverified-devices.md)
 - [Paging optimizations found by review, measured but not built](paging-optimizations.md)

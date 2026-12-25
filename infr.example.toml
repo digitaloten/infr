@@ -475,7 +475,9 @@ replay = true # false records no decode replay tape
 # int8 codes per activation (`-DACT_LO`). Unqualified ("gemm.mmq_lo") sets all 18
 # MMQ_DTYPES formats. Default: false everywhere (integrated Intel Xe1 under Mesa
 # ANV sets true via intel-xe-lp-anv-integrated-mmq-lo and disables @q2_0/@pq2_0
-# via intel-xe-lp-anv-integrated-mmq-lo-q2-off).
+# via intel-xe-lp-anv-integrated-mmq-lo-q2-off; discrete Intel Xe1 under Mesa ANV
+# sets the 16 other formats true via intel-xe1-discrete-gemm-mmq-lo and leaves
+# @q2_0/@pq2_0 false, unmeasured there).
 # "gemm.mmq_lo@q2_0" = false
 # fp32 quantized-weight prefill GEMM (gemm.kq_fma) grid fill, in workgroups per
 # compute unit: the wide BN=128 tile's floor and the split-K aim. Defaults: 1, 8.

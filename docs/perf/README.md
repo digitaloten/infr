@@ -86,6 +86,7 @@ moved a number (AGENTS.md, "Keep the docs up to date"). The owners:
 | `rx9060xt-radv.md`                    | `linux-9060xt-infr`                  |
 | `rx9060xt-amdwin.md`, `rdna4-amdwin/` | `windows-9060xt-infr`                |
 | `mx550.md`, `xe1-anv.md`              | `office-infr`                        |
+| `arc-a750-anv.md`                     | the Arc A750 box                     |
 
 **File name.** `<gpu>-<driver>.md` (`rx7900xtx-radv.md`, `xe1-anv.md`) for a
 discrete card or an integrated GPU that exists on one machine. The Raphael iGPU

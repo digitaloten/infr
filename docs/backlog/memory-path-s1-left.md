@@ -19,8 +19,10 @@ coherence and `Readback` changes (plan 25, "S1, as built").
   the RX 7900 XTX and the Raphael iGPU is coherent, so the refusal
   (`check_host_mappable`) and the staging fallback for a mapped device-local
   buffer (`VkBuffer::mapped_ptr`) are covered by unit tests on the flag rule
-  only. Flush and invalidate were not built: refusing is the rule until a device
-  that needs them is reported.
+  only. Atom-aligned `vkFlushMappedMemoryRanges`/`vkInvalidateMappedMemoryRanges`
+  now exist for direct weight uploads (`memory.upload = auto | direct`, plan 25;
+  `non_coherent_atom_size` and `flush_if_non_coherent`), but no non-coherent
+  device has run them.
 - **The CPU/Metal denoise `logits_buf` move to `Readback` (`runner/denoise.rs`,
   `DenoiseCache`) has no test.** `buffers_only_the_host_reads_are_readback`
   covers the verify, decode-tap and prefill moves, not the diffusion denoise

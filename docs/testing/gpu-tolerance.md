@@ -8168,10 +8168,17 @@ scales, so they do not explain Intel's larger figures.
 Built from the simulation above, as the Vulkan tuning parameter
 `gemm.mmq_lo@<format>` (off by default for all 18 `MMQ_DTYPES`; unqualified
 `INFR_TUNE=gemm.mmq_lo=true` or `--set kernels.vulkan.tune.gemm.mmq_lo=true`
-turns it on for every format; the class row `intel-xe-lp-anv-integrated-mmq-lo`
-turns it on for integrated Intel Xe1 under Mesa ANV, where one code was measured
-outside the bounds for gemma-3, while `intel-xe-lp-anv-integrated-mmq-lo-q2-off`
-disables `@q2_0` and `@pq2_0` there). `quant_q8`'s `-DLO` build rounds a block's
+turns it on for every format; the class rows `intel-xe-lp-anv-integrated-mmq-lo`
+for integrated and `intel-xe1-discrete-gemm-mmq-lo` for discrete Intel Xe1 under
+Mesa ANV turn it on, where one code was measured outside the bounds for
+gemma-3; `intel-xe-lp-anv-integrated-mmq-lo-q2-off` disables `@q2_0` and
+`@pq2_0` on the integrated class, and the discrete row sets both false since
+they are unmeasured there). On the Arc A750 (a release build of `34db48ed`,
+Vulkan0, 2026-12-25) the three rows together put gemma-3's Int8 prompt 1
+prefill at KL worst `2.969996e-4` and mean `1.366920e-5` (limits `0.52` and
+`0.027`) with no bound failure; without `gemm.mmq_lo` the run was stopped in
+prompt 1 before a verdict and its numbers were `6.601364e-1` and `7.538498e-2`.
+`quant_q8`'s `-DLO` build rounds a block's
 scale `amax/127` up to a value f16 holds (`dact`; a subnormal one up to its own
 grid; past f16's largest finite value it keeps the plain build's rounding, so
 65504 below 65520 and inf from there), rounds the first code against it, adds a
