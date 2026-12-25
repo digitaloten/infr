@@ -26,6 +26,7 @@ mod exec;
 mod exl3_linear;
 mod linear_route;
 mod lower;
+mod paged_handoff;
 mod paged_moe;
 mod paged_stream;
 mod replay;
@@ -33,6 +34,7 @@ mod replay;
 #[path = "adapter/adapter_tests.rs"]
 mod tests;
 
+use crate::telemetry::PagedHandoffEvent;
 use choose::*;
 pub use choose::{
     ATTN_MAX_CHUNKS, ATTN_MROWS_CHUNK, ATTN_PARTIAL_MAX_CHUNK, ATTN_SPLIT, mrow_int8_prefill_dtypes,
@@ -50,6 +52,7 @@ use lower::attention_mla::{MLA_MAX_KEY_LEN, MLA_MAX_KV_LORA_RANK};
 use lower::norm_rope::QK_NORM_ROPE_MAX_HD;
 #[cfg(test)]
 use lower::recurrent::{DN_MAX_KD, DN_PREP_KSTEP};
+use paged_handoff::*;
 use paged_moe::*;
 use paged_stream::*;
 use replay::*;
@@ -420,10 +423,11 @@ fn precision_begin(
     graph: &Graph,
     op_idx: usize,
     op: &Op,
-    fused_kv_write: &HashMap<usize, (TensorId, usize)>,
+    fused_kv_write: &HashMap<usize, infr_core::fusion::KvWrite>,
 ) {
-    if fused_kv_write.contains_key(&op_idx) {
-        be_.precision_begin(graph, op_idx + 1, &graph.ops[op_idx + 1]);
+    if let Some(kv) = fused_kv_write.get(&op_idx) {
+        let writer = kv.write_op(op_idx);
+        be_.precision_begin(graph, writer, &graph.ops[writer]);
     } else {
         be_.precision_begin(graph, op_idx, op);
     }
@@ -625,11 +629,23 @@ fn fusion_cfg(be_: &VulkanBackend) -> infr_core::fusion::FusionCfg<'static> {
                 &LINEAR_ADD_WEIGHT_OK_NO_F16
             },
             // `INFR_FUSE_ADD` (config `kernels.vulkan.fuse_add`): off, the fold is
-            // off.
+            // off. Prefill `m > 1` pairs fuse where the selected route has a residual epilogue
+            // (multi-row GEMVs and the dense mmq / fma prefill GEMMs); a route without one
+            // keeps the pair unfused in the lowering.
             enabled: be_.cfg().kernels.vulkan.fuse_add,
-            allow_prefill: false,
+            allow_prefill: true,
         }),
-        kv_write: true,
+        kv_write: Some(infr_core::fusion::KvWriteMode::Full),
+        add_rms_norm: true,
+        moe_add: true,
+        shared_expert_add: true,
+        rmsnorm_act_quant: true,
+        mla_indexer: infr_core::fusion::MlaIndexerFolds {
+            mla_kv: true,
+            indexer_kv: true,
+            rope_gain: true,
+            indexer_mask: true,
+        },
     }
 }
 
@@ -720,16 +736,100 @@ impl MmvMemo {
     }
 }
 
+/// Residual addition absorbed into a producer's epilogue (`dst = residual + value`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::adapter) struct FusedMoeAdd {
+    pub(in crate::adapter) residual: TensorId,
+    /// The absorbed `Add`'s final output tensor.
+    pub(in crate::adapter) dst: TensorId,
+    /// `true` when the MoE output was operand `a` (`val + residual`); `false` when it was operand
+    /// `b` (`residual + val`). Preserves the `Op::Add` operand order in the epilogue.
+    pub(in crate::adapter) dst_is_a: bool,
+}
+
+/// Build a [`FusedMoeAdd`] map from a shared plan's `(residual, dst)` entries and operand order.
+fn fused_add_map(
+    entries: &HashMap<usize, (TensorId, TensorId)>,
+    dst_is_a: &std::collections::HashSet<usize>,
+) -> HashMap<usize, FusedMoeAdd> {
+    entries
+        .iter()
+        .map(|(&i, &(residual, dst))| {
+            (
+                i,
+                FusedMoeAdd {
+                    residual,
+                    dst,
+                    dst_is_a: dst_is_a.contains(&i),
+                },
+            )
+        })
+        .collect()
+}
+
+/// Build the adapter's [`FusedMoeAdd`] map from the shared plan's `moe_add` fields.
+pub(in crate::adapter) fn fused_moe_add_map(
+    plan: &infr_core::fusion::FusionPlan,
+) -> HashMap<usize, FusedMoeAdd> {
+    fused_add_map(&plan.moe_add, &plan.moe_add_dst_is_a)
+}
+
+/// Build the adapter's [`FusedMoeAdd`] map from the shared plan's `shared_expert_add` fields.
+pub(in crate::adapter) fn fused_shared_expert_add_map(
+    plan: &infr_core::fusion::FusionPlan,
+) -> HashMap<usize, FusedMoeAdd> {
+    fused_add_map(&plan.shared_expert_add, &plan.shared_expert_add_dst_is_a)
+}
+
+/// Whether `op_idx` is the absorbing op of a planned pair, and whether the first op's output
+/// stays live as a written output of the fused unit (`Add + RmsNorm` keeps the residual output).
+pub(in crate::adapter) fn op_tap_folded(
+    op_idx: usize,
+    fused_kv_write: &HashMap<usize, infr_core::fusion::KvWrite>,
+    fused_add: &HashMap<usize, (TensorId, TensorId)>,
+    fused_add_rms_norm: &HashMap<usize, usize>,
+    fused_rmsnorm_act_quant: &HashMap<usize, usize>,
+    fused_moe_add: &HashMap<usize, FusedMoeAdd>,
+    fused_shared_expert_add: &HashMap<usize, FusedMoeAdd>,
+) -> Option<bool> {
+    if fused_add_rms_norm.contains_key(&op_idx) || fused_rmsnorm_act_quant.contains_key(&op_idx) {
+        Some(true)
+    } else if fused_kv_write.contains_key(&op_idx)
+        || fused_add.contains_key(&op_idx)
+        || fused_moe_add.contains_key(&op_idx)
+        || fused_shared_expert_add.contains_key(&op_idx)
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// What one `lower_op` call works on besides the op itself: the arms share it.
 struct LowerCtx<'a, 'r> {
     be_: &'a VulkanBackend,
     graph: &'a Graph,
+    /// Precomputed EXL3 rotation folds for this forward/recording.
+    folds: &'a exl3_linear::Exl3Folds,
     op_idx: usize,
     rec: &'a Recorder<'r>,
     scratch: &'a [Option<Box<dyn Buffer>>],
     bindings: &'a Bindings<'a>,
-    fused_kv_write: &'a HashMap<usize, (TensorId, usize)>,
+    fused_kv_write: &'a HashMap<usize, infr_core::fusion::KvWrite>,
     fused_add: &'a HashMap<usize, (TensorId, TensorId)>,
+    /// `Add` op indices fused with their following `RmsNorm` (`Op::Add + Op::RmsNorm`).
+    fused_add_rms_norm: &'a HashMap<usize, usize>,
+    /// `RmsNorm` op indices fused with their following in-place `ActQuant`.
+    fused_rmsnorm_act_quant: &'a HashMap<usize, usize>,
+    /// `MoeFfn` op indices fused with their following residual `Add`.
+    fused_moe_add: &'a HashMap<usize, FusedMoeAdd>,
+    /// `MoeSharedExpertAdd` op indices fused with their following residual `Add`.
+    fused_shared_expert_add: &'a HashMap<usize, FusedMoeAdd>,
+    /// Fused DeepSeek MLA/indexer chains (see [`infr_core::fusion::MlaIndexerFolds`]).
+    fused_mla_kv: &'a HashMap<usize, infr_core::fusion::MlaKvNormRope>,
+    fused_indexer_kv: &'a HashMap<usize, infr_core::fusion::IndexerKvWrite>,
+    fused_rope_gain: &'a HashMap<usize, usize>,
+    fused_indexer_mask: &'a HashMap<usize, usize>,
     mode: &'a RopeMode<'a>,
     /// The forward's live depth, for a ladder-valued `attn_split.decode_gqa_heads` on the replay
     /// lowering (`RopeMode::Dynamic`); the static attention arm reads its own from the op.
@@ -769,8 +869,9 @@ struct LowerCtx<'a, 'r> {
     /// (`DensePagerSession::stage`, which argues why a hit needs none) — the SAME barrier covers
     /// the prefill dispatch. Every other op — and every non-streamed model — passes `None` (zero
     /// change). Only the `Op::Linear` arm reads it; the seam's placement admits only
-    /// `linear::dense_stream_supported` dtypes, and a streamed weight never takes the
-    /// fused-residual peephole (filtered by `unfuse_streamed_adds` before the loop, on both paths).
+    /// `linear::dense_stream_supported` dtypes, streamed or resident — a streamed weight's fused
+    /// Linear+Add reads its slot's arena address through the same `_at` residual recorders, and a
+    /// weight without a device address at all is refused.
     /// An F16/F32 weight runs `float_linear` — the resident float dispatch — at the slot address.
     wsub: Option<u64>,
     /// Resident replacements for promoted paged expert banks, or `None` (see `resolve`).
@@ -810,10 +911,13 @@ fn lower_op(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
         *cx.mmv_memo = Some(memo);
     }
     match op {
+        Op::Add { .. } if cx.fused_add_rms_norm.contains_key(&cx.op_idx) => {
+            lower::norm_rope::add_rmsnorm(cx, op)
+        }
         Op::Add { .. } => lower::arithmetic::add(cx, op),
         Op::AddBias { .. } => lower::arithmetic::add_bias(cx, op),
         Op::MulVec { .. } => lower::arithmetic::mul_vec(cx, op),
-        Op::Hadamard { .. } => lower::arithmetic::hadamard(cx, op),
+        Op::Hadamard { .. } | Op::HadamardPerm { .. } => lower::arithmetic::hadamard(cx, op),
         Op::Scale { .. } => lower::arithmetic::scale(cx, op),
         Op::Copy { .. } => lower::copy::copy(cx, op),
         Op::CopyStrided { .. } => lower::copy::copy_strided(cx, op),
@@ -844,7 +948,7 @@ fn lower_op(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
         Op::ArgmaxProb { .. } => lower::sample::argmax_prob(cx, op),
         Op::MoeSharedExpertAdd { .. } => lower::moe::moe_shared_expert_add(cx, op),
         Op::MoeRoute { .. } => lower::moe::moe_route(cx, op),
-        Op::MoeFfn { .. } => lower::moe::moe_ffn(cx, op),
+        Op::MoeFfn { .. } => lower::moe::moe_ffn(cx, op, memo_prev),
         Op::Linear { .. } => lower::linear::linear(cx, op, memo_prev),
         Op::AttnTemp { .. } => lower::attention::attn_temp(cx, op),
         Op::WriteKv { .. } => lower::attention::write_kv(cx, op),

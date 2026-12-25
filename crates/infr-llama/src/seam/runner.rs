@@ -24,7 +24,7 @@ use build::BuildCx;
 use decode::{Drive, drive};
 use denoise::{DenoiseCtx, denoise_forward};
 pub(super) use handles::DecodeHandles;
-use handles::{SessionBufs, bind_layer_io, upload_step_i32};
+use handles::{LayerSlice, SessionBufs, bind_layer_io, upload_step_i32};
 use infr_core::WeightSource;
 use infr_core::backend::Backend;
 use infr_core::graph::AttnMask;
@@ -107,6 +107,28 @@ pub fn fuse_gu_decision(combined_gu: bool, g: &Gguf, c: &Config) -> bool {
                 g.tensors().iter().find(|t| t.name == name).map(|t| t.dtype)
             };
             dt("ffn_gate.weight").is_some() && dt("ffn_gate.weight") == dt("ffn_up.weight")
+        })
+}
+
+/// Combined shared-expert gate+up upload decision (one `[2*sff, ne]` weight read by one
+/// `Op::Linear` + `Op::GatedActFused`, instead of two Linears + `Op::GatedAct`). Mirrors
+/// [`fuse_gu_decision`] for the MoE shared expert's `ffn_{gate,up}_shexp.weight`, which
+/// pure-MoE archs (qwen35moe, llama4) carry instead of a dense `ffn_gate.weight`. Requires the
+/// backend's `combined_gu`, `Config::shexp_ff > 0`, and every MoE layer's shared-expert gate and
+/// up to exist in one dtype (each layer's concat is one tensor). Requires at least one MoE layer
+/// so an empty scan cannot pass vacuously.
+pub fn shexp_wgu_decision(combined_gu: bool, g: &Gguf, c: &Config) -> bool {
+    let moe_layers = || (0..c.n_layer).filter(|&l| c.is_moe_layer(l));
+    combined_gu
+        && c.shexp_ff > 0
+        && moe_layers().next().is_some()
+        && moe_layers().all(|l| {
+            let dt = |s: &str| {
+                let name = format!("blk.{l}.{s}");
+                g.tensors().iter().find(|t| t.name == name).map(|t| t.dtype)
+            };
+            let gate = dt("ffn_gate_shexp.weight");
+            gate.is_some() && gate == dt("ffn_up_shexp.weight")
         })
 }
 
@@ -445,6 +467,7 @@ pub fn generate_dense_backend_bound(
     let fuse_gu = stable.fuse_gu;
     let fuse_qkv = stable.fuse_qkv;
     let moe_batched_ok = stable.moe_batched_ok;
+    let shexp_wgu = stable.shexp_wgu;
 
     // qwen35 DeltaNet silu-gated RMSNorm fusion (decode op fusion): QkNorm's per-head
     // rmsnorm write is immediately read-after-write by the z-gate GatedAct — a real barrier on
@@ -453,8 +476,8 @@ pub fn generate_dense_backend_bound(
     // store). `kernels.gated_rmsnorm` off (`INFR_GATED_RMSNORM=0`) forces the split form
     // for A/B (default = fuse).
     let fuse_gated_rmsnorm = caps.gated_rmsnorm && ec.kernels.gated_rmsnorm;
-    // `INFR_DELTA_STRIDED` (an experimental Vulkan decode knob) only where the backend reads the
-    // strided q/k/v it asks for.
+    // `INFR_DELTA_STRIDED` (an experimental knob) only where the backend reads the strided
+    // q/k/v it asks for.
     let delta_strided_ok = ec.kernels.vulkan.delta_strided && be.deltanet_strided();
 
     let HostFeed {
@@ -470,6 +493,10 @@ pub fn generate_dense_backend_bound(
     // every gate (backend support, row alignment, Metal's coupled clamp, the MLA rule), and the
     // placement estimates price through the same ladder, so the cache they reserve is this one.
     let (mut k_fmt, mut v_fmt) = crate::seam::kv_session_fmts(c, ec, be.name())?;
+    let kv_fused_attn_ok =
+        matches!(k_fmt, DType::F16 | DType::Q8_0) && matches!(v_fmt, DType::F16 | DType::Q8_0);
+    let attn_strided_ok = be.attn_strided() && kv_fused_attn_ok;
+    let attn_bias_ok = be.rope_kv_bias() && kv_fused_attn_ok;
 
     // SWA ring KV: window layers allocate `min(want_ctx, window + ubatch)` rows and the backend
     // writes/reads position p at row `p % rows` (see `crate::seam::kv_rows_at` for the sizing and
@@ -572,6 +599,7 @@ pub fn generate_dense_backend_bound(
         rf_buf,
         yff_buf,
         layer_has_epb,
+        layout,
     } = weights.as_ref();
     let max_ctx = *max_ctx;
     let bufs = SessionBufs {
@@ -653,15 +681,19 @@ pub fn generate_dense_backend_bound(
         yff_buf,
         gpu_ple,
         wspecs,
+        layout,
         layer_has_epb,
         has_wv,
         has_wk,
         has_k_norm,
         fuse_qkv,
         fuse_gu,
+        shexp_wgu,
         gpu_embed,
         untied_lm,
         delta_strided_ok,
+        attn_strided_ok,
+        attn_bias_ok,
         fuse_gated_rmsnorm,
         out_scale,
         dec_out_scale,
@@ -794,8 +826,8 @@ struct MixerCtx<'a> {
     attn: TensorId,
     positions: TensorId,
     yarn_ff: Option<TensorId>,
-    k_cache: &'a [TensorId],
-    v_cache: &'a [TensorId],
+    k_cache: &'a LayerSlice<TensorId>,
+    v_cache: &'a LayerSlice<TensorId>,
     l: usize,
     mix_x: TensorId,
     theta: f32,
@@ -803,6 +835,8 @@ struct MixerCtx<'a> {
     hadamard: &'a Option<crate::hadamard::HadamardOps>,
     hfold: &'a dyn Fn(Site) -> bool,
     lfm_scratch: Option<(TensorId, TensorId, TensorId)>,
+    pub(super) attn_strided_ok: bool,
+    pub(super) attn_bias_ok: bool,
 }
 
 /// How a generation that ended on an EMPTY constrained step ended, as `(natural_stop,

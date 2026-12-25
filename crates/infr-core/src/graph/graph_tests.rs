@@ -76,6 +76,7 @@ fn tensor_fields(op: &Op) -> Vec<TensorId> {
             rows: _,
             dim: _,
             eps: _,
+            scale: _,
         } => vec![x, weight, dst],
         Op::LayerNorm {
             x,
@@ -144,9 +145,12 @@ fn tensor_fields(op: &Op) -> Vec<TensorId> {
             x_stride: _,
             neox: _,
             backward: _,
+            x_off: _,
+            bias,
         } => {
             let mut v = vec![x, positions, dst];
             v.extend(freq_factors);
+            v.extend(bias);
             v
         }
         Op::QkNormRope {
@@ -162,6 +166,8 @@ fn tensor_fields(op: &Op) -> Vec<TensorId> {
             eps: _,
             freq_factors,
             x_stride: _,
+            x_off: _,
+            x_head_stride: _,
         } => {
             let mut v = vec![x, weight, positions, dst];
             v.extend(freq_factors);
@@ -173,7 +179,14 @@ fn tensor_fields(op: &Op) -> Vec<TensorId> {
             rows: _,
             row_stride: _,
             pos: _,
-        } => vec![src, cache],
+            src_off: _,
+            src_stride: _,
+            bias,
+        } => {
+            let mut v = vec![src, cache];
+            v.extend(bias);
+            v
+        }
         Op::Attention {
             q,
             k_cache,
@@ -343,6 +356,7 @@ fn tensor_fields(op: &Op) -> Vec<TensorId> {
             block: _,
             inverse: _,
         } => vec![x, signs, dst],
+        Op::HadamardPerm { x, signs, dst, .. } => vec![x, signs, dst],
         Op::AttnTemp {
             x,
             dst,
@@ -550,7 +564,12 @@ fn tensor_fields(op: &Op) -> Vec<TensorId> {
             dst,
             rows: _,
             n: _,
-        } => vec![moe, shexp, gate, dst],
+        } => {
+            let mut v = vec![moe, shexp];
+            v.extend(gate);
+            v.push(dst);
+            v
+        }
     }
 }
 
@@ -584,6 +603,7 @@ fn every_op() -> Vec<Op> {
             rows: 0,
             dim: 0,
             eps: 0.0,
+            scale: 1.0,
         },
         Op::LayerNorm {
             x: t(),
@@ -644,6 +664,8 @@ fn every_op() -> Vec<Op> {
             x_stride: 0,
             neox: false,
             backward: false,
+            x_off: 0,
+            bias: None,
         },
         Op::QkNormRope {
             x: t(),
@@ -658,6 +680,8 @@ fn every_op() -> Vec<Op> {
             eps: 0.0,
             freq_factors: Some(t()),
             x_stride: 0,
+            x_off: 0,
+            x_head_stride: 0,
         },
         Op::WriteKv {
             src: t(),
@@ -665,6 +689,9 @@ fn every_op() -> Vec<Op> {
             rows: 0,
             row_stride: 0,
             pos: 0,
+            src_off: 0,
+            src_stride: 0,
+            bias: None,
         },
         Op::Attention {
             q: t(),
@@ -1018,7 +1045,7 @@ fn every_op() -> Vec<Op> {
         Op::MoeSharedExpertAdd {
             moe: t(),
             shexp: t(),
-            gate: t(),
+            gate: Some(t()),
             dst: t(),
             rows: 0,
             n: 0,
@@ -1058,6 +1085,9 @@ fn memoized_sets_never_answer_for_other_ops() {
         rows: 1,
         row_stride: 4,
         pos: 0,
+        src_off: 0,
+        src_stride: 0,
+        bias: None,
     });
     assert!(g.touched().contains(&c) && g.in_place_inputs().contains(&c));
     assert!(g.written().contains(&c) && !g.written().contains(&x));
@@ -1162,6 +1192,9 @@ fn op_io_reads_and_writes() {
         rows: 1,
         row_stride: 8,
         pos: 0,
+        src_off: 0,
+        src_stride: 0,
+        bias: None,
     };
     assert_eq!(wk.io(), (vec![t(5), t(6)], vec![t(6)]));
 
@@ -1250,6 +1283,8 @@ fn op_io_optional_operands() {
         x_stride: 0,
         neox: false,
         backward: false,
+        x_off: 0,
+        bias: None,
     };
     assert_eq!(rope(None).io(), (vec![t(0), t(1)], vec![t(0)]));
     assert_eq!(rope(Some(t(2))).io(), (vec![t(0), t(1), t(2)], vec![t(0)]));
@@ -1358,6 +1393,9 @@ fn in_place_inputs_is_the_kv_set_and_memoized() {
         rows: 1,
         row_stride: 8,
         pos: 0,
+        src_off: 0,
+        src_stride: 0,
+        bias: None,
     });
     g.push(Op::Attention {
         q: t(7),
@@ -1545,6 +1583,8 @@ fn a_frequency_table_that_does_not_hold_its_layers_pairs_is_refused() {
                 neox: false,
                 backward: false,
                 x_stride: 0,
+                x_off: 0,
+                bias: None,
             },
             "QkNormRope" => Op::QkNormRope {
                 x,
@@ -1559,6 +1599,8 @@ fn a_frequency_table_that_does_not_hold_its_layers_pairs_is_refused() {
                 eps: 1e-6,
                 freq_factors,
                 x_stride: 0,
+                x_off: 0,
+                x_head_stride: 0,
             },
             _ => Op::Mla {
                 q: x,
@@ -1594,4 +1636,47 @@ fn a_frequency_table_that_does_not_hold_its_layers_pairs_is_refused() {
             assert!(err.contains(&named) && err.contains("4 pairs"), "{err}");
         }
     }
+}
+
+#[test]
+fn bias_operands_are_io_reads_for_rope_and_write_kv() {
+    use crate::graph::Op;
+    use crate::tensor::TensorId;
+    let id = |i: u32| TensorId(i);
+    let rope = Op::Rope {
+        x: id(0),
+        positions: id(1),
+        dst: id(2),
+        rows: 1,
+        n_head: 1,
+        head_dim: 4,
+        rope_dim: 4,
+        theta: 1e4,
+        freq_factors: Some(id(3)),
+        x_stride: 0,
+        x_off: 0,
+        bias: Some(id(4)),
+        neox: false,
+        backward: false,
+    };
+    assert_eq!(
+        rope.io(),
+        (vec![id(0), id(1), id(3), id(4)], vec![id(2)]),
+        "the optional bias is a read operand of Rope"
+    );
+    let wk = Op::WriteKv {
+        src: id(5),
+        cache: id(6),
+        rows: 1,
+        row_stride: 4,
+        pos: 0,
+        src_off: 0,
+        src_stride: 0,
+        bias: Some(id(7)),
+    };
+    assert_eq!(
+        wk.io(),
+        (vec![id(5), id(6), id(7)], vec![id(6)]),
+        "the optional bias is a read operand of WriteKv"
+    );
 }

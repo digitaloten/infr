@@ -6,8 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **`gemm.kq_fma`'s tile sums differently.** `native_gemm_kq_fma` sums each
+  32-element run from zero and adds the run sums in order, where one running sum
+  went over `k` in each split-K slice. This reaches the existing Q4_0, Q4_K and
+  Q6_K tiles too, so their last bits change with the parameter on.
+- Fused-QKV prefill consumers (`QkNormRope`, `Rope`, `WriteKv`) read their
+  strided slices directly, and Qwen2/2.5 Q/K/V biases fold into the
+  Rope/WriteKv prologues on CPU and Vulkan.
+
 ### Breaking
 
+- **`Op::RmsNormAdd` gained `scale: f32`** (`dst = (dst + rmsnorm(x) *
+  weight) * scale`); `scale == 1.0` leaves the arithmetic unchanged.
+- **`Op::MoeSharedExpertAdd::gate` is now `Option<TensorId>`**: `Some` is
+  qwen35moe's sigmoid gate and `None` is Llama4's plain `moe + shexp` sum.
+- **`infr_server` builds on axum 0.8.** `build_router` returns an axum 0.8
+  `Router`, so an embedder that mounts it must take axum 0.8 as well. axum 0.8
+  drops `axum-core`'s `async-trait` dependency and adds a generic `Listener` for
+  `axum::serve`.
 - **`top_p` nucleus cutoff now runs on raw probabilities before `temperature`**
   across CPU, Vulkan, and Metal, matching `llama.cpp` instead of Hugging Face
   `transformers` (where `temperature` was applied first, keeping fewer tokens
@@ -25,9 +43,60 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `infr_llama::chat::OaiRenderer::tool_constraint` now take
   `Option<&ToolChoice>` instead of `Option<&str>`. `tool_choice_str` is replaced
   by `parse_tool_choice` returning `Result<ToolChoice, ParamError>`.
+- **The activation recycler is removed.** `kernels.vulkan.act_recycle_mib`
+  (`INFR_ACT_RECYCLE_MIB`), `memory.act_pool_max_mib`, and
+  `VulkanBackend::activations_held` are gone, with
+  `crates/infr-vulkan/src/recycle.rs`. Activation buffers are allocated directly
+  or in the planned activation arena, and batched MoE routing and DeltaNet
+  split-scan scratch now use `ScratchPool`. `VramInfo::held` now counts only the
+  pool's empty device-local blocks, released by
+  `VulkanShared::release_reclaimable`.
 
 ### Added
 
+- **Model-family graph and kernel fusions**: DiffusionGemma's router input
+  pre-scales `ffn_gate_inp.scale` by `1/sqrt(ne)` at load so `RmsNorm ->
+  Scale -> MulVec` collapses to one `Op::RmsNorm` (two dispatches saved per
+  layer). Gemma4 folds its `post_ffw` norm, residual add and end-of-layer
+  `Op::Scale` into `Op::RmsNormAdd` (one or two dispatches saved per layer).
+  Shared-expert MoE (`qwen35moe`, `llama4`) merges `ffn_gate_shexp` /
+  `ffn_up_shexp` into one `wgu` projection (`Linear` + `GatedActFused`) when
+  combined gate+up is available, and folds the shared-expert combine plus
+  its residual `Op::Add` into one `MoeSharedExpertAdd` dispatch. Llama4's
+  `weight_before` routing scale folds into `silu_mul` / `silu_mul_q8` and
+  the fused activation kernels for the SiLU path, removing the
+  `moe_weight_scale` dispatches (a non-SiLU `weight_before` keeps the
+  standalone kernel). BitNet's per-layer `RmsNorm -> ActQuant` pairs fuse on
+  Vulkan (`rmsnorm_act_quant`; the `-DWIDE` build is decode-only, the
+  narrow build serves decode and prefill) and on CPU, bit-identical; Metal
+  keeps the pair split.
+- **`gemm.kq_fma` takes five more weight formats.** The fp32 quantized-weight
+  prefill GEMM (`native_gemm_kq_fma`) has tiles for Q5_0, Q8_0, Q4_1, Q5_1 and
+  IQ4_NL, and takes an `in_f` (and weight offset) that is a multiple of 32 for
+  them and for Q4_0, so gemma-3's 1152 and Qwen2.5's 896 fit. Q4_K and Q6_K keep
+  the multiple-of-256 rule. Split-K slices of the 32-element formats are whole
+  32-element blocks, so with the parameter set a Q4_0 Linear can split into more
+  slices than before. The parameter stays off by default.
+- **Fused DeepSeek MLA and V3.2 indexer kernels on Vulkan and CPU**:
+  `mla_kv_norm_rope_write`, `indexer_kv_write`, `rope_gain`, and
+  `lightning_indexer_mask` collapse the MLA key-row, indexer key/query, and
+  indexer top-k mask chains into single dispatches.
+- **Opt-in GPU-resident paged-MoE decode handoff
+  (`moe.paged_decode_handoff`, default `false`)**: a small-m paged layer
+  whose unrouted experts are not all resident records a GPU hit-check
+  (`moe_paged_hit`) over the router's routed ids against the layer's frozen
+  LUT tape window and gates its paged expert GEMVs through indirect
+  dispatch. A full hit skips the synchronous router-id readback; a miss
+  zeroes the GEMV workgroups, rolls the forward's written KV rows and
+  recurrent state back from a snapshot, and reruns the synchronous
+  `execute_static` path. Scope: dense F16/F32/BF16 `WriteKv` caches plus
+  recurrent state; a quantized KV cache declines the handoff.
+- **Vulkan KV-write fusions for Q8_0 K caches and V-norms**: `plan_kv_write`
+  now fuses `QkNormRope`/`Rope` into a planar Q8_0 K cache (with SWA ring
+  handling), fuses Gemma4's unit-weight V-norm `QkNorm → WriteKv` (folding a
+  dead `Copy` of the raw K projection), and collapses Llama4's
+  `Rope → QkNorm → WriteKv` chain into one kernel; fused writes stay
+  bit-identical to the unfused paths.
 - **Vulkan EXL3 multi-row GEMV (`exl3_mmv_mrow_w{1,2,4}` for `m = 2..=8`)**:
   added `-DMROW` to `exl3_mmv.comp` so small multi-row EXL3 projections
   (`2..=8` rows) decode each trellis tile once per `(kt, strip)` and multiply
@@ -101,9 +170,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `Q8_0`; `Op::MoeFfn` currently wires `Q4_K` banks (`rows > 1`) when
   `caps.i8_dot` and `moe.int8_experts` are on, while decode (`rows == 1`) and
   the paged small-batch arm stay on the float id-GEMV.
+- **Vulkan head dim 256 coopmat FlashAttention-2 prefill
+  (`attn_flash_own_bm16_hd256`)**: a dedicated `BM=16` accumulator-O flash
+  prefill build for causal prefill at head dim 256 (bound f16 K/V, 9,408 B
+  shared), with `attn_flash_combine` merging its split-K partials; shapes
+  outside the flash gates still fall through to the non-FA coopmat tier or
+  split-K.
+- **Vulkan `Add + RmsNorm` and `MoeFfn + Add` op fusions**: `Op::Add` into
+  `Op::RmsNorm` now runs one `add_rmsnorm` kernel (with `-DWIDE` and `-DQ8`
+  builds), and a following residual `Op::Add` folds into `Op::MoeFfn`'s
+  epilogue. `moe_accumulate` and `moe_accumulate_scaled` dropped the separate
+  zero-fill and overwrite `dst`, and all three (`moe_accumulate`,
+  `moe_accumulate_scaled`, `moe_scatter_reduce`) gained `-DUSE_RES` residual
+  epilogues.
+- **Vulkan int8 prefill GEMMs for Bonsai 1-bit and ternary formats (`Q1_0`,
+  `PQ1_0`, `TQ1_0`, `PTQ1_0`)**: added dp4a `mmq` dense tiles
+  (`native_gemm_mmq_*`), wide low-register tiles (`native_gemm_mmq_wide_*`),
+  and int8 cooperative-matrix K-quant prefill GEMMs (`native_gemm_i8cm_*`) for
+  these formats.
 
 ### Changed
 
+- **Vulkan fused Q8 activation quantization on remaining producers**:
+  `mul_sigmoid_q8`, `gelu_mul_q8`, `head_gate_q8`, `shortconv_q8` /
+  `shortconv_par_q8`, and MoE `small_m` multi-row `Q4_K` SiLU/GELU outputs
+  (split and fused) now emit `(qa, dact, sact)` in the activation dispatch,
+  skipping the separate `quant_q8`, and `small_m` reuses and publishes its
+  quantized `xb` through `mmv_memo` for a following `Linear`.
+- **Vulkan `Linear + Add` fusion now covers streamed decode weights, multi-row
+  GEMVs and supported prefill GEMMs**: dense streamed decode weights route
+  through the arena-addressed `_at` residual recorders instead of unfusing;
+  `native_mmv_mrow`, `native_gemv_mrow` and `exl3_mmv_mrow` gain row-indexed
+  `-DUSE_RES` epilogues (`m = 1..=16`); dense `mmq` and `fma` prefill GEMMs gain
+  residual epilogues, and `LinearAddCfg::allow_prefill` is enabled for Vulkan,
+  with routes lacking a residual build keeping the same pair unfused.
 - **Discrete AMD RDNA3 under Mesa RADV lowers the flash-attention entry floors
   to `attn_flash.min_rows = 4` and `attn_flash.min_head_rows = 16`** (new row
   `radv-rdna3-flash-few-rows`): `pp4` at 16k / 32k depth rises +40.0% / +54.5%
@@ -164,12 +264,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and `attn_combine_q8` stay decode-only (`m == 1`). Bit-identical to separate
   producer + `quant_q8`.
 - **Vulkan decode RMSNorm + Q8 quantize fusion** (`rmsnorm_q8`,
-  `rmsnorm_wide_q8`): decode `Op::RmsNorm` (`m == 1`, `dim % 32 == 0`,
-  `dim <= rmsnorm.fuse_q8_max_dim`, default `1024`) now fuses `quant_q8` when
-  the immediately following `Op::Linear` consumes int8 decode activations,
-  controlled by `rmsnorm.fuse_q8` (default `true`) and
-  `rmsnorm.fuse_q8_max_dim` (default `1024`). Bit-identical to separate
-  `rmsnorm` + `quant_q8`.
+  `rmsnorm_wide_q8`, `add_rmsnorm_q8`, `add_rmsnorm_wide_q8`): decode
+  `Op::RmsNorm` / fused `Op::Add + Op::RmsNorm` (`m == 1`, `dim % 32 == 0`,
+  `dim <= rmsnorm.fuse_q8_max_dim`, default `1024`) fuses `quant_q8` when the
+  next `Op::Linear` consumes int8 decode activations, via `rmsnorm.fuse_q8`
+  (default `true`) and `rmsnorm.fuse_q8_max_dim` (default `1024`). The
+  `-DWIDE -DQ8` builds shard pass 2 across one workgroup per 1024-element
+  shard for non-aliased inputs past `dim = 1024`; through the adapter, aliased
+  decode norms past `dim = 1024` stay unfused rather than taking the non-wide
+  build, while direct `Recorder` callers fall back to the non-wide single-WG
+  build. Bit-identical to separate `rmsnorm` / `add` + `rmsnorm` + `quant_q8`.
 - **Vulkan F16 decode and small multi-row GEMV (`m=1..=16`)** now route to the
   coalesced `native_gemv_bf16.comp` F16 builds (`native_f16*` and
   `native_mrow_f16*` for `m<=8`, widths from `gemv.f16_rows`, default `1`;
@@ -177,6 +281,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `in_f % 32 == 0` and the device can pin a subgroup width of 32 or 64, and
   every `native_gemv_bf16.comp` pipeline (F16 and BF16 builds alike) now pins
   ≥8-lane subgroups (`32` on native, `64` on wave64).
+- **Vulkan paged MoE whole-layer A/B ReBAR prefill streaming**: `touch_all`
+  prefills now stage one whole expert layer directly into alternating halves of
+  the host-visible paged staging ring when the layer fits one half and the ring
+  is device-local (ReBAR/UMA), overlapping CPU writes with the previous layer's
+  GPU execution and dispatching non-LUT expert kernels via contiguous BDA
+  addressing; `ExpertBytes::Mmap` and bounded-RAM `ExpertBytes::Host` sources
+  both work, and layers that do not fit or a non-ReBAR ring keep the existing
+  per-expert ring/LUT path.
+- **Vulkan DeltaNet prefill reads q/k/v from the packed conv output and Metal
+  fuses its f16 KV-cache write and runs `Op::RmsNormAdd` on the GPU**:
+  `INFR_DELTA_STRIDED` now applies to multi-row DeltaNet graphs, dropping the
+  three `Op::CopyStrided` dispatches per layer through `-DSTRIDED` builds of
+  `deltanet_norm`, `deltanet_prep`, `deltanet_scan`, `deltanet_seq` and
+  `deltanet_chunked`. Metal enables the `kv_write` fusion so `Rope` and
+  `QkNormRope` write f16 K-cache rows directly (keeping `check_kv_write` bounds
+  and the f16-cache dtype gate), and `Op::RmsNormAdd` runs in the on-GPU
+  `rmsnorm_add_f32` kernel instead of a host loop.
 
 ### Fixed
 

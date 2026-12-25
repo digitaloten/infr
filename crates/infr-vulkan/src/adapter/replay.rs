@@ -146,38 +146,6 @@ fn stage_for_replay(be_: &VulkanBackend, wids: &[usize]) -> Result<()> {
     ps.drain()
 }
 
-/// Take the Linear+Add fusion back from every pair whose Linear weight `streamed` names (by
-/// `buffer_identity`): the fused kernels bake a zero weight offset, so the pair runs as the
-/// streamed Linear plus the standalone Add (the same arithmetic: the fused kernel only moves the
-/// same add in-kernel). The static path and the decode recording both apply it.
-pub(super) fn unfuse_streamed_adds(
-    plan: &mut infr_core::fusion::FusionPlan,
-    graph: &Graph,
-    bindings: &Bindings,
-    streamed: impl Fn(usize) -> bool,
-) -> Result<()> {
-    let mut unfuse: Vec<usize> = Vec::new();
-    for &idx in plan.linear_add.keys() {
-        if let Op::Linear { weight, .. } = &graph.ops[idx] {
-            if matches!(graph.tensors[weight.0 as usize].kind, TensorKind::Internal) {
-                continue;
-            }
-            // No aliases: only a dense block streams, and an alias replaces a MoE expert bank.
-            let w = bindings
-                .get(*weight)
-                .ok_or_else(|| be(format!("vulkan adapter: unbound tensor {}", weight.0)))?;
-            if streamed(crate::pager::buffer_identity(w)) {
-                unfuse.push(idx);
-            }
-        }
-    }
-    for idx in unfuse {
-        plan.linear_add.remove(&idx);
-        plan.skip.remove(&(idx + 1));
-    }
-    Ok(())
-}
-
 /// Every non-`Internal` tensor `bindings` supplies, with its buffer's identity: what a recording
 /// resolves from `bindings` and freezes into its descriptors. Taken once, at record time.
 fn recorded_bindings(
@@ -335,11 +303,23 @@ fn record_decode_replay(
     // Every streamed Linear weight the graph reads, taken under the session's lock once: the walk
     // below checks each Linear against it without locking again.
     let streamed = recorded_streamed_weights(be_, graph, bindings, slots.as_ref());
-    let mut plan = infr_core::fusion::plan_fusions(graph, &fusion_cfg(be_));
-    unfuse_streamed_adds(&mut plan, graph, bindings, |wid| streamed.contains(&wid))?;
+    let plan = infr_core::fusion::plan_fusions(graph, &fusion_cfg(be_));
+    let fused_moe_add = fused_moe_add_map(&plan);
+    let fused_shared_expert_add = fused_shared_expert_add_map(&plan);
     let fused_kv_write = plan.kv_write;
     let fused_add = plan.linear_add;
+    let fused_add_rms_norm = plan.add_rms_norm;
+    let fused_rmsnorm_act_quant = plan.rmsnorm_act_quant;
+    let fused_mla_kv = plan.mla_kv;
+    let fused_indexer_kv = plan.indexer_kv;
+    let fused_rope_gain = plan.rope_gain;
+    let fused_indexer_mask = plan.indexer_mask;
     let mut skip_op = plan.skip;
+    let folds = exl3_linear::Exl3Folds::plan(
+        graph,
+        be_.tuning().exl3_mmv_fuse_had,
+        be_.cfg().kernels.vulkan.fuse_add,
+    );
     // A streamed Linear's slot address; `None` for every other op.
     let streamed_addr = |op: &Op| -> Result<Option<u64>> {
         let (Some(slots), Op::Linear { weight, .. }) = (&slots, op) else {
@@ -447,8 +427,15 @@ fn record_decode_replay(
                     be_,
                     &rec,
                     op_idx,
-                    &fused_kv_write,
-                    &fused_add,
+                    op_tap_folded(
+                        op_idx,
+                        &fused_kv_write,
+                        &fused_add,
+                        &fused_add_rms_norm,
+                        &fused_rmsnorm_act_quant,
+                        &fused_moe_add,
+                        &fused_shared_expert_add,
+                    ),
                     buffer,
                 )?;
             }
@@ -456,12 +443,21 @@ fn record_decode_replay(
                 LowerCtx {
                     be_,
                     graph,
+                    folds: &folds,
                     op_idx,
                     rec: &rec,
                     scratch: &scratch,
                     bindings,
                     fused_kv_write: &fused_kv_write,
                     fused_add: &fused_add,
+                    fused_add_rms_norm: &fused_add_rms_norm,
+                    fused_rmsnorm_act_quant: &fused_rmsnorm_act_quant,
+                    fused_moe_add: &fused_moe_add,
+                    fused_shared_expert_add: &fused_shared_expert_add,
+                    fused_mla_kv: &fused_mla_kv,
+                    fused_indexer_kv: &fused_indexer_kv,
+                    fused_rope_gain: &fused_rope_gain,
+                    fused_indexer_mask: &fused_indexer_mask,
                     mode: &mode,
                     live_kv_len: record_kv_len,
                     transient: &mut transient,

@@ -50,7 +50,17 @@ pub(in crate::adapter) fn conv1d_silu(cx: LowerCtx<'_, '_>, op: &Op) -> Result<(
 /// `-DSHORTCONV` builds of its shaders.
 pub(in crate::adapter) fn short_conv(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
     let r = cx.resolver();
-    let LowerCtx { rec, .. } = cx;
+    let LowerCtx {
+        be_,
+        graph,
+        bindings,
+        op_idx,
+        rec,
+        fused_add,
+        pool,
+        mmv_memo,
+        ..
+    } = cx;
     let Op::ShortConv {
         bcx,
         weight,
@@ -63,33 +73,63 @@ pub(in crate::adapter) fn short_conv(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()
     else {
         unreachable!("`lower_op` sends only `Op::ShortConv` here");
     };
-    let cv = if *rows as usize >= (*kernel as usize).saturating_sub(1).max(2) {
-        Recorder::shortconv_batch
+    let (rows_n, cc) = (*rows as usize, *channels as usize);
+    let kconv = *kernel as usize;
+    let batch = rows_n >= kconv.saturating_sub(1).max(2);
+    if rows_n > 0
+        && cc > 0
+        && cc.is_multiple_of(32)
+        && rows_n
+            .checked_mul(cc)
+            .is_some_and(|total| u32::try_from(total).is_ok())
+        && graph.desc(*bcx).dtype == infr_core::DType::F32
+        && graph.desc(*weight).dtype == infr_core::DType::F32
+        && graph.desc(*state).dtype == infr_core::DType::F32
+        && graph.desc(*dst).dtype == infr_core::DType::F32
+        && let Some(consumer) =
+            next_linear_q8_consumer(be_, bindings, graph, fused_add, op_idx, *dst, rows_n, cc)
+    {
+        let q8 = alloc_q8_pooled(pool, be_, consumer.alloc_rows, cc, consumer.tags)?;
+        let (b, w, s, y) = (r(*bcx)?, r(*weight)?, r(*state)?, r(*dst)?);
+        let (qa, dact, sact) = (
+            pool[&q8.qa].as_ref(),
+            pool[&q8.dact].as_ref(),
+            pool[&q8.sact].as_ref(),
+        );
+        if batch {
+            rec.shortconv_batch_q8(b, w, s, y, qa, dact, sact, rows_n, cc, kconv);
+        } else {
+            rec.shortconv_q8(b, w, s, y, qa, dact, sact, rows_n, cc, kconv);
+        }
+        *mmv_memo = Some(MmvMemo::q8(*dst, rows_n, cc, consumer.memo_tag, &q8));
+    } else if batch {
+        rec.shortconv_batch(
+            r(*bcx)?,
+            r(*weight)?,
+            r(*state)?,
+            r(*dst)?,
+            rows_n,
+            cc,
+            kconv,
+        );
     } else {
-        Recorder::shortconv
-    };
-    cv(
-        rec,
-        r(*bcx)?,
-        r(*weight)?,
-        r(*state)?,
-        r(*dst)?,
-        *rows as usize,
-        *channels as usize,
-        *kernel as usize,
-    );
+        rec.shortconv(
+            r(*bcx)?,
+            r(*weight)?,
+            r(*state)?,
+            r(*dst)?,
+            rows_n,
+            cc,
+            kconv,
+        );
+    }
     Ok(())
 }
 
 /// Qwen3-Next gated DeltaNet recurrence (persistent `state` S mutated in place).
 pub(in crate::adapter) fn deltanet(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
     let r = cx.resolver();
-    let LowerCtx {
-        be_,
-        rec,
-        transient,
-        ..
-    } = cx;
+    let LowerCtx { be_, rec, pool, .. } = cx;
     let Op::DeltaNet {
         q,
         k,
@@ -155,14 +195,6 @@ pub(in crate::adapter) fn deltanet(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> 
         be_.caps().f16_coopmat(),
     );
     let chunked = route != DeltaNetRoute::Serial;
-    // Only the single-row kernel has a strided build; the chunked ones would read k and v
-    // from q's prefix.
-    if *src_stride > 0 && chunked {
-        return Err(be(
-            "vulkan adapter: Op::DeltaNet src_stride on a multi-row batch has no strided \
-             chunked kernel",
-        ));
-    }
     // DEFAULT prefill path: the token-serial scan with the state column register-resident
     // (norm + gates + seq). The chunked delta rule was believed to win by doing ⌈rows/32⌉
     // state sweeps instead of `rows`, but counted out it does NOT save arithmetic (~420M vs
@@ -181,11 +213,11 @@ pub(in crate::adapter) fn deltanet(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> 
     // coopmat at all — non-coopmat GPUs get the fast path too instead of being routed to
     // the monolithic chunked kernel.
     if route == DeltaNetRoute::Seq {
-        // alloc_uninit: every slot the scan reads is written by norm/gates first.
-        let kn = be_.alloc_uninit((rows_ * nk_ * kd_ * 4).max(4), BufferUsage::Activations)?;
-        let qn = be_.alloc_uninit((rows_ * nk_ * kd_ * 4).max(4), BufferUsage::Activations)?;
-        let bet = be_.alloc_uninit((rows_ * nv_ * 4).max(4), BufferUsage::Activations)?;
-        let dec = be_.alloc_uninit((rows_ * nv_ * 4).max(4), BufferUsage::Activations)?;
+        // Pooled uninit: every slot the scan reads is written by norm/gates first.
+        let kn = pooled(pool, be_, "deltanet_kn", rows_ * nk_ * kd_ * 4)?;
+        let qn = pooled(pool, be_, "deltanet_qn", rows_ * nk_ * kd_ * 4)?;
+        let bet = pooled(pool, be_, "deltanet_bet", rows_ * nv_ * 4)?;
+        let dec = pooled(pool, be_, "deltanet_dec", rows_ * nv_ * 4)?;
         rec.deltanet_seq_split(
             r(*q)?,
             r(*k)?,
@@ -196,18 +228,18 @@ pub(in crate::adapter) fn deltanet(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> 
             r(*dt_bias)?,
             r(*state)?,
             r(*dst)?,
-            kn.as_ref(),
-            qn.as_ref(),
-            bet.as_ref(),
-            dec.as_ref(),
+            pool[&kn].as_ref(),
+            pool[&qn].as_ref(),
+            pool[&bet].as_ref(),
+            pool[&dec].as_ref(),
             rows_,
             nv_,
             nk_,
             kd_,
             vd_,
             *eps,
+            *src_stride as usize,
         );
-        transient.extend([kn, qn, bet, dec]);
         return Ok(());
     }
     // deltanet_chunked_split's prep pass (deltanet_prep.comp) is the ONLY DeltaNet shader
@@ -224,13 +256,13 @@ pub(in crate::adapter) fn deltanet(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> 
             )));
         }
         let nchunk = rows_.div_ceil(32);
-        // alloc_uninit: every slot the scan reads is written by prep/gates first.
-        let kn = be_.alloc_uninit((rows_ * nk_ * kd_ * 4).max(4), BufferUsage::Activations)?;
-        let qn = be_.alloc_uninit((rows_ * nk_ * kd_ * 4).max(4), BufferUsage::Activations)?;
-        let dk = be_.alloc_uninit((nchunk * nk_ * 1024 * 4).max(4), BufferUsage::Activations)?;
-        let dq = be_.alloc_uninit((nchunk * nk_ * 1024 * 4).max(4), BufferUsage::Activations)?;
-        let bg = be_.alloc_uninit((nchunk * nv_ * 32 * 4).max(4), BufferUsage::Activations)?;
-        let gg = be_.alloc_uninit((nchunk * nv_ * 32 * 4).max(4), BufferUsage::Activations)?;
+        // Pooled uninit: every slot the scan reads is written by prep/gates first.
+        let kn = pooled(pool, be_, "deltanet_kn", rows_ * nk_ * kd_ * 4)?;
+        let qn = pooled(pool, be_, "deltanet_qn", rows_ * nk_ * kd_ * 4)?;
+        let dk = pooled(pool, be_, "deltanet_dk", nchunk * nk_ * 1024 * 4)?;
+        let dq = pooled(pool, be_, "deltanet_dq", nchunk * nk_ * 1024 * 4)?;
+        let bg = pooled(pool, be_, "deltanet_bg", nchunk * nv_ * 32 * 4)?;
+        let gg = pooled(pool, be_, "deltanet_gg", nchunk * nv_ * 32 * 4)?;
         rec.deltanet_chunked_split(
             r(*q)?,
             r(*k)?,
@@ -241,20 +273,20 @@ pub(in crate::adapter) fn deltanet(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> 
             r(*dt_bias)?,
             r(*state)?,
             r(*dst)?,
-            kn.as_ref(),
-            qn.as_ref(),
-            dk.as_ref(),
-            dq.as_ref(),
-            bg.as_ref(),
-            gg.as_ref(),
+            pool[&kn].as_ref(),
+            pool[&qn].as_ref(),
+            pool[&dk].as_ref(),
+            pool[&dq].as_ref(),
+            pool[&bg].as_ref(),
+            pool[&gg].as_ref(),
             rows_,
             nv_,
             nk_,
             kd_,
             vd_,
             *eps,
+            *src_stride as usize,
         );
-        transient.extend([kn, qn, dk, dq, bg, gg]);
     } else {
         let decode_spv = if *src_stride > 0 {
             crate::kernels::deltanet_decode_strided_spv()
@@ -293,6 +325,27 @@ pub(in crate::adapter) fn deltanet(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> 
                 vd_,
                 *eps,
             );
+        } else if chunked {
+            // The chunked route has a strided build of the monolithic kernel (and, above, of
+            // the split prep/scan pair).
+            rec.deltanet_chunked(
+                r(*q)?,
+                r(*k)?,
+                r(*v)?,
+                r(*b)?,
+                r(*a)?,
+                r(*a_coef)?,
+                r(*dt_bias)?,
+                r(*state)?,
+                r(*dst)?,
+                rows_,
+                nv_,
+                nk_,
+                kd_,
+                vd_,
+                *eps,
+                *src_stride as usize,
+            );
         } else if *src_stride > 0 {
             // Strided DeltaNet: q/k/v are per-row slices of one buffer (`Op::DeltaNet`'s
             // `src_stride`), which the runner emits only on a backend that reports
@@ -317,13 +370,7 @@ pub(in crate::adapter) fn deltanet(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> 
                 stride,
             );
         } else {
-            let dn = if chunked {
-                Recorder::deltanet_chunked
-            } else {
-                Recorder::deltanet
-            };
-            dn(
-                rec,
+            rec.deltanet(
                 r(*q)?,
                 r(*k)?,
                 r(*v)?,

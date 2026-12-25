@@ -1091,6 +1091,7 @@ enum Narrow {
 }
 
 const NARROW: &[(&str, Narrow)] = &[
+    ("add_rmsnorm", Narrow::Methods(&["add_rmsnorm_q8"])),
     (
         "attn_combine",
         Narrow::Methods(&["attn_combine_q8", "attn_combine_live_q8"]),
@@ -1098,10 +1099,18 @@ const NARROW: &[(&str, Narrow)] = &[
     ("attn_qk", Narrow::Math),
     ("attn_qk_warp", Narrow::Math),
     ("attn_softmax", Narrow::Kernel("attn_softmax")),
+    ("conv1d_silu", Narrow::Methods(&["shortconv_q8"])),
+    ("conv1d_silu_par", Narrow::Methods(&["shortconv_par_q8_at"])),
     ("dequant_kv_f16", Narrow::Methods(&["dequant_kv_f16"])),
     ("dequant_q8_f16", Narrow::Methods(&["dequant_q8_f16"])),
     ("dequant_turbo_f16", Narrow::Methods(&["dequant_turbo_f16"])),
     ("exl3_dequant", Narrow::Exact),
+    ("head_gate", Narrow::Methods(&["head_gate_q8"])),
+    ("indexer_kv_write", Narrow::Methods(&["indexer_kv_write"])),
+    (
+        "mla_kv_norm_rope_write",
+        Narrow::Methods(&["mla_kv_norm_rope_write"]),
+    ),
     (
         "qk_norm_rope",
         Narrow::Methods(&[
@@ -1109,6 +1118,8 @@ const NARROW: &[(&str, Narrow)] = &[
             "qk_norm_rope_at",
             "qk_norm_rope_dyn",
             "qk_norm_rope_dyn_at",
+            "qk_norm_rope_q8_at",
+            "qk_norm_rope_q8_dyn_at",
         ]),
     ),
     (
@@ -1121,6 +1132,7 @@ const NARROW: &[(&str, Narrow)] = &[
         ]),
     ),
     ("hadamard", Narrow::Methods(&["hadamard_q8"])),
+    ("mul_sigmoid", Narrow::Methods(&["mul_sigmoid_q8"])),
     ("quant_f8_row", Narrow::Methods(&["quant_f8_row"])),
     ("quant_kv", Narrow::Methods(&["quant_kv"])),
     (
@@ -1133,12 +1145,35 @@ const NARROW: &[(&str, Narrow)] = &[
         "repack_q8_to_f8",
         Narrow::Methods(&["repack_q8_to_f8", "repack_q8_to_f8_at"]),
     ),
-    ("rmsnorm", Narrow::Methods(&["rmsnorm_f16"])),
+    (
+        "rmsnorm",
+        Narrow::Methods(&[
+            "rmsnorm_f16",
+            "rmsnorm_kv_f16_at",
+            "rmsnorm_kv_f16_dyn_at",
+            "rmsnorm_kv_q8_at",
+            "rmsnorm_kv_q8_dyn_at",
+        ]),
+    ),
     (
         "rope",
-        Narrow::Methods(&["rope_f16", "rope_f16_at", "rope_f16_dyn", "rope_f16_dyn_at"]),
+        Narrow::Methods(&[
+            "rope_f16",
+            "rope_f16_at",
+            "rope_f16_dyn",
+            "rope_f16_dyn_at",
+            "rope_f16_q8_at",
+            "rope_f16_q8_dyn_at",
+            "rope_f16_l2norm_at",
+            "rope_f16_l2norm_dyn_at",
+            "rope_f16_l2norm_q8_at",
+            "rope_f16_l2norm_q8_dyn_at",
+            "rope_f16_addressed",
+            "rope_f16_addressed_at",
+            "rope_f16_addressed_dyn",
+        ]),
     ),
-    ("silu_mul", Narrow::Methods(&["silu_mul_q8"])),
+    ("silu_mul", Narrow::Methods(&["gated_mul_q8"])),
     ("silu_mul_fused", Narrow::Methods(&["gated_mul_fused_q8"])),
     (
         "store_f16",
@@ -1147,10 +1182,21 @@ const NARROW: &[(&str, Narrow)] = &[
             "store_f16_off_at",
             "store_f16_dyn",
             "store_f16_dyn_at",
+            "store_f16_addressed",
+            "store_f16_addressed_at",
+            "store_f16_addressed_dyn",
         ]),
     ),
     ("store_kv_dense", Narrow::Methods(&["store_kv_dense"])),
-    ("store_q8", Narrow::Methods(&["store_q8", "store_q8_dyn"])),
+    (
+        "store_q8",
+        Narrow::Methods(&[
+            "store_q8",
+            "store_q8_dyn",
+            "store_q8_addressed",
+            "store_q8_addressed_dyn",
+        ]),
+    ),
 ];
 
 /// `src` (a shader with its comments) writes something narrower than f32: a writable buffer

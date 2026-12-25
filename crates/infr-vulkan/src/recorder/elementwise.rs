@@ -379,14 +379,40 @@ impl<'a> Recorder<'a> {
         clamp: Option<f32>,
     ) {
         let spv = crate::kernels::silu_mul_fused_spv();
-        self.gated_mul_fused("silu_mul_fused", spv, gu, y, rows, nff, clamp);
+        self.gated_mul_fused("silu_mul_fused", spv, gu, None, y, rows, nff, clamp);
+    }
+
+    /// Fused SwiGLU with llama4's per-row routing weight folded into the activation
+    /// (`silu_mul_fused.comp`'s `-DWEIGHT_BEFORE` build):
+    /// `y[r,i] = silu(w[r]·gu[r,i])·(w[r]·gu[r,nff+i])`, bit-identical to [`Self::moe_weight_scale`]
+    /// over `gu` followed by [`Self::silu_mul_fused`]. `weights` holds one f32 per row.
+    pub fn silu_mul_fused_weight_before(
+        &self,
+        gu: &dyn Buffer,
+        weights: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        nff: usize,
+        clamp: Option<f32>,
+    ) {
+        let spv = crate::kernels::silu_mul_fused_weight_before_spv();
+        self.gated_mul_fused(
+            "silu_mul_fused_weight_before",
+            spv,
+            gu,
+            Some(weights),
+            y,
+            rows,
+            nff,
+            clamp,
+        );
     }
 
     /// Fused gated squared ReLU over a combined `gu` `[rows, 2*nff]` → `y` `[rows, nff]`. Same
     /// layout/dispatch as [`Self::silu_mul_fused`]; BitNet b1.58 uses it, and no arch clamps it.
     pub fn relu2_mul_fused(&self, gu: &dyn Buffer, y: &dyn Buffer, rows: usize, nff: usize) {
         let spv = crate::kernels::relu2_mul_fused_spv();
-        self.gated_mul_fused("relu2_mul_fused", spv, gu, y, rows, nff, None);
+        self.gated_mul_fused("relu2_mul_fused", spv, gu, None, y, rows, nff, None);
     }
 
     /// The dispatch of a `silu_mul_fused.comp` build `name`.
@@ -399,26 +425,30 @@ impl<'a> Recorder<'a> {
         name: &'static str,
         spv: &[u32],
         gu: &dyn Buffer,
+        weights: Option<&dyn Buffer>,
         y: &dyn Buffer,
         rows: usize,
         nff: usize,
         clamp: Option<f32>,
     ) {
-        let k = self.be.kernel(name, spv, 2, 16);
+        let k = self
+            .be
+            .kernel(name, spv, 2 + usize::from(weights.is_some()), 16);
         let mut push = [0u8; 16];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(nff as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(u32::from(clamp.is_some())).to_ne_bytes());
         push[12..16].copy_from_slice(&clamp.unwrap_or(0.0).to_ne_bytes());
         // Thread-per-element kernel (local_size 64) — dispatch element-count/64 workgroups.
+        let groups = ((rows * nff) as u32).div_ceil(64);
+        let mut binds = Vec::with_capacity(3);
+        binds.push(Self::vkb(gu));
+        if let Some(weights) = weights {
+            binds.push(Self::vkb(weights));
+        }
+        binds.push(Self::vkb(y));
         self.neutral();
-        self.dispatch_wide(
-            k,
-            &[Self::vkb(gu), Self::vkb(y)],
-            1,
-            &push,
-            ((rows * nff) as u32).div_ceil(64),
-        );
+        self.dispatch_wide(k, &binds, 1, &push, groups);
     }
 
     /// Fused GeGLU (GELU tanh-approx gate) over a combined `gu` `[rows, 2*nff]` → `y` `[rows, nff]`.
@@ -477,6 +507,43 @@ impl<'a> Recorder<'a> {
             "silu_mul_fused_q8",
             spv,
             gu,
+            None,
+            y,
+            qa,
+            dact,
+            sact,
+            rows,
+            nff,
+            clamp,
+        );
+    }
+
+    /// Fused SwiGLU + `quant_q8` with llama4's per-row routing weight folded into the activation
+    /// (`silu_mul_fused.comp`'s `-DWEIGHT_BEFORE -DQ8` build). Bit-identical to
+    /// [`Self::moe_weight_scale`] over `gu` followed by [`Self::silu_mul_fused_q8`]. Caller
+    /// guarantees `nff > 0 && nff % 32 == 0`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant"
+    )]
+    pub fn silu_mul_fused_q8_weight_before(
+        &self,
+        gu: &dyn Buffer,
+        weights: &dyn Buffer,
+        y: &dyn Buffer,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        sact: &dyn Buffer,
+        rows: usize,
+        nff: usize,
+        clamp: Option<f32>,
+    ) {
+        let spv = crate::kernels::silu_mul_fused_q8_weight_before_spv();
+        self.gated_mul_fused_q8(
+            "silu_mul_fused_q8_weight_before",
+            spv,
+            gu,
+            Some(weights),
             y,
             qa,
             dact,
@@ -511,6 +578,7 @@ impl<'a> Recorder<'a> {
             "gelu_mul_fused_q8",
             spv,
             gu,
+            None,
             y,
             qa,
             dact,
@@ -531,6 +599,7 @@ impl<'a> Recorder<'a> {
         name: &'static str,
         spv: &[u32],
         gu: &dyn Buffer,
+        weights: Option<&dyn Buffer>,
         y: &dyn Buffer,
         qa: &dyn Buffer,
         dact: &dyn Buffer,
@@ -539,26 +608,28 @@ impl<'a> Recorder<'a> {
         nff: usize,
         clamp: Option<f32>,
     ) {
-        let k = self.be.kernel_sg(name, spv, 5, 16, 32);
+        let k = self
+            .be
+            .kernel_sg(name, spv, 5 + usize::from(weights.is_some()), 16, 32);
         let mut push = [0u8; 16];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(nff as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(u32::from(clamp.is_some())).to_ne_bytes());
         push[12..16].copy_from_slice(&clamp.unwrap_or(0.0).to_ne_bytes());
+        let groups = ((rows * nff) as u32).div_ceil(64);
+        let mut binds = Vec::with_capacity(6);
+        binds.push(Self::vkb(gu));
+        if let Some(weights) = weights {
+            binds.push(Self::vkb(weights));
+        }
+        binds.extend([
+            Self::vkb(y),
+            Self::vkb(qa),
+            Self::vkb(dact),
+            Self::vkb(sact),
+        ]);
         self.rounds(Rounds::ActInt8(Q8_PLAIN));
-        self.dispatch_wide(
-            k,
-            &[
-                Self::vkb(gu),
-                Self::vkb(y),
-                Self::vkb(qa),
-                Self::vkb(dact),
-                Self::vkb(sact),
-            ],
-            4,
-            &push,
-            ((rows * nff) as u32).div_ceil(64),
-        );
+        self.dispatch_wide(k, &binds, 4, &push, groups);
     }
 
     /// SwiGLU over separate contiguous `gate`/`up` buffers. `clamp` is DeepSeek V4's per-layer
@@ -572,14 +643,47 @@ impl<'a> Recorder<'a> {
         clamp: Option<f32>,
     ) {
         let spv = crate::kernels::silu_mul_spv();
-        self.gated_mul("silu_mul", spv, gate, up, y, n, clamp);
+        self.gated_mul("silu_mul", spv, gate, up, None, y, n, 0, clamp);
+    }
+
+    /// SwiGLU over separate contiguous `gate`/`up` buffers with llama4's per-row routing weight
+    /// folded into the activation (`silu_mul.comp`'s `-DWEIGHT_BEFORE` build):
+    /// `y = silu(w·gate)·(w·up)`, bit-identical to [`Self::moe_weight_scale`] on each buffer
+    /// followed by [`Self::silu_mul`]. `row_width` (`nff`) elements per routing weight; `weights`
+    /// holds one f32 per row.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant"
+    )]
+    pub fn silu_mul_weight_before(
+        &self,
+        gate: &dyn Buffer,
+        up: &dyn Buffer,
+        weights: &dyn Buffer,
+        y: &dyn Buffer,
+        n: usize,
+        row_width: usize,
+        clamp: Option<f32>,
+    ) {
+        let spv = crate::kernels::silu_mul_weight_before_spv();
+        self.gated_mul(
+            "silu_mul_weight_before",
+            spv,
+            gate,
+            up,
+            Some(weights),
+            y,
+            n,
+            row_width,
+            clamp,
+        );
     }
 
     /// Gated squared ReLU over separate contiguous `gate`/`up` buffers (BitNet b1.58; no arch
     /// clamps it).
     pub fn relu2_mul(&self, gate: &dyn Buffer, up: &dyn Buffer, y: &dyn Buffer, n: usize) {
         let spv = crate::kernels::relu2_mul_spv();
-        self.gated_mul("relu2_mul", spv, gate, up, y, n, None);
+        self.gated_mul("relu2_mul", spv, gate, up, None, y, n, 0, None);
     }
 
     /// The dispatch of a contiguous `silu_mul.comp` build `name`.
@@ -593,23 +697,30 @@ impl<'a> Recorder<'a> {
         spv: &[u32],
         gate: &dyn Buffer,
         up: &dyn Buffer,
+        weights: Option<&dyn Buffer>,
         y: &dyn Buffer,
         n: usize,
+        row_width: usize,
         clamp: Option<f32>,
     ) {
-        let k = self.be.kernel(name, spv, 3, 36);
+        let k = self
+            .be
+            .kernel(name, spv, 3 + usize::from(weights.is_some()), 36);
         let mut push = [0u8; 36];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(row_width as u32).to_ne_bytes());
         push[28..32].copy_from_slice(&(u32::from(clamp.is_some())).to_ne_bytes());
         push[32..36].copy_from_slice(&clamp.unwrap_or(0.0).to_ne_bytes());
+        let groups = (n as u32).div_ceil(64);
+        let mut binds = Vec::with_capacity(4);
+        binds.push(Self::vkb(gate));
+        binds.push(Self::vkb(up));
+        if let Some(weights) = weights {
+            binds.push(Self::vkb(weights));
+        }
+        binds.push(Self::vkb(y));
         self.neutral();
-        self.dispatch_wide(
-            k,
-            &[Self::vkb(gate), Self::vkb(up), Self::vkb(y)],
-            1,
-            &push,
-            (n as u32).div_ceil(64),
-        );
+        self.dispatch_wide(k, &binds, 1, &push, groups);
     }
 
     /// SwiGLU + `quant_q8` over separate contiguous `gate`/`up` buffers → `y` and
@@ -631,28 +742,167 @@ impl<'a> Recorder<'a> {
         n: usize,
         clamp: Option<f32>,
     ) {
+        self.gated_mul_q8(
+            "silu_mul_q8",
+            crate::kernels::silu_mul_q8_spv(),
+            gate,
+            up,
+            None,
+            y,
+            qa,
+            dact,
+            sact,
+            n,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            clamp,
+        );
+    }
+
+    /// SwiGLU + `quant_q8` over separate `gate`/`up` buffers with llama4's per-row routing weight
+    /// folded into the activation (`silu_mul.comp`'s `-DWEIGHT_BEFORE -DQ8` build). Bit-identical
+    /// to [`Self::moe_weight_scale`] on each buffer followed by [`Self::silu_mul_q8`]. `row_width`
+    /// (`nff`) elements per routing weight; caller guarantees `n > 0 && n % 32 == 0`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant"
+    )]
+    pub fn silu_mul_q8_weight_before(
+        &self,
+        gate: &dyn Buffer,
+        up: &dyn Buffer,
+        weights: &dyn Buffer,
+        y: &dyn Buffer,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        sact: &dyn Buffer,
+        n: usize,
+        row_width: usize,
+        clamp: Option<f32>,
+    ) {
+        self.gated_mul_q8(
+            "silu_mul_q8_weight_before",
+            crate::kernels::silu_mul_q8_weight_before_spv(),
+            gate,
+            up,
+            Some(weights),
+            y,
+            qa,
+            dact,
+            sact,
+            n,
+            0,
+            0,
+            row_width,
+            0,
+            0,
+            0,
+            clamp,
+        );
+    }
+
+    /// Strided GeGLU + `quant_q8` over separate `gate`/`up` buffers → `y` and
+    /// `(qa, dact, sact)` in one dispatch (`silu_mul.comp`'s `-DGELU -DQ8` build). Bit-identical
+    /// to [`Self::gelu_mul_off`] followed by [`Self::quant_q8`]. Caller guarantees
+    /// `n > 0 && n % 32 == 0`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant"
+    )]
+    pub fn gelu_mul_q8(
+        &self,
+        gate: &dyn Buffer,
+        up: &dyn Buffer,
+        up_off_bytes: usize,
+        up_stride_bytes: usize,
+        row_width: usize,
+        gate_stride_bytes: usize,
+        gate_row_width: usize,
+        gate_block_width: usize,
+        y: &dyn Buffer,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        sact: &dyn Buffer,
+        n: usize,
+    ) {
+        self.gated_mul_q8(
+            "gelu_mul_q8",
+            crate::kernels::gelu_mul_q8_spv(),
+            gate,
+            up,
+            None,
+            y,
+            qa,
+            dact,
+            sact,
+            n,
+            up_off_bytes / 4,
+            up_stride_bytes / 4,
+            row_width,
+            gate_stride_bytes / 4,
+            gate_row_width,
+            gate_block_width / 4,
+            None,
+        );
+    }
+
+    /// The dispatch of a `-DQ8` `silu_mul.comp` build `name`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the kernel, then one argument per binding and push constant"
+    )]
+    fn gated_mul_q8(
+        &self,
+        name: &'static str,
+        spv: &[u32],
+        gate: &dyn Buffer,
+        up: &dyn Buffer,
+        weights: Option<&dyn Buffer>,
+        y: &dyn Buffer,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        sact: &dyn Buffer,
+        n: usize,
+        up_off: usize,
+        up_stride: usize,
+        row_width: usize,
+        gate_stride: usize,
+        gate_row_width: usize,
+        gate_block_width: usize,
+        clamp: Option<f32>,
+    ) {
         let k = self
             .be
-            .kernel_sg("silu_mul_q8", crate::kernels::silu_mul_q8_spv(), 6, 36, 32);
+            .kernel_sg(name, spv, 6 + usize::from(weights.is_some()), 36, 32);
         let mut push = [0u8; 36];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(up_off as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(up_stride as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(row_width as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&(gate_stride as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&(gate_row_width as u32).to_ne_bytes());
+        push[24..28].copy_from_slice(&(gate_block_width as u32).to_ne_bytes());
         push[28..32].copy_from_slice(&(u32::from(clamp.is_some())).to_ne_bytes());
         push[32..36].copy_from_slice(&clamp.unwrap_or(0.0).to_ne_bytes());
+        let groups = (n as u32).div_ceil(64);
+        let mut binds = Vec::with_capacity(7);
+        binds.push(Self::vkb(gate));
+        binds.push(Self::vkb(up));
+        if let Some(weights) = weights {
+            binds.push(Self::vkb(weights));
+        }
+        binds.extend([
+            Self::vkb(y),
+            Self::vkb(qa),
+            Self::vkb(dact),
+            Self::vkb(sact),
+        ]);
         self.rounds(Rounds::ActInt8(Q8_PLAIN));
-        self.dispatch_wide(
-            k,
-            &[
-                Self::vkb(gate),
-                Self::vkb(up),
-                Self::vkb(y),
-                Self::vkb(qa),
-                Self::vkb(dact),
-                Self::vkb(sact),
-            ],
-            4,
-            &push,
-            (n as u32).div_ceil(64),
-        );
+        self.dispatch_wide(k, &binds, 4, &push, groups);
     }
 
     /// Batched strided row copy in ONE dispatch (word granularity): `rows` slices of `nw` u32
@@ -729,6 +979,57 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Elementwise sigmoid gate + `quant_q8`: `y[i] = a[i] * sigmoid(b[idx(i)])` and
+    /// `(qa, dact, sact)` in one dispatch (`mul_sigmoid.comp`'s `-DQ8` build). Bit-identical to
+    /// [`Self::mul_sigmoid`] followed by [`Self::quant_q8`]. The interleaved gate read keeps its
+    /// `gate_stride_el`, `gate_row_width`, `gate_block_width` params. Caller guarantees
+    /// `n > 0 && n % 32 == 0`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant"
+    )]
+    pub fn mul_sigmoid_q8(
+        &self,
+        a: &dyn Buffer,
+        b: &dyn Buffer,
+        y: &dyn Buffer,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        sact: &dyn Buffer,
+        n: usize,
+        gate_stride_el: usize,
+        gate_row_width: usize,
+        gate_block_width: usize,
+    ) {
+        let kern = self.be.kernel_sg(
+            "mul_sigmoid_q8",
+            crate::kernels::mul_sigmoid_q8_spv(),
+            6,
+            16,
+            32,
+        );
+        let mut push = [0u8; 16];
+        push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(gate_stride_el as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(gate_row_width as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(gate_block_width as u32).to_ne_bytes());
+        self.rounds(Rounds::ActInt8(Q8_PLAIN));
+        self.dispatch_wide(
+            kern,
+            &[
+                Self::vkb(a),
+                Self::vkb(b),
+                Self::vkb(y),
+                Self::vkb(qa),
+                Self::vkb(dact),
+                Self::vkb(sact),
+            ],
+            4,
+            &push,
+            (n as u32).div_ceil(64),
+        );
+    }
+
     /// Per-head sigmoid gate (`Op::HeadGate`): `y[i] = x[i] * sigmoid(g[i / head_dim])` over `n`
     /// elements, `g` holding one logit per head per row. See shaders/head_gate.comp.
     pub fn head_gate(
@@ -750,6 +1051,48 @@ impl<'a> Recorder<'a> {
             kern,
             &[Self::vkb(x), Self::vkb(g), Self::vkb(y)],
             1,
+            &push,
+            (n as u32).div_ceil(256),
+        );
+    }
+
+    /// Per-head sigmoid gate + `quant_q8` (`head_gate.comp`'s `-DQ8` build): `y[i]` and
+    /// `(qa, dact, sact)` in one dispatch, in place when `y` aliases `x`. Bit-identical to
+    /// [`Self::head_gate`] followed by [`Self::quant_q8`]. Caller guarantees
+    /// `n > 0 && n % 32 == 0` with each row width (`head_dim` × heads) a multiple of 32.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant"
+    )]
+    pub fn head_gate_q8(
+        &self,
+        x: &dyn Buffer,
+        g: &dyn Buffer,
+        y: &dyn Buffer,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        sact: &dyn Buffer,
+        n: usize,
+        head_dim: usize,
+    ) {
+        let kern = self
+            .be
+            .kernel_sg("head_gate_q8", crate::kernels::head_gate_q8_spv(), 6, 8, 32);
+        let mut push = [0u8; 8];
+        push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(head_dim as u32).to_ne_bytes());
+        self.rounds(Rounds::ActInt8(Q8_PLAIN));
+        self.dispatch_wide(
+            kern,
+            &[
+                Self::vkb(x),
+                Self::vkb(g),
+                Self::vkb(y),
+                Self::vkb(qa),
+                Self::vkb(dact),
+                Self::vkb(sact),
+            ],
+            4,
             &push,
             (n as u32).div_ceil(256),
         );
@@ -1064,9 +1407,107 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// Prism's block Walsh-Hadamard transform over `rows` rows of `n` (`Op::Hadamard`, whose
-    /// geometry `infr_core::graph::check_hadamard` has checked); in place allowed (`x` may equal
-    /// `y`). Refuses an element count past the shader's `uint` index rather than truncating it.
+    /// The `hadamard.comp` build serving `block` and `q8`: its stem, SPIR-V, chunk, and whether
+    /// it must be pinned to a 32-lane subgroup. Blocks 512/1024 take their shuffle builds when the
+    /// device admits the pin; otherwise they fall back to the wide shared-memory build.
+    pub(crate) fn hadamard_build(
+        be: &VulkanBackend,
+        block: usize,
+        q8: bool,
+    ) -> (&'static str, &'static [u32], usize, bool) {
+        if block <= HADAMARD_NARROW_BLOCK {
+            return if q8 {
+                (
+                    "hadamard_s128_q8",
+                    crate::kernels::hadamard_narrow_q8_spv(),
+                    HADAMARD_NARROW_BLOCK,
+                    true,
+                )
+            } else {
+                (
+                    "hadamard_s128",
+                    crate::kernels::hadamard_narrow_spv(),
+                    HADAMARD_NARROW_BLOCK,
+                    false,
+                )
+            };
+        }
+        // The 512/1024 shuffle builds' inner stages use `subgroupShuffleXor`, which needs the
+        // device's compute-stage subgroup shuffle operation. Short-circuit on the block first, and
+        // admit only the build that can actually serve it.
+        let shuffle = be.shared.subgroup_shuffle;
+        if shuffle && block == HADAMARD_S512_BLOCK {
+            let pinned = be.kernel_limits().admits(
+                if q8 {
+                    crate::kernels::hadamard_s512_q8_spv()
+                } else {
+                    crate::kernels::hadamard_s512_spv()
+                },
+                crate::spec::Shape::Pinned(32),
+                be.shared.wave64,
+            );
+            if pinned {
+                return if q8 {
+                    (
+                        "hadamard_s512_q8",
+                        crate::kernels::hadamard_s512_q8_spv(),
+                        HADAMARD_S512_BLOCK,
+                        true,
+                    )
+                } else {
+                    (
+                        "hadamard_s512",
+                        crate::kernels::hadamard_s512_spv(),
+                        HADAMARD_S512_BLOCK,
+                        true,
+                    )
+                };
+            }
+        }
+        if shuffle && block == HADAMARD_S1024_BLOCK {
+            let pinned = be.kernel_limits().admits(
+                if q8 {
+                    crate::kernels::hadamard_s1024_q8_spv()
+                } else {
+                    crate::kernels::hadamard_s1024_spv()
+                },
+                crate::spec::Shape::Pinned(32),
+                be.shared.wave64,
+            );
+            if pinned {
+                return if q8 {
+                    (
+                        "hadamard_s1024_q8",
+                        crate::kernels::hadamard_s1024_q8_spv(),
+                        HADAMARD_S1024_BLOCK,
+                        true,
+                    )
+                } else {
+                    (
+                        "hadamard_s1024",
+                        crate::kernels::hadamard_s1024_spv(),
+                        HADAMARD_S1024_BLOCK,
+                        true,
+                    )
+                };
+            }
+        }
+        if q8 {
+            (
+                "hadamard_q8",
+                crate::kernels::hadamard_q8_spv(),
+                block,
+                true,
+            )
+        } else {
+            ("hadamard", crate::kernels::hadamard_spv(), block, false)
+        }
+    }
+
+    /// Prism's block Walsh-Hadamard transform over `rows` rows of `n` (`Op::Hadamard` /
+    /// `Op::HadamardPerm`, whose geometry `infr_core::graph::check_hadamard` has checked); in place
+    /// allowed (`x` may equal `y` when `perm` is `None`). Refuses an element count past the
+    /// shader's `uint` index rather than truncating it.
     #[expect(
         clippy::too_many_arguments,
         reason = "one argument per binding and push constant"
@@ -1080,6 +1521,7 @@ impl<'a> Recorder<'a> {
         n: usize,
         block: usize,
         inverse: bool,
+        perm: Option<infr_core::graph::HadamardPerm>,
     ) -> Result<()> {
         let max_block = infr_core::graph::HADAMARD_MAX_BLOCK as usize;
         if block > max_block {
@@ -1094,21 +1536,23 @@ impl<'a> Recorder<'a> {
             )));
         };
         let blocks = total / block as u32;
-        // The build is fixed by the block alone: the narrow one takes chunks of
-        // `HADAMARD_NARROW_BLOCK` elements, so it serves the blocks that fit it, several to a
-        // workgroup; the wide one takes a workgroup per block.
-        let (name, spv, chunk) = if block <= HADAMARD_NARROW_BLOCK {
-            (
-                "hadamard_s128",
-                crate::kernels::hadamard_narrow_spv(),
-                HADAMARD_NARROW_BLOCK,
-            )
+        let (name, spv, chunk, pinned) = Self::hadamard_build(self.be, block, false);
+        let k = if pinned {
+            self.be.kernel_sg(name, spv, 3, 28, 32)
         } else {
-            ("hadamard", crate::kernels::hadamard_spv(), block)
+            self.be.kernel(name, spv, 3, 28)
         };
-        let k = self.be.kernel(name, spv, 3, 16);
-        let mut pc = Vec::with_capacity(16);
-        for w in [n as u32, block as u32, u32::from(inverse), blocks] {
+        let (perm_hd, perm_nk, perm_rep) = perm.map_or((0u32, 0u32, 0u32), |p| (p.hd, p.nk, p.rep));
+        let mut pc = Vec::with_capacity(28);
+        for w in [
+            n as u32,
+            block as u32,
+            u32::from(inverse),
+            blocks,
+            perm_hd,
+            perm_nk,
+            perm_rep,
+        ] {
             pc.extend_from_slice(&w.to_ne_bytes());
         }
         self.neutral();
@@ -1124,8 +1568,8 @@ impl<'a> Recorder<'a> {
 
     /// Fused Walsh-Hadamard transform + `quant_q8` (`hadamard.comp`'s `-DQ8` builds): writes `y`
     /// and `(qa, dact, sact)` in one dispatch. Bit-identical to [`Self::hadamard`] followed by
-    /// [`Self::quant_q8`]. In-place allowed (`x` may equal `y`). Caller guarantees `block >= 32`
-    /// and `n % 32 == 0`.
+    /// [`Self::quant_q8`]. In-place allowed (`x` may equal `y` when `perm` is `None`). Caller
+    /// guarantees `block >= 32` and `n % 32 == 0`.
     #[expect(
         clippy::too_many_arguments,
         reason = "one argument per binding and push constant"
@@ -1142,6 +1586,7 @@ impl<'a> Recorder<'a> {
         n: usize,
         block: usize,
         inverse: bool,
+        perm: Option<infr_core::graph::HadamardPerm>,
     ) -> Result<()> {
         let max_block = infr_core::graph::HADAMARD_MAX_BLOCK as usize;
         if block < 32 || block > max_block || !n.is_multiple_of(32) {
@@ -1156,18 +1601,19 @@ impl<'a> Recorder<'a> {
             )));
         };
         let blocks = total / block as u32;
-        let (name, spv, chunk) = if block <= HADAMARD_NARROW_BLOCK {
-            (
-                "hadamard_s128_q8",
-                crate::kernels::hadamard_narrow_q8_spv(),
-                HADAMARD_NARROW_BLOCK,
-            )
-        } else {
-            ("hadamard_q8", crate::kernels::hadamard_q8_spv(), block)
-        };
-        let k = self.be.kernel_sg(name, spv, 6, 16, 32);
-        let mut pc = Vec::with_capacity(16);
-        for w in [n as u32, block as u32, u32::from(inverse), blocks] {
+        let (name, spv, chunk, _) = Self::hadamard_build(self.be, block, true);
+        let k = self.be.kernel_sg(name, spv, 6, 28, 32);
+        let (perm_hd, perm_nk, perm_rep) = perm.map_or((0u32, 0u32, 0u32), |p| (p.hd, p.nk, p.rep));
+        let mut pc = Vec::with_capacity(28);
+        for w in [
+            n as u32,
+            block as u32,
+            u32::from(inverse),
+            blocks,
+            perm_hd,
+            perm_nk,
+            perm_rep,
+        ] {
             pc.extend_from_slice(&w.to_ne_bytes());
         }
         self.rounds(Rounds::ActInt8(Q8_PLAIN));

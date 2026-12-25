@@ -23,7 +23,7 @@ fn refuse_strided_x(x_stride: u32, what: &str) -> Result<()> {
     if x_stride != 0 {
         return Err(be(format!(
             "vulkan adapter: {what} with x_stride {x_stride} has no kernel — only \
-             Op::QkNormRope reads a strided x"
+             Op::QkNormRope and f16 Rope read a strided x"
         )));
     }
     Ok(())
@@ -63,6 +63,9 @@ pub(in crate::adapter) fn rmsnorm(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
         op_idx,
         rec,
         fused_add,
+        fused_rmsnorm_act_quant,
+        fused_mla_kv,
+        mode,
         pool,
         mmv_memo,
         ..
@@ -79,6 +82,72 @@ pub(in crate::adapter) fn rmsnorm(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
         unreachable!("`lower_op` sends only `Op::RmsNorm` here");
     };
     let (rows_n, dim_n) = (*rows as usize, *dim as usize);
+    if fused_rmsnorm_act_quant.contains_key(&op_idx)
+        && graph.desc(*x).dtype == infr_core::DType::F32
+        && graph.desc(*weight).dtype == infr_core::DType::F32
+        && graph.desc(*dst).dtype == infr_core::DType::F32
+    {
+        rec.rmsnorm_act_quant(r(*x)?, r(*weight)?, r(*dst)?, rows_n, dim_n, *eps);
+        return Ok(());
+    }
+    // An aliased `x == y` past the 1024-element shard width falls back to the non-wide
+    // single-workgroup kernel, which is race-free for an in-place norm; keep it unfused so the
+    // separate wide rmsnorm runs. `rows > 1` always uses the unsharded 256-thread kernel.
+    let shard_ok = crate::adapter::arena_scratch::q8_shard_ok(
+        rows_n,
+        dim_n,
+        crate::buffer::buffers_overlap(r(*x)?, r(*dst)?),
+    );
+    if let Some(&plan) = fused_mla_kv.get(&op_idx) {
+        let (key_len, kv_lora, qk_rope, rows) =
+            (plan.key_len, plan.kv_lora, plan.qk_rope, plan.rows as usize);
+        if kv_lora == 0
+            || qk_rope == 0
+            || !qk_rope.is_multiple_of(2)
+            || key_len != kv_lora + qk_rope
+        {
+            return Err(be(format!(
+                "vulkan adapter: mla_kv_norm_rope_write shape key_len {key_len} / kv_lora \
+                 {kv_lora} / qk_rope {qk_rope} is not a valid MLA key row"
+            )));
+        }
+        if graph.desc(plan.cache).dtype != infr_core::DType::F16 {
+            return Err(be(
+                "vulkan adapter: mla_kv_norm_rope_write requires an F16 cache",
+            ));
+        }
+        let rope_pos = match mode {
+            RopeMode::Static(map) => *map.get(&plan.positions.0).ok_or_else(|| {
+                be("vulkan adapter: mla_kv_norm_rope_write has no positions entry")
+            })?,
+            // Static-only: eligibility refuses every such graph replay (`Op::Mla` / `Op::LightningIndexer` / f32 `Rope`).
+            RopeMode::Dynamic(_) => {
+                return Err(be(
+                    "vulkan adapter: fused mla_kv_norm_rope_write is static-only",
+                ));
+            }
+        };
+        let ff = match plan.freq_factors {
+            Some(f) => Some(r(f)?),
+            None => None,
+        };
+        let rf = be_.rope_freq_table(plan.theta, qk_rope as usize)?;
+        rec.mla_kv_norm_rope_write(
+            r(plan.src)?,
+            r(plan.weight)?,
+            &*rf,
+            ff,
+            r(plan.cache)?,
+            rows,
+            key_len as usize,
+            kv_lora as usize,
+            qk_rope as usize,
+            plan.pos as usize,
+            rope_pos,
+            plan.eps,
+        );
+        return Ok(());
+    }
     let width_ok = if rows_n == 1 {
         let single_pass_wg = dim_n <= 256
             || (be_.tuning().rmsnorm_wide
@@ -100,6 +169,7 @@ pub(in crate::adapter) fn rmsnorm(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
         && dim_n.is_multiple_of(32)
         && be_.tuning().rmsnorm_fuse_q8
         && width_ok
+        && shard_ok
         && graph.desc(*x).dtype == infr_core::DType::F32
         && graph.desc(*dst).dtype == infr_core::DType::F32
         && let Some(consumer) =
@@ -124,6 +194,127 @@ pub(in crate::adapter) fn rmsnorm(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
     Ok(())
 }
 
+/// Fused `Add(a, b -> add_dst) + RmsNorm(add_dst, w -> dst)`: computes `res = a + b` (updating
+/// `add_dst`) and `dst = rmsnorm(a + b) * w`, optionally fusing the `quant_q8` for the next
+/// consumer `Linear` (mirroring [`rmsnorm`]'s `-DQ8` path).
+pub(in crate::adapter) fn add_rmsnorm(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
+    let r = cx.resolver();
+    let LowerCtx {
+        be_,
+        graph,
+        bindings,
+        op_idx,
+        rec,
+        fused_add,
+        pool,
+        mmv_memo,
+        ..
+    } = cx;
+    let Op::Add {
+        a,
+        b,
+        dst: residual,
+        ..
+    } = op
+    else {
+        unreachable!("`lower_op` sends only `Op::Add` here");
+    };
+    let norm_idx = op_idx + 1;
+    let Op::RmsNorm {
+        weight,
+        dst,
+        rows,
+        dim,
+        eps,
+        ..
+    } = graph
+        .ops
+        .get(norm_idx)
+        .expect("an `add_rms_norm` plan always has the RmsNorm at idx + 1")
+    else {
+        unreachable!("`add_rms_norm` plans only an `Op::Add` followed by `Op::RmsNorm`");
+    };
+    let (rows_n, dim_n) = (*rows as usize, *dim as usize);
+    // In-place residual add (`residual`/`dst` aliasing `a` or `b`) past the 1024-element shard
+    // width takes the non-wide single-workgroup kernel, which is race-free for an in-place add;
+    // keep it unfused so the separate wide add+rmsnorm runs. `rows > 1` always uses the
+    // unsharded 256-thread kernel.
+    let shard_ok = crate::adapter::arena_scratch::q8_shard_ok(
+        rows_n,
+        dim_n,
+        crate::buffer::buffers_overlap(r(*a)?, r(*residual)?)
+            || crate::buffer::buffers_overlap(r(*b)?, r(*residual)?)
+            || crate::buffer::buffers_overlap(r(*a)?, r(*dst)?)
+            || crate::buffer::buffers_overlap(r(*b)?, r(*dst)?),
+    );
+    let q8_ok = be_.kernel_limits().admits(
+        crate::kernels::add_rmsnorm_q8_spv(),
+        crate::spec::Shape::Pinned(32),
+        be_.shared.wave64,
+    );
+    let wide_q8_ok = be_.kernel_limits().admits(
+        crate::kernels::add_rmsnorm_wide_q8_spv(),
+        crate::spec::Shape::Pinned(32),
+        be_.shared.wave64,
+    );
+    let width_ok = if rows_n == 1 {
+        let single_pass_wg = (dim_n <= 256 && q8_ok) || (be_.tuning().rmsnorm_wide && wide_q8_ok);
+        dim_n <= be_.tuning().rmsnorm_fuse_q8_max_dim && single_pass_wg
+    } else {
+        q8_ok
+    };
+    if rows_n > 0
+        && dim_n > 0
+        && dim_n.is_multiple_of(32)
+        && be_.tuning().rmsnorm_fuse_q8
+        && width_ok
+        && shard_ok
+        && graph.desc(*a).dtype == infr_core::DType::F32
+        && graph.desc(*b).dtype == infr_core::DType::F32
+        && graph.desc(*weight).dtype == infr_core::DType::F32
+        && graph.desc(*residual).dtype == infr_core::DType::F32
+        && graph.desc(*dst).dtype == infr_core::DType::F32
+        && let Some(consumer) = next_linear_q8_consumer_at(
+            be_,
+            bindings,
+            graph,
+            fused_add,
+            norm_idx + 1,
+            *dst,
+            rows_n,
+            dim_n,
+        )
+    {
+        let q8 = alloc_q8_pooled(pool, be_, consumer.alloc_rows, dim_n, consumer.tags)?;
+        rec.add_rmsnorm_q8(
+            r(*a)?,
+            r(*b)?,
+            r(*weight)?,
+            r(*residual)?,
+            r(*dst)?,
+            pool[&q8.qa].as_ref(),
+            pool[&q8.dact].as_ref(),
+            pool[&q8.sact].as_ref(),
+            rows_n,
+            dim_n,
+            *eps,
+        );
+        *mmv_memo = Some(MmvMemo::q8(*dst, rows_n, dim_n, consumer.memo_tag, &q8));
+        return Ok(());
+    }
+    rec.add_rmsnorm(
+        r(*a)?,
+        r(*b)?,
+        r(*weight)?,
+        r(*residual)?,
+        r(*dst)?,
+        rows_n,
+        dim_n,
+        *eps,
+    );
+    Ok(())
+}
+
 pub(in crate::adapter) fn rmsnorm_add(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
     let r = cx.resolver();
     let LowerCtx { rec, .. } = cx;
@@ -134,6 +325,7 @@ pub(in crate::adapter) fn rmsnorm_add(cx: LowerCtx<'_, '_>, op: &Op) -> Result<(
         rows,
         dim,
         eps,
+        scale,
     } = op
     else {
         unreachable!("`lower_op` sends only `Op::RmsNormAdd` here");
@@ -145,6 +337,7 @@ pub(in crate::adapter) fn rmsnorm_add(cx: LowerCtx<'_, '_>, op: &Op) -> Result<(
         *rows as usize,
         *dim as usize,
         *eps,
+        *scale,
     );
     Ok(())
 }
@@ -152,7 +345,15 @@ pub(in crate::adapter) fn rmsnorm_add(cx: LowerCtx<'_, '_>, op: &Op) -> Result<(
 /// Mean-centred LayerNorm (deepseek32's `indexer_k_norm`) — the family's one non-RMS norm.
 pub(in crate::adapter) fn layernorm(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
     let r = cx.resolver();
-    let LowerCtx { rec, .. } = cx;
+    let LowerCtx {
+        be_,
+        graph,
+        op_idx,
+        mode,
+        rec,
+        fused_indexer_kv,
+        ..
+    } = cx;
     let Op::LayerNorm {
         x,
         weight,
@@ -165,6 +366,57 @@ pub(in crate::adapter) fn layernorm(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()>
     else {
         unreachable!("`lower_op` sends only `Op::LayerNorm` here");
     };
+    if let Some(&plan) = fused_indexer_kv.get(&op_idx) {
+        let (rows, hd, rd) = (
+            plan.rows as usize,
+            plan.head_dim as usize,
+            plan.rope_dim as usize,
+        );
+        let max_hd = infr_core::fusion::INDEXER_KV_WRITE_MAX_HD;
+        if hd > max_hd as usize {
+            return Err(be(format!(
+                "vulkan adapter: indexer_kv_write head_dim {hd} exceeds the kernel's \
+                 {max_hd}-element shared staging"
+            )));
+        }
+        if rd == 0 || !rd.is_multiple_of(2) || rd > hd {
+            return Err(be(format!(
+                "vulkan adapter: indexer_kv_write rope_dim {rd} / head_dim {hd} has no kernel"
+            )));
+        }
+        if graph.desc(plan.cache).dtype != infr_core::DType::F16 {
+            return Err(be("vulkan adapter: indexer_kv_write requires an F16 cache"));
+        }
+        let rope_pos = match mode {
+            RopeMode::Static(map) => *map
+                .get(&plan.positions.0)
+                .ok_or_else(|| be("vulkan adapter: indexer_kv_write has no positions entry"))?,
+            // Static-only: eligibility refuses every such graph replay (`Op::Mla` / `Op::LightningIndexer` / f32 `Rope`).
+            RopeMode::Dynamic(_) => {
+                return Err(be("vulkan adapter: fused indexer_kv_write is static-only"));
+            }
+        };
+        let ff = match plan.freq_factors {
+            Some(f) => Some(r(f)?),
+            None => None,
+        };
+        let rf = be_.rope_freq_table(plan.theta, rd)?;
+        rec.indexer_kv_write(
+            r(plan.x)?,
+            r(plan.weight)?,
+            r(plan.bias)?,
+            &*rf,
+            ff,
+            r(plan.cache)?,
+            rows,
+            hd,
+            rd,
+            plan.pos as usize,
+            rope_pos,
+            plan.eps,
+        );
+        return Ok(());
+    }
     rec.layernorm(
         r(*x)?,
         r(*weight)?,
@@ -232,6 +484,8 @@ pub(in crate::adapter) fn qk_norm_rope(cx: LowerCtx<'_, '_>, op: &Op) -> Result<
         eps,
         freq_factors,
         x_stride,
+        x_off,
+        x_head_stride,
         ..
     } = op
     else {
@@ -245,12 +499,6 @@ pub(in crate::adapter) fn qk_norm_rope(cx: LowerCtx<'_, '_>, op: &Op) -> Result<
     // The strided (interleaved q+gate) kernels have no frequency-factor build and the ff
     // builds read `x` densely, so the pair has no kernel at all — refuse rather than read
     // the wrong rows.
-    if *x_stride > 0 && freq_factors.is_some() {
-        return Err(be(
-            "vulkan adapter: Op::QkNormRope with both x_stride and freq_factors has no \
-             kernel — the strided builds take no frequency factors",
-        ));
-    }
     // `qk_norm_rope.comp` stages one head in `shared float xs[QK_NORM_ROPE_MAX_HD]`.
     if *head_dim > QK_NORM_ROPE_MAX_HD {
         return Err(be(format!(
@@ -258,12 +506,24 @@ pub(in crate::adapter) fn qk_norm_rope(cx: LowerCtx<'_, '_>, op: &Op) -> Result<
              {QK_NORM_ROPE_MAX_HD}-element shared head buffer"
         )));
     }
-    let (out_buf, fused, kcap) = if let Some(&(cache, pos)) = fused_kv_write.get(&op_idx) {
+    let (out_buf, fused, kcap, cache_q8) = if let Some(kv) = fused_kv_write.get(&op_idx) {
+        let cache = kv.cache();
         let row = (*n_head as usize) * (*head_dim as usize);
-        (r(cache)?, Some(pos), graph.desc(cache).numel() / row.max(1))
+        let cap_rows = graph.desc(cache).numel() / row.max(1);
+        (
+            r(cache)?,
+            Some(kv.pos()),
+            cap_rows,
+            matches!(graph.desc(cache).dtype, infr_core::DType::Q8_0),
+        )
     } else {
-        (r(*dst)?, None, 0)
+        (r(*dst)?, None, 0, false)
     };
+    if cache_q8 && kcap == 0 {
+        return Err(be(
+            "vulkan adapter: Q8_0 fused QkNormRope write needs a non-zero cache row capacity",
+        ));
+    }
     // #74: fork to the BDA path ONLY when the fused K write lands in the KV cache (which
     // exposes a device address); the un-fused Q-scratch write (Activations, no address) stays
     // on the bound build. `out_buf` stays bound at its write slot in the `_at` method for the
@@ -277,41 +537,30 @@ pub(in crate::adapter) fn qk_norm_rope(cx: LowerCtx<'_, '_>, op: &Op) -> Result<
                 Some(f) => Some(r(*f)?),
                 None => None,
             };
-            if *x_stride > 0 && ff.is_none() {
-                // Interleaved q+g buffer: read query with stride, skip CopyStrided per head.
-                match y_addr {
-                    Some(a) => rec.qk_norm_rope_interleaved_at(
-                        r(*x)?,
-                        r(*weight)?,
-                        out_buf,
-                        a,
-                        *rows as usize,
-                        *n_head as usize,
-                        *head_dim as usize,
-                        *rope_dim as usize,
-                        *theta,
-                        &*rf,
-                        rope_pos[&positions.0],
-                        fused.unwrap_or(0),
-                        *eps,
-                        *x_stride as usize,
-                    ),
-                    None => rec.qk_norm_rope_interleaved(
-                        r(*x)?,
-                        r(*weight)?,
-                        out_buf,
-                        *rows as usize,
-                        *n_head as usize,
-                        *head_dim as usize,
-                        *rope_dim as usize,
-                        *theta,
-                        &*rf,
-                        rope_pos[&positions.0],
-                        fused.unwrap_or(0),
-                        *eps,
-                        *x_stride as usize,
-                    ),
-                }
+            if cache_q8 {
+                let a = y_addr.ok_or_else(|| {
+                    be("vulkan adapter: fused Q8 QkNormRope cache has no device address")
+                })?;
+                rec.qk_norm_rope_q8_at(
+                    r(*x)?,
+                    r(*weight)?,
+                    out_buf,
+                    a,
+                    *rows as usize,
+                    *n_head as usize,
+                    *head_dim as usize,
+                    *rope_dim as usize,
+                    *theta,
+                    &*rf,
+                    rope_pos[&positions.0],
+                    fused.unwrap_or(0),
+                    *eps,
+                    kcap,
+                    ff,
+                    *x_off as usize,
+                    *x_stride as usize,
+                    *x_head_stride as usize,
+                );
             } else {
                 match y_addr {
                     Some(a) => rec.qk_norm_rope_at(
@@ -329,6 +578,9 @@ pub(in crate::adapter) fn qk_norm_rope(cx: LowerCtx<'_, '_>, op: &Op) -> Result<
                         fused.unwrap_or(0),
                         *eps,
                         ff,
+                        *x_off as usize,
+                        *x_stride as usize,
+                        *x_head_stride as usize,
                     ),
                     None => rec.qk_norm_rope(
                         r(*x)?,
@@ -344,6 +596,9 @@ pub(in crate::adapter) fn qk_norm_rope(cx: LowerCtx<'_, '_>, op: &Op) -> Result<
                         fused.unwrap_or(0),
                         *eps,
                         ff,
+                        *x_off as usize,
+                        *x_stride as usize,
+                        *x_head_stride as usize,
                     ),
                 }
             } // x_stride > 0
@@ -358,52 +613,30 @@ pub(in crate::adapter) fn qk_norm_rope(cx: LowerCtx<'_, '_>, op: &Op) -> Result<
             // `out_base_mul` is the 0/1 multiplier the shader scales by pos (then internally
             // by nheads*hd): 1 → write cache row pos, 0 → write row 0 of the Q scratch.
             let out_base_mul = usize::from(fused.is_some());
-            if *x_stride > 0 && ff.is_none() {
-                // The interleaved `_dyn` build writes row `pos` with no ring modulo (the
-                // plain build takes `kcap`), so a replayed fused K write into a ring cache
-                // would land past the ring once pos outran its rows.
-                if let Some(&(cache, _)) = fused_kv_write.get(&op_idx)
-                    && may_be_ring_cache(graph, cache)
-                {
-                    return Err(be(
-                        "vulkan adapter: record-once Op::QkNormRope with x_stride \
-                             cannot write a sliding-window ring KV cache — the \
-                             interleaved dyn kernel has no ring row mapping",
-                    ));
-                }
-                match y_addr {
-                    Some(a) => rec.qk_norm_rope_interleaved_dyn_at(
-                        r(*x)?,
-                        r(*weight)?,
-                        *params,
-                        out_buf,
-                        a,
-                        *rows as usize,
-                        *n_head as usize,
-                        *head_dim as usize,
-                        *rope_dim as usize,
-                        *theta,
-                        &*rf,
-                        out_base_mul,
-                        *eps,
-                        *x_stride as usize,
-                    ),
-                    None => rec.qk_norm_rope_interleaved_dyn(
-                        r(*x)?,
-                        r(*weight)?,
-                        *params,
-                        out_buf,
-                        *rows as usize,
-                        *n_head as usize,
-                        *head_dim as usize,
-                        *rope_dim as usize,
-                        *theta,
-                        &*rf,
-                        out_base_mul,
-                        *eps,
-                        *x_stride as usize,
-                    ),
-                }
+            if cache_q8 {
+                let a = y_addr.ok_or_else(|| {
+                    be("vulkan adapter: fused Q8 QkNormRope cache has no device address")
+                })?;
+                rec.qk_norm_rope_q8_dyn_at(
+                    r(*x)?,
+                    r(*weight)?,
+                    *params,
+                    ff,
+                    out_buf,
+                    a,
+                    *rows as usize,
+                    *n_head as usize,
+                    *head_dim as usize,
+                    *rope_dim as usize,
+                    *theta,
+                    &*rf,
+                    out_base_mul,
+                    *eps,
+                    kcap,
+                    *x_off as usize,
+                    *x_stride as usize,
+                    *x_head_stride as usize,
+                );
             } else {
                 let kc = if out_base_mul > 0 { kcap } else { 0 };
                 match y_addr {
@@ -423,6 +656,9 @@ pub(in crate::adapter) fn qk_norm_rope(cx: LowerCtx<'_, '_>, op: &Op) -> Result<
                         out_base_mul,
                         *eps,
                         kc,
+                        *x_off as usize,
+                        *x_stride as usize,
+                        *x_head_stride as usize,
                     ),
                     None => rec.qk_norm_rope_dyn(
                         r(*x)?,
@@ -439,6 +675,9 @@ pub(in crate::adapter) fn qk_norm_rope(cx: LowerCtx<'_, '_>, op: &Op) -> Result<
                         out_base_mul,
                         *eps,
                         kc,
+                        *x_off as usize,
+                        *x_stride as usize,
+                        *x_head_stride as usize,
                     ),
                 }
             } // x_stride > 0
@@ -460,6 +699,7 @@ pub(in crate::adapter) fn rope(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
         op_idx,
         rec,
         fused_kv_write,
+        fused_rope_gain,
         mode,
         ..
     } = cx;
@@ -476,11 +716,55 @@ pub(in crate::adapter) fn rope(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
         neox,
         backward,
         x_stride,
+        x_off,
+        bias,
     } = op
     else {
         unreachable!("`lower_op` sends only `Op::Rope` here");
     };
-    refuse_strided_x(*x_stride, "Op::Rope")?;
+    if let Some(&mul_idx) = fused_rope_gain.get(&op_idx) {
+        let gain_vec = match graph.ops.get(mul_idx) {
+            Some(Op::MulVec { vec, .. }) => *vec,
+            _ => {
+                return Err(be(
+                    "vulkan adapter: fused rope_gain lacks its absorbed MulVec",
+                ));
+            }
+        };
+        if !*neox || *backward || *x_stride != 0 || *x_off != 0 || bias.is_some() || *x != *dst {
+            return Err(be(
+                "vulkan adapter: fused rope_gain only covers in-place NEOX f32 Rope",
+            ));
+        }
+        let rope_pos = match mode {
+            RopeMode::Static(map) => *map
+                .get(&positions.0)
+                .ok_or_else(|| be("vulkan adapter: fused rope_gain has no positions entry"))?,
+            // Static-only: eligibility refuses every such graph replay (`Op::Mla` / `Op::LightningIndexer` / f32 `Rope`).
+            RopeMode::Dynamic(_) => {
+                return Err(be("vulkan adapter: fused rope_gain is static-only"));
+            }
+        };
+        let ff = match freq_factors {
+            Some(f) => Some(r(*f)?),
+            None => None,
+        };
+        let rf = be_.rope_freq_table(*theta, *rope_dim as usize)?;
+        rec.rope_gain(
+            r(*x)?,
+            &*rf,
+            ff,
+            r(gain_vec)?,
+            r(*dst)?,
+            *rows as usize,
+            *n_head as usize,
+            *head_dim as usize,
+            *rope_dim as usize,
+            *theta,
+            rope_pos,
+        );
+        return Ok(());
+    }
     let f16_out = matches!(graph.desc(*dst).dtype, infr_core::DType::F16);
     // NEOX (deepseek32's indexer): only the static f32 builds carry `-DNEOX`.
     // Dropping it silently would rotate the wrong element pairs — fluent nonsense, no
@@ -501,46 +785,407 @@ pub(in crate::adapter) fn rope(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
         ));
     }
     let ff = freq_factors.map(r).transpose()?;
-    let (out_buf, fused) = if let Some(&(cache, pos)) = fused_kv_write.get(&op_idx) {
-        (r(cache)?, Some(pos))
+    let (out_buf, fused, cache_q8, l2norm, cap_rows) =
+        if let Some(kv) = fused_kv_write.get(&op_idx).copied() {
+            let cache = kv.cache();
+            let row = (*n_head as usize) * (*head_dim as usize);
+            let cap_rows = graph.desc(cache).numel() / row.max(1);
+            (
+                r(cache)?,
+                Some(kv.pos()),
+                matches!(graph.desc(cache).dtype, infr_core::DType::Q8_0),
+                kv.is_l2norm(),
+                cap_rows,
+            )
+        } else {
+            (r(*dst)?, None, false, false, 0)
+        };
+    let (l2_w, l2_eps) = if l2norm {
+        match graph.ops.get(op_idx + 1) {
+            Some(Op::QkNorm {
+                weight: Some(w),
+                eps,
+                ..
+            }) => (Some(*w), *eps),
+            _ => {
+                return Err(be(
+                    "vulkan adapter: fused post-RoPE norm chain lacks its QkNorm weight",
+                ));
+            }
+        }
     } else {
-        (r(*dst)?, None)
+        (None, 0.0)
     };
+    if cache_q8 && cap_rows == 0 {
+        return Err(be(
+            "vulkan adapter: Q8_0 fused Rope write needs a non-zero cache row capacity",
+        ));
+    }
     // #74: fork to the BDA path when the fused K write lands in the KV cache (device address
     // present); the un-fused Q-scratch write stays bound. `out_buf` stays bound at its write
     // slot in the `_at` method for the store→read barrier.
     let y_addr = out_buf.device_addr();
     // The per-pair frequencies, the CPU reference's table (bit-identical angles).
     let rf = be_.rope_freq_table(*theta, *rope_dim as usize)?;
+    let (rows_n, nh, hd, rd) = (
+        *rows as usize,
+        *n_head as usize,
+        *head_dim as usize,
+        *rope_dim as usize,
+    );
+    let addressed = bias.is_some() || *x_off != 0 || *x_stride != 0;
+    if addressed {
+        if !f16_out || *neox || *backward || freq_factors.is_some() || l2norm {
+            return Err(be(
+                "vulkan adapter: strided/bias Rope supports the f16 NORM forward form only",
+            ));
+        }
+        let bbuf = match bias {
+            Some(b) => Some(r(*b)?),
+            None => None,
+        };
+        let (xoff, xstride) = (*x_off as usize, *x_stride as usize);
+        match mode {
+            RopeMode::Static(rope_pos) => {
+                let pos0 = rope_pos[&positions.0];
+                let row0 = fused.unwrap_or(0);
+                if cache_q8 {
+                    let a = y_addr.ok_or_else(|| {
+                        be("vulkan adapter: fused Q8 KV write cache has no device address")
+                    })?;
+                    let (name, spv) = if bbuf.is_some() {
+                        (
+                            "rope_f16_q8_bias_bda",
+                            crate::kernels::rope_f16_q8_bias_bda_spv as fn() -> &'static [u32],
+                        )
+                    } else {
+                        (
+                            "rope_f16_q8_strided_bda",
+                            crate::kernels::rope_f16_q8_strided_bda_spv as fn() -> &'static [u32],
+                        )
+                    };
+                    rec.rope_f16_addressed_at(
+                        name,
+                        spv,
+                        r(*x)?,
+                        bbuf,
+                        out_buf,
+                        a,
+                        rows_n,
+                        nh,
+                        hd,
+                        rd,
+                        *theta,
+                        &*rf,
+                        pos0,
+                        row0,
+                        xoff,
+                        xstride,
+                        cap_rows,
+                    );
+                } else if let Some(a) = y_addr {
+                    let (name, spv) = if bbuf.is_some() {
+                        (
+                            "rope_f16_bias_bda",
+                            crate::kernels::rope_f16_bias_bda_spv as fn() -> &'static [u32],
+                        )
+                    } else {
+                        (
+                            "rope_f16_strided_bda",
+                            crate::kernels::rope_f16_strided_bda_spv as fn() -> &'static [u32],
+                        )
+                    };
+                    rec.rope_f16_addressed_at(
+                        name,
+                        spv,
+                        r(*x)?,
+                        bbuf,
+                        out_buf,
+                        a,
+                        rows_n,
+                        nh,
+                        hd,
+                        rd,
+                        *theta,
+                        &*rf,
+                        pos0,
+                        row0,
+                        xoff,
+                        xstride,
+                        0,
+                    );
+                } else {
+                    let (name, spv) = if bbuf.is_some() {
+                        (
+                            "rope_f16_bias",
+                            crate::kernels::rope_f16_bias_spv as fn() -> &'static [u32],
+                        )
+                    } else {
+                        (
+                            "rope_f16_strided",
+                            crate::kernels::rope_f16_strided_spv as fn() -> &'static [u32],
+                        )
+                    };
+                    rec.rope_f16_addressed(
+                        name,
+                        spv,
+                        r(*x)?,
+                        bbuf,
+                        out_buf,
+                        rows_n,
+                        nh,
+                        hd,
+                        rd,
+                        *theta,
+                        &*rf,
+                        pos0,
+                        row0,
+                        xoff,
+                        xstride,
+                    );
+                }
+                return Ok(());
+            }
+            RopeMode::Dynamic(params) => {
+                let out_base_mul = usize::from(fused.is_some());
+                // The non-Q8 `rope_f16_dyn*` builds write row `pos` with no ring modulo; an SWA
+                // ring cache would land past its rows once the position outruns them.
+                if !cache_q8
+                    && fused.is_some()
+                    && let Some(kv) = fused_kv_write.get(&op_idx).copied()
+                    && may_be_ring_cache(graph, kv.cache())
+                {
+                    return Err(be(
+                        "vulkan adapter: record-once strided/bias Op::Rope cannot write a \
+                         sliding-window ring KV cache — rope_f16_dyn has no ring row mapping",
+                    ));
+                }
+                if cache_q8 {
+                    let a = y_addr.ok_or_else(|| {
+                        be("vulkan adapter: fused Q8 KV write cache has no device address")
+                    })?;
+                    let (name, spv) = if bbuf.is_some() {
+                        (
+                            "rope_f16_q8_dyn_bias_bda",
+                            crate::kernels::rope_f16_q8_dyn_bias_bda_spv as fn() -> &'static [u32],
+                        )
+                    } else {
+                        (
+                            "rope_f16_q8_dyn_strided_bda",
+                            crate::kernels::rope_f16_q8_dyn_strided_bda_spv
+                                as fn() -> &'static [u32],
+                        )
+                    };
+                    rec.rope_f16_addressed_dyn(
+                        name,
+                        spv,
+                        r(*x)?,
+                        *params,
+                        bbuf,
+                        out_buf,
+                        Some(a),
+                        rows_n,
+                        nh,
+                        hd,
+                        rd,
+                        *theta,
+                        &*rf,
+                        out_base_mul,
+                        xoff,
+                        xstride,
+                        cap_rows,
+                    );
+                } else if let Some(a) = y_addr {
+                    let (name, spv) = if bbuf.is_some() {
+                        (
+                            "rope_f16_dyn_bias_bda",
+                            crate::kernels::rope_f16_dyn_bias_bda_spv as fn() -> &'static [u32],
+                        )
+                    } else {
+                        (
+                            "rope_f16_dyn_strided_bda",
+                            crate::kernels::rope_f16_dyn_strided_bda_spv as fn() -> &'static [u32],
+                        )
+                    };
+                    rec.rope_f16_addressed_dyn(
+                        name,
+                        spv,
+                        r(*x)?,
+                        *params,
+                        bbuf,
+                        out_buf,
+                        Some(a),
+                        rows_n,
+                        nh,
+                        hd,
+                        rd,
+                        *theta,
+                        &*rf,
+                        out_base_mul,
+                        xoff,
+                        xstride,
+                        0,
+                    );
+                } else {
+                    let (name, spv) = if bbuf.is_some() {
+                        (
+                            "rope_f16_dyn_bias",
+                            crate::kernels::rope_f16_dyn_bias_spv as fn() -> &'static [u32],
+                        )
+                    } else {
+                        (
+                            "rope_f16_dyn_strided",
+                            crate::kernels::rope_f16_dyn_strided_spv as fn() -> &'static [u32],
+                        )
+                    };
+                    rec.rope_f16_addressed_dyn(
+                        name,
+                        spv,
+                        r(*x)?,
+                        *params,
+                        bbuf,
+                        out_buf,
+                        None,
+                        rows_n,
+                        nh,
+                        hd,
+                        rd,
+                        *theta,
+                        &*rf,
+                        out_base_mul,
+                        xoff,
+                        xstride,
+                        0,
+                    );
+                }
+                return Ok(());
+            }
+        }
+    }
     match mode {
         RopeMode::Static(rope_pos) => {
-            if f16_out {
+            if fused.is_some() {
+                let pos0 = rope_pos[&positions.0];
+                let row0 = fused.unwrap_or(0);
+                if l2norm {
+                    let a = y_addr.ok_or_else(|| {
+                        be("vulkan adapter: fused KV write cache has no device address")
+                    })?;
+                    let w = r(l2_w.expect("planner always supplies a chain weight"))?;
+                    if cache_q8 {
+                        rec.rope_f16_l2norm_q8_at(
+                            r(*x)?,
+                            w,
+                            out_buf,
+                            a,
+                            rows_n,
+                            nh,
+                            hd,
+                            rd,
+                            *theta,
+                            &*rf,
+                            pos0,
+                            row0,
+                            l2_eps,
+                            cap_rows,
+                            ff,
+                        );
+                    } else {
+                        rec.rope_f16_l2norm_at(
+                            r(*x)?,
+                            w,
+                            out_buf,
+                            a,
+                            rows_n,
+                            nh,
+                            hd,
+                            rd,
+                            *theta,
+                            &*rf,
+                            pos0,
+                            row0,
+                            l2_eps,
+                            cap_rows,
+                            ff,
+                        );
+                    }
+                } else if cache_q8 {
+                    let a = y_addr.ok_or_else(|| {
+                        be("vulkan adapter: fused Q8 KV write cache has no device address")
+                    })?;
+                    rec.rope_f16_q8_at(
+                        r(*x)?,
+                        out_buf,
+                        a,
+                        rows_n,
+                        nh,
+                        hd,
+                        rd,
+                        *theta,
+                        &*rf,
+                        pos0,
+                        row0,
+                        cap_rows,
+                        ff,
+                    );
+                } else {
+                    match y_addr {
+                        Some(a) => rec.rope_f16_at(
+                            r(*x)?,
+                            out_buf,
+                            a,
+                            rows_n,
+                            nh,
+                            hd,
+                            rd,
+                            *theta,
+                            &*rf,
+                            pos0,
+                            row0,
+                            ff,
+                        ),
+                        None => rec.rope_f16(
+                            r(*x)?,
+                            out_buf,
+                            rows_n,
+                            nh,
+                            hd,
+                            rd,
+                            *theta,
+                            &*rf,
+                            pos0,
+                            row0,
+                            ff,
+                        ),
+                    }
+                }
+            } else if f16_out {
                 match y_addr {
                     Some(a) => rec.rope_f16_at(
                         r(*x)?,
                         out_buf,
                         a,
-                        *rows as usize,
-                        *n_head as usize,
-                        *head_dim as usize,
-                        *rope_dim as usize,
+                        rows_n,
+                        nh,
+                        hd,
+                        rd,
                         *theta,
                         &*rf,
                         rope_pos[&positions.0],
-                        fused.unwrap_or(0),
+                        0,
                         ff,
                     ),
                     None => rec.rope_f16(
                         r(*x)?,
                         out_buf,
-                        *rows as usize,
-                        *n_head as usize,
-                        *head_dim as usize,
-                        *rope_dim as usize,
+                        rows_n,
+                        nh,
+                        hd,
+                        rd,
                         *theta,
                         &*rf,
                         rope_pos[&positions.0],
-                        fused.unwrap_or(0),
+                        0,
                         ff,
                     ),
                 }
@@ -548,10 +1193,10 @@ pub(in crate::adapter) fn rope(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
                 rec.rope(
                     r(*x)?,
                     r(*dst)?,
-                    *rows as usize,
-                    *n_head as usize,
-                    *head_dim as usize,
-                    *rope_dim as usize,
+                    rows_n,
+                    nh,
+                    hd,
+                    rd,
                     *theta,
                     &*rf,
                     rope_pos[&positions.0],
@@ -562,48 +1207,123 @@ pub(in crate::adapter) fn rope(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
             }
         }
         RopeMode::Dynamic(params) => {
-            if !f16_out {
-                return Err(be(
-                    "vulkan adapter: dynamic decode f32 in-place Rope unsupported",
-                ));
-            }
-            // `rope_f16_dyn` writes row `pos` with no ring modulo, so a replayed fused K
-            // write into a ring cache would land past the ring once pos outran its rows.
-            if let Some(&(cache, _)) = fused_kv_write.get(&op_idx)
-                && may_be_ring_cache(graph, cache)
-            {
-                return Err(be("vulkan adapter: record-once Op::Rope cannot write a \
-                         sliding-window ring KV cache — rope_f16_dyn has no ring row \
-                         mapping"));
-            }
-            match y_addr {
-                Some(a) => rec.rope_f16_dyn_at(
-                    r(*x)?,
-                    *params,
-                    out_buf,
-                    a,
-                    *rows as usize,
-                    *n_head as usize,
-                    *head_dim as usize,
-                    *rope_dim as usize,
-                    *theta,
-                    &*rf,
-                    usize::from(fused.is_some()),
-                    ff,
-                ),
-                None => rec.rope_f16_dyn(
-                    r(*x)?,
-                    *params,
-                    out_buf,
-                    *rows as usize,
-                    *n_head as usize,
-                    *head_dim as usize,
-                    *rope_dim as usize,
-                    *theta,
-                    &*rf,
-                    usize::from(fused.is_some()),
-                    ff,
-                ),
+            if let Some(kv) = fused_kv_write.get(&op_idx).copied() {
+                let a = y_addr.ok_or_else(|| {
+                    be("vulkan adapter: fused KV write cache has no device address")
+                })?;
+                if l2norm {
+                    let w = r(l2_w.expect("planner always supplies a chain weight"))?;
+                    if cache_q8 {
+                        rec.rope_f16_l2norm_q8_dyn_at(
+                            r(*x)?,
+                            *params,
+                            w,
+                            out_buf,
+                            a,
+                            rows_n,
+                            nh,
+                            hd,
+                            rd,
+                            *theta,
+                            &*rf,
+                            1,
+                            l2_eps,
+                            cap_rows,
+                            ff,
+                        );
+                    } else {
+                        rec.rope_f16_l2norm_dyn_at(
+                            r(*x)?,
+                            *params,
+                            w,
+                            out_buf,
+                            a,
+                            rows_n,
+                            nh,
+                            hd,
+                            rd,
+                            *theta,
+                            &*rf,
+                            1,
+                            l2_eps,
+                            cap_rows,
+                            ff,
+                        );
+                    }
+                } else if cache_q8 {
+                    rec.rope_f16_q8_dyn_at(
+                        r(*x)?,
+                        *params,
+                        out_buf,
+                        a,
+                        rows_n,
+                        nh,
+                        hd,
+                        rd,
+                        *theta,
+                        &*rf,
+                        1,
+                        cap_rows,
+                        ff,
+                    );
+                } else {
+                    // `rope_f16_dyn` writes row `pos` with no ring modulo, so a replayed fused K
+                    // write into a ring cache would land past the ring once pos outran its rows.
+                    if may_be_ring_cache(graph, kv.cache()) {
+                        return Err(be("vulkan adapter: record-once Op::Rope cannot write a \
+                             sliding-window ring KV cache — rope_f16_dyn has no ring row \
+                             mapping"));
+                    }
+                    rec.rope_f16_dyn_at(
+                        r(*x)?,
+                        *params,
+                        out_buf,
+                        a,
+                        rows_n,
+                        nh,
+                        hd,
+                        rd,
+                        *theta,
+                        &*rf,
+                        1,
+                        ff,
+                    );
+                }
+            } else {
+                if !f16_out {
+                    return Err(be(
+                        "vulkan adapter: dynamic decode f32 in-place Rope unsupported",
+                    ));
+                }
+                match y_addr {
+                    Some(a) => rec.rope_f16_dyn_at(
+                        r(*x)?,
+                        *params,
+                        out_buf,
+                        a,
+                        rows_n,
+                        nh,
+                        hd,
+                        rd,
+                        *theta,
+                        &*rf,
+                        0,
+                        ff,
+                    ),
+                    None => rec.rope_f16_dyn(
+                        r(*x)?,
+                        *params,
+                        out_buf,
+                        rows_n,
+                        nh,
+                        hd,
+                        rd,
+                        *theta,
+                        &*rf,
+                        0,
+                        ff,
+                    ),
+                }
             }
         }
     }
@@ -617,7 +1337,14 @@ pub(in crate::adapter) fn rope(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
 /// the genuinely weightless build with no `w` binding at all.
 pub(in crate::adapter) fn qk_norm(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
     let r = cx.resolver();
-    let LowerCtx { graph, rec, .. } = cx;
+    let LowerCtx {
+        graph,
+        op_idx,
+        rec,
+        fused_kv_write,
+        mode,
+        ..
+    } = cx;
     let Op::QkNorm {
         x,
         weight,
@@ -633,6 +1360,91 @@ pub(in crate::adapter) fn qk_norm(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
     };
     refuse_strided_x(*x_stride, "Op::QkNorm")?;
     let (rows_n, dim) = ((*rows * *n_head) as usize, *head_dim as usize);
+    if let Some(kv) = fused_kv_write.get(&op_idx).copied() {
+        let infr_core::fusion::KvWrite::Norm { cache, pos, copy } = kv else {
+            return Err(be(
+                "vulkan adapter: Op::QkNorm carries a non-Norm KV-write fusion",
+            ));
+        };
+        let w = weight.ok_or_else(|| {
+            be("vulkan adapter: fused QkNorm KV write needs a weight (weightless norm has no fused build)")
+        })?;
+        let x_src = copy.map_or(*x, |(_, src)| src);
+        let c = r(cache)?;
+        let c_addr = c.device_addr().ok_or_else(|| {
+            be("vulkan adapter: fused QkNorm KV write cache has no device address")
+        })?;
+        let row = (*n_head as usize) * dim;
+        let cap_rows = graph.desc(cache).numel() / row.max(1);
+        if cap_rows == 0 {
+            return Err(be(
+                "vulkan adapter: fused QkNorm KV write needs a non-zero cache row capacity",
+            ));
+        }
+        let q8 = matches!(graph.desc(cache).dtype, infr_core::DType::Q8_0);
+        let nheads = *n_head as usize;
+        match mode {
+            RopeMode::Static(_) => {
+                if q8 {
+                    rec.rmsnorm_kv_q8_at(
+                        r(x_src)?,
+                        r(w)?,
+                        c,
+                        c_addr,
+                        rows_n,
+                        nheads,
+                        dim,
+                        *eps,
+                        pos,
+                        cap_rows,
+                    );
+                } else {
+                    rec.rmsnorm_kv_f16_at(
+                        r(x_src)?,
+                        r(w)?,
+                        c,
+                        c_addr,
+                        rows_n,
+                        nheads,
+                        dim,
+                        *eps,
+                        pos,
+                        cap_rows,
+                    );
+                }
+            }
+            RopeMode::Dynamic(params) => {
+                if q8 {
+                    rec.rmsnorm_kv_q8_dyn_at(
+                        r(x_src)?,
+                        r(w)?,
+                        *params,
+                        c,
+                        c_addr,
+                        rows_n,
+                        nheads,
+                        dim,
+                        *eps,
+                        cap_rows,
+                    );
+                } else {
+                    rec.rmsnorm_kv_f16_dyn_at(
+                        r(x_src)?,
+                        r(w)?,
+                        *params,
+                        c,
+                        c_addr,
+                        rows_n,
+                        nheads,
+                        dim,
+                        *eps,
+                        cap_rows,
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
     let f16 = matches!(graph.desc(*x).dtype, infr_core::DType::F16);
     match (weight, f16) {
         (Some(w), true) => rec.rmsnorm_f16(r(*x)?, r(*w)?, r(*dst)?, rows_n, dim, *eps),

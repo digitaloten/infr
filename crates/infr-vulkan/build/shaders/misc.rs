@@ -17,14 +17,24 @@ pub(super) const MISC: &[Entry] = &[
     ("deltanet_decode", "deltanet_decode", &[]),
     ("deltanet_decode", "deltanet_decode_strided", &["-DSTRIDED"]),
     ("deltanet_chunked", "deltanet_chunked", &[]),
+    // The multi-row DeltaNet kernels reading q/k/v from the packed conv output.
+    (
+        "deltanet_chunked",
+        "deltanet_chunked_strided",
+        &["-DSTRIDED"],
+    ),
     ("deltanet_prep", "deltanet_prep", &[]),
+    ("deltanet_prep", "deltanet_prep_strided", &["-DSTRIDED"]),
     ("deltanet_gates", "deltanet_gates", &[]),
     ("deltanet_scan", "deltanet_scan", &[]),
+    ("deltanet_scan", "deltanet_scan_strided", &["-DSTRIDED"]),
     // Token-serial prefill scan with the state column register-resident (norm + gates + seq).
     // Replaces the chunked prep/gates/scan trio at kd==128; see deltanet_seq.comp.
     ("deltanet_norm", "deltanet_norm", &[]),
+    ("deltanet_norm", "deltanet_norm_strided", &["-DSTRIDED"]),
     ("deltanet_gates_seq", "deltanet_gates_seq", &[]),
     ("deltanet_seq", "deltanet_seq", &[]),
+    ("deltanet_seq", "deltanet_seq_strided", &["-DSTRIDED"]),
     ("conv1d_silu", "conv1d_silu", &[]),
     ("conv1d_silu_par", "conv1d_silu_par", &[]),
     ("conv1d_shift", "conv1d_shift", &[]),
@@ -33,18 +43,50 @@ pub(super) const MISC: &[Entry] = &[
     ("conv1d_silu", "shortconv", &["-DSHORTCONV"]),
     ("conv1d_silu_par", "shortconv_par", &["-DSHORTCONV"]),
     ("conv1d_shift", "shortconv_shift", &["-DSHORTCONV"]),
+    // Fused Q8 output quantization for LFM's shortconv feeding `out_proj` (token-serial and the
+    // batched pass 1; the history shift pass rebuilds history only).
+    ("conv1d_silu", "shortconv_q8", &["-DSHORTCONV", "-DQ8"]),
+    (
+        "conv1d_silu_par",
+        "shortconv_par_q8",
+        &["-DSHORTCONV", "-DQ8"],
+    ),
     // LFM3 attention output gate (Op::HeadGate): one sigmoid per (row, head).
     ("head_gate", "head_gate", &[]),
+    ("head_gate", "head_gate_q8", &["-DQ8"]),
     ("copy_strided", "copy_strided", &[]),
     ("mul_sigmoid", "mul_sigmoid", &[]),
+    ("mul_sigmoid", "mul_sigmoid_q8", &["-DQ8"]),
     ("add", "add", &[]),
     ("add_bias", "add_bias", &[]),
     ("mul_vec", "mul_vec", &[]),
-    // Prism's block Walsh-Hadamard transform (Op::Hadamard): `-DHAD_S` is the most elements one
-    // workgroup transforms; the narrow build serves blocks up to its width, several to a
-    // workgroup, and the wide one takes one block per workgroup (`-DHAD_ONE_BLOCK`).
+    // Prism's block Walsh-Hadamard transform (Op::Hadamard / Op::HadamardPerm): `-DHAD_S` is the
+    // most elements one workgroup transforms; the narrow build serves blocks up to its width,
+    // several to a workgroup; the 512/1024 builds take one block per workgroup with
+    // `subgroupShuffleXor` inner stages (`-DHAD_SHUFFLE`); the wide one takes one block per
+    // workgroup (`-DHAD_ONE_BLOCK`) and tiles blocks past its 1024-element LDS tile.
     ("hadamard", "hadamard_s128", &["-DHAD_S=128"]),
     ("hadamard", "hadamard_s128_q8", &["-DHAD_S=128", "-DQ8"]),
+    (
+        "hadamard",
+        "hadamard_s512",
+        &["-DHAD_S=512", "-DHAD_ONE_BLOCK", "-DHAD_SHUFFLE"],
+    ),
+    (
+        "hadamard",
+        "hadamard_s512_q8",
+        &["-DHAD_S=512", "-DHAD_ONE_BLOCK", "-DHAD_SHUFFLE", "-DQ8"],
+    ),
+    (
+        "hadamard",
+        "hadamard_s1024",
+        &["-DHAD_S=1024", "-DHAD_ONE_BLOCK", "-DHAD_SHUFFLE"],
+    ),
+    (
+        "hadamard",
+        "hadamard_s1024_q8",
+        &["-DHAD_S=1024", "-DHAD_ONE_BLOCK", "-DHAD_SHUFFLE", "-DQ8"],
+    ),
     ("hadamard", "hadamard", &["-DHAD_S=4096", "-DHAD_ONE_BLOCK"]),
     (
         "hadamard",
@@ -66,6 +108,21 @@ pub(super) const MISC: &[Entry] = &[
     ("exl3_mmv", "exl3_mmv_mrow_w1", &["-DWARPS=1", "-DMROW"]),
     ("exl3_mmv", "exl3_mmv_mrow_w2", &["-DWARPS=2", "-DMROW"]),
     ("exl3_mmv", "exl3_mmv_mrow_w4", &["-DWARPS=4", "-DMROW"]),
+    (
+        "exl3_mmv",
+        "exl3_mmv_mrow_w1_res",
+        &["-DWARPS=1", "-DMROW", "-DUSE_RES"],
+    ),
+    (
+        "exl3_mmv",
+        "exl3_mmv_mrow_w2_res",
+        &["-DWARPS=2", "-DMROW", "-DUSE_RES"],
+    ),
+    (
+        "exl3_mmv",
+        "exl3_mmv_mrow_w4_res",
+        &["-DWARPS=4", "-DMROW", "-DUSE_RES"],
+    ),
     // Decode with the rotations folded in: `-DFWD_HAD` rotates the activation in the GEMV,
     // and `exl3_reduce_had` reduces the split-K planes and rotates the output back.
     ("exl3_mmv", "exl3_mmv_had_w1", &["-DWARPS=1", "-DFWD_HAD"]),
@@ -80,10 +137,30 @@ pub(super) const MISC: &[Entry] = &[
     ("softcap", "softcap", &[]),
     ("silu_mul", "silu_mul", &[]),
     ("silu_mul", "silu_mul_q8", &["-DQ8"]),
+    // llama4's weight-before-FFN folded into the SiLU activation (`-DWEIGHT_BEFORE`): the
+    // per-row routing weight multiplies gate and up before the activation, bit-identical to
+    // `moe_weight_scale` + the plain build.
+    ("silu_mul", "silu_mul_weight_before", &["-DWEIGHT_BEFORE"]),
+    (
+        "silu_mul",
+        "silu_mul_q8_weight_before",
+        &["-DWEIGHT_BEFORE", "-DQ8"],
+    ),
     ("silu_mul", "gelu_mul", &["-DGELU"]),
+    ("silu_mul", "gelu_mul_q8", &["-DGELU", "-DQ8"]),
     ("silu_mul", "relu2_mul", &["-DRELU2"]),
     ("silu_mul_fused", "silu_mul_fused", &[]),
     ("silu_mul_fused", "silu_mul_fused_q8", &["-DQ8"]),
+    (
+        "silu_mul_fused",
+        "silu_mul_fused_weight_before",
+        &["-DWEIGHT_BEFORE"],
+    ),
+    (
+        "silu_mul_fused",
+        "silu_mul_fused_q8_weight_before",
+        &["-DWEIGHT_BEFORE", "-DQ8"],
+    ),
     ("silu_mul_fused", "gelu_mul_fused", &["-DGELU"]),
     ("silu_mul_fused", "gelu_mul_fused_q8", &["-DGELU", "-DQ8"]),
     ("silu_mul_fused", "relu2_mul_fused", &["-DRELU2"]),

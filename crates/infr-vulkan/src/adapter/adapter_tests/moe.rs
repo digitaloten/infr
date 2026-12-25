@@ -6,37 +6,70 @@ use super::quant_blocks::{
 };
 use super::*;
 
+/// `small_m_int8_roles`: only `rows > 1` Q4_K roles run the int8 id-GEMV, while SiLU and GELU
+/// (split or fused) fuse activation Q8 into `down_q8`.
+#[test]
+fn small_m_int8_roles_are_q4k_only_above_one_row() {
+    use crate::adapter::lower::moe::small_m_int8_roles;
+    use infr_core::DType;
+    let on = nc_caps(true);
+    let off = nc_caps(false);
+    for (rows, fused, gdt, udt, ddt, experts) in [
+        (1, false, DType::Q4K, DType::Q4K, DType::Q4K, true),
+        (2, false, DType::Q4K, DType::Q4K, DType::Q4K, true),
+        (2, true, DType::Q4K, DType::Q4K, DType::Q4K, true),
+        (4, false, DType::Q8_0, DType::Q4K, DType::Q4K, true),
+        (4, false, DType::Q4K, DType::Q4K, DType::Q8_0, true),
+        (4, false, DType::Q4K, DType::Q4K, DType::Q4K, false),
+    ] {
+        let (gu, down) = small_m_int8_roles(rows, &on, experts, fused, gdt, udt, ddt);
+        assert_eq!(
+            gu,
+            rows > 1 && experts && (gdt == DType::Q4K || (!fused && udt == DType::Q4K)),
+            "gu rows={rows} fused={fused} gdt={gdt:?} udt={udt:?} experts={experts}"
+        );
+        assert_eq!(
+            down,
+            rows > 1 && experts && ddt == DType::Q4K,
+            "down rows={rows} ddt={ddt:?} experts={experts}"
+        );
+        assert_eq!(
+            small_m_int8_roles(rows, &off, experts, fused, gdt, udt, ddt),
+            (false, false),
+            "no int8 dot means no int8 small-m role"
+        );
+    }
+    for act in [Activation::Silu, Activation::Gelu] {
+        assert!(crate::adapter::lower::moe::fuses_act_q8(act, false, 8, 256));
+        assert!(crate::adapter::lower::moe::fuses_act_q8(act, false, 8, 256));
+    }
+}
+
 /// The batched MoE activation→Q8 fusion predicate: only the plain down quantizer (`down_hi`
 /// false) with a 32-aligned FFN width fuses, and only for activations that have a `-DQ8` build
-/// (split SiLU, fused SiLU/GELU) — never split GELU, Sigmoid, ReluSquared or an unaligned width.
+/// (SiLU or GELU, split or fused) — never Sigmoid, ReluSquared or an unaligned width.
 #[test]
 fn batched_moe_act_q8_fusion_requires_plain_down_and_a_q8_activation() {
     use crate::adapter::lower::moe::fuses_act_q8;
     // Split SiLU: fused only when plain down, 32-aligned nff, and `n_pairs * nff` fits u32.
-    assert!(fuses_act_q8(Activation::Silu, false, false, 16, 256));
-    assert!(!fuses_act_q8(Activation::Silu, false, true, 16, 256));
-    assert!(!fuses_act_q8(Activation::Silu, false, false, 16, 48));
-    assert!(!fuses_act_q8(Activation::Silu, false, false, 16, 0));
-    // Fused gate_up: SiLU and GELU both have fused `-DQ8` builds.
-    assert!(fuses_act_q8(Activation::Silu, true, false, 16, 32));
-    assert!(fuses_act_q8(Activation::Gelu, true, false, 16, 32));
-    assert!(!fuses_act_q8(Activation::Gelu, true, true, 16, 32));
-    assert!(!fuses_act_q8(Activation::Gelu, false, false, 16, 256));
+    assert!(fuses_act_q8(Activation::Silu, false, 16, 256));
+    assert!(!fuses_act_q8(Activation::Silu, true, 16, 256));
+    assert!(!fuses_act_q8(Activation::Silu, false, 16, 48));
+    assert!(!fuses_act_q8(Activation::Silu, false, 16, 0));
+    // Fused gate_up: SiLU and GELU both have fused `-DQ8` builds; GELU split has one too now.
+    assert!(fuses_act_q8(Activation::Silu, false, 16, 32));
+    assert!(fuses_act_q8(Activation::Gelu, false, 16, 32));
+    assert!(!fuses_act_q8(Activation::Gelu, true, 16, 32));
+    assert!(fuses_act_q8(Activation::Gelu, false, 16, 256));
+    assert!(!fuses_act_q8(Activation::Gelu, true, 16, 256));
     // No `-DQ8` build for the other activations.
-    assert!(!fuses_act_q8(Activation::Sigmoid, true, false, 16, 256));
-    assert!(!fuses_act_q8(Activation::ReluSquared, true, false, 16, 256));
+    assert!(!fuses_act_q8(Activation::Sigmoid, false, 16, 256));
+    assert!(!fuses_act_q8(Activation::ReluSquared, false, 16, 256));
     // `n_pairs * nff` overflowing `usize` or `u32` is rejected: the fused kernel's push
     // constant is a u32.
+    assert!(!fuses_act_q8(Activation::Silu, false, usize::MAX, 32));
     assert!(!fuses_act_q8(
         Activation::Silu,
-        false,
-        false,
-        usize::MAX,
-        32
-    ));
-    assert!(!fuses_act_q8(
-        Activation::Silu,
-        false,
         false,
         (u32::MAX as usize / 32) + 1,
         32
@@ -743,11 +776,11 @@ fn moe_ffn_fused_scaled_matches_host() {
 }
 
 /// llama4's exact routing shape on the SMALL-m path: sigmoid gating, NO top-k renorm, top-1
-/// (n_used=1), and weight-before-FFN (the routing weight scales the expert INPUT — folded
-/// here into the gate/up GEMV outputs via `moe_weight_scale`, BEFORE the activation; see its
-/// doc). Host reference mirrors the CPU `Op::MoeFfn` interpreter's llama4 arm bit-for-bit
-/// (sigmoid prob, no renorm, weight applied to gate/up pre-activation, not re-applied at the
-/// output). Runs rows=1 (decode) and rows=4 (small prefill chunk) — both
+/// (n_used=1), and weight-before-FFN (the routing weight scales the expert INPUT — folded into
+/// the `silu_mul*_weight_before` activation dispatch, with no separate `moe_weight_scale`
+/// dispatch; see its doc). Host reference mirrors the CPU `Op::MoeFfn` interpreter's llama4 arm
+/// bit-for-bit (sigmoid prob, no renorm, weight applied to gate/up pre-activation, not
+/// re-applied at the output). Runs rows=1 (decode) and rows=4 (small prefill chunk) — both
 /// ≤ `moe_small_m_threshold()`, so this exercises ONLY the small-m fast path; the batched-path
 /// counterpart is `moe_ffn_llama4_batched_matches_host`.
 #[test]
@@ -855,6 +888,21 @@ fn moe_ffn_llama4_small_m_matches_host() {
         let mut got = vec![0f32; rows * ne];
         be_.download(yb.as_ref(), bytemuck::cast_slice_mut(&mut got))
             .unwrap();
+        let built = be_.built_kernel_names();
+        assert!(
+            !built.contains(&"moe_weight_scale"),
+            "llama4 small-m MoE still dispatched moe_weight_scale: {built:?}"
+        );
+        assert!(
+            built.contains(&"silu_mul_weight_before"),
+            "llama4 small-m MoE did not fold weight_before into silu_mul_weight_before: {built:?}"
+        );
+        assert!(
+            !built
+                .iter()
+                .any(|k| *k == "silu_mul" || *k == "silu_mul_q8"),
+            "llama4 small-m MoE still built the unweighted SiLU activation: {built:?}"
+        );
         for i in 0..rows * ne {
             assert!(
                 (got[i] - want[i]).abs() < 3e-3,
@@ -866,10 +914,11 @@ fn moe_ffn_llama4_small_m_matches_host() {
     }
 }
 
-/// Small-batch `Op::MoeFfn` over resident Q4_K expert banks (`rows = 2, 4`, split and fused
+/// Small-batch `Op::MoeFfn` over resident Q4_K expert banks (`rows = 2, 4, 8`, split and fused
 /// gate/up, Q4_K down) takes the int8 `dp4a` multi-row id-GEMV (`native_mmv_id_multi`) when
-/// `caps.i8_dot && moe.int8_experts`, quantizing `x` once for gate/up and each slot's activation
-/// for down; decode (`rows == 1`) and the paged small-batch arm stay on the f32 id-GEMV. The host
+/// `caps.i8_dot && moe.int8_experts`, quantizing `x` once for gate/up and fusing each slot's
+/// activation Q8 output into the down quantizer buffers (`silu_mul_q8` / `silu_mul_fused_q8`);
+/// decode (`rows == 1`) and the paged small-batch arm stay on the f32 id-GEMV. The host
 /// reference applies the same int8 activation rounding (`q8_0`/`deq_q8`) to the dequantized Q4_K
 /// weights.
 #[test]
@@ -906,7 +955,7 @@ fn moe_ffn_small_m_q4k_int8_id_gemv_matches_host() {
     let gud = deq_q4k(&guq);
 
     for fused in [false, true] {
-        for rows in [2usize, 4usize] {
+        for rows in [2usize, 4, 8] {
             let Some(be_) = infr_testkit::gpu_or_skip_noted(VulkanBackend::new_with(
                 std::sync::Arc::new(crate::test_config()),
             )) else {
@@ -1036,6 +1085,21 @@ fn moe_ffn_small_m_q4k_int8_id_gemv_matches_host() {
                 "fused={fused} rows={rows}: the small-m Q4_K MoE built the f32 \
                  native_idm_ id-GEMV instead of native_mmv_idm_q4k: {built:?}"
             );
+            let fused_act = if fused {
+                "silu_mul_fused_q8"
+            } else {
+                "silu_mul_q8"
+            };
+            assert!(
+                built.contains(&fused_act),
+                "fused={fused} rows={rows}: the small-m Q4_K MoE did not fuse the activation's \
+                 Q8 output into {fused_act}: {built:?}"
+            );
+            assert!(
+                !built.contains(&"silu_mul") && !built.contains(&"silu_mul_fused"),
+                "fused={fused} rows={rows}: the small-m Q4_K MoE still built the f32 activation: \
+                 {built:?}"
+            );
             let mut got = vec![0f32; rows * ne];
             be_.download(yb.as_ref(), bytemuck::cast_slice_mut(&mut got))
                 .unwrap();
@@ -1059,7 +1123,8 @@ fn moe_ffn_small_m_q4k_int8_id_gemv_matches_host() {
 /// llama4's exact routing shape on the BATCHED path (large `rows`, id-native mmq experts):
 /// sigmoid gating, no renorm, top-1, weight-before-FFN. Twin of
 /// `moe_ffn_llama4_small_m_matches_host` — same math, but exercises the packed
-/// bucket-scatter → `moe_weight_scale` (post-GEMM, pre-activation) →
+/// bucket-scatter → `silu_mul*_weight_before` (post-GEMM, pre-activation, folded into the
+/// activation with no separate `moe_weight_scale` dispatch) →
 /// `moe_scatter_reduce(prescaled)` sequence the batched path uses instead of the small-m
 /// path's per-slot GEMV + `moe_accumulate(prescaled)`. No shipped llama4 GGUF reaches this
 /// path today (Scout's Q2_K expert banks have no dp4a-mmq kernel — see the `llama4` arch
@@ -1179,6 +1244,25 @@ fn moe_ffn_llama4_batched_matches_host() {
         let mut got = vec![0f32; rows * ne];
         be_.download(yb.as_ref(), bytemuck::cast_slice_mut(&mut got))
             .unwrap();
+        let built = be_.built_kernel_names();
+        assert!(
+            !built.contains(&"moe_weight_scale"),
+            "llama4 batched MoE still dispatched moe_weight_scale: {built:?}"
+        );
+        assert!(
+            built
+                .iter()
+                .any(|k| k.starts_with("silu_mul") && k.ends_with("_weight_before")),
+            "llama4 batched MoE did not fold weight_before into a silu_mul*_weight_before build: \
+             {built:?}"
+        );
+        assert!(
+            !built.iter().any(|k| matches!(
+                *k,
+                "silu_mul" | "silu_mul_q8" | "silu_mul_fused" | "silu_mul_fused_q8"
+            )),
+            "llama4 batched MoE still built an unweighted SiLU activation: {built:?}"
+        );
         for i in 0..rows * ne {
             assert!(
                 (got[i] - want[i]).abs() < 2e-2,

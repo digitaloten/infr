@@ -712,13 +712,16 @@ struct ModelSpec {
     cfg: Config,
     untied_lm: bool,
     fuse_gu: bool,
+    shexp_wgu: bool,
     rope_freqs_len: Option<usize>,
 }
 
-fn weight_slot_count(spec: &ModelSpec, gpu_embed: bool) -> usize {
+fn weight_layout(spec: &ModelSpec, gpu_embed: bool) -> (usize, crate::seam::weights::WeightLayout) {
     let c = &spec.cfg;
+    let mut layers = Vec::with_capacity(c.n_layer);
     let mut count = 0usize;
     for l in 0..c.n_layer {
+        let start = count;
         count += 1; // attn_norm
         if c.is_qwen35_delta_layer(l) {
             count += 9;
@@ -746,6 +749,12 @@ fn weight_slot_count(spec: &ModelSpec, gpu_embed: bool) -> usize {
         count += 1; // ffn_norm
         if c.moe.is_some() && c.is_moe_layer(l) {
             count += 4; // router + gate/up/down exps
+            if c.shexp_ff > 0 {
+                if c.shexp_gated {
+                    count += 1; // shared-expert gate_inp
+                }
+                count += if spec.shexp_wgu { 2 } else { 3 }; // wgu+wdown, or gate+up+down
+            }
         } else if spec.fuse_gu {
             count += 2; // wgu + wdown
         } else {
@@ -760,20 +769,44 @@ fn weight_slot_count(spec: &ModelSpec, gpu_embed: bool) -> usize {
         if c.n_embd_per_layer > 0 {
             count += 3;
         }
+        layers.push(start..count);
     }
     count += 2; // output_norm + lm_head
     if gpu_embed && spec.untied_lm {
         count += 1; // token_embd
     }
-    count
+    (
+        count,
+        crate::seam::weights::WeightLayout {
+            layers,
+            exl3_sign_start: count,
+            exl3_weights: Vec::new(),
+        },
+    )
 }
 
 fn build_model_graph(spec: &ModelSpec, batch: usize, start_pos: usize, max_ctx: usize) -> Graph {
+    let span = if batch > 1 {
+        Some(0..spec.cfg.n_layer)
+    } else {
+        None
+    };
+    build_model_graph_with(spec, batch, start_pos, max_ctx, span).0
+}
+
+fn build_model_graph_with(
+    spec: &ModelSpec,
+    batch: usize,
+    start_pos: usize,
+    max_ctx: usize,
+    span: Option<std::ops::Range<usize>>,
+) -> (Graph, super::super::DecodeHandles) {
     let cpu = infr_cpu::CpuBackend::new();
     let dims = model_dims(&spec.cfg);
     let n = spec.cfg.n_layer;
     let gpu_embed = true;
-    let wspecs = vec![(DType::Q4K, 32); weight_slot_count(spec, gpu_embed)];
+    let (slot_count, layout) = weight_layout(spec, gpu_embed);
+    let wspecs = vec![(DType::Q4K, 32); slot_count];
     let layer_has_epb = vec![false; n];
     let has_wv = vec![true; n];
     let has_wk = vec![true; n];
@@ -812,15 +845,19 @@ fn build_model_graph(spec: &ModelSpec, batch: usize, start_pos: usize, max_ctx: 
         yff_buf: &yff_buf,
         gpu_ple: false,
         wspecs: &wspecs,
+        layout: &layout,
         layer_has_epb: &layer_has_epb,
         has_wv: &has_wv,
         has_wk: &has_wk,
         has_k_norm: &has_k_norm,
         fuse_qkv: false,
         fuse_gu: spec.fuse_gu,
+        shexp_wgu: spec.shexp_wgu,
         gpu_embed,
         untied_lm: spec.untied_lm,
         delta_strided_ok: true,
+        attn_strided_ok: true,
+        attn_bias_ok: true,
         fuse_gated_rmsnorm: true,
         out_scale: &out_scale,
         dec_out_scale: &dec_out_scale,
@@ -844,10 +881,9 @@ fn build_model_graph(spec: &ModelSpec, batch: usize, start_pos: usize, max_ctx: 
         copy_logits_to_host: false,
         use_ids: gpu_embed,
         mtp_verify: false,
-        span: if is_prefill { Some(0..n) } else { None },
+        span,
     };
-    let (graph, _handles) = build_graph(&bx, args);
-    graph
+    build_graph(&bx, args)
 }
 
 fn qwen3_8b_spec() -> ModelSpec {
@@ -878,6 +914,7 @@ fn qwen3_8b_spec() -> ModelSpec {
         },
         untied_lm: true,
         fuse_gu: true,
+        shexp_wgu: false,
         rope_freqs_len: None,
     }
 }
@@ -921,6 +958,7 @@ fn qwen3_30b_a3b_spec() -> ModelSpec {
         },
         untied_lm: true,
         fuse_gu: false,
+        shexp_wgu: false,
         rope_freqs_len: None,
     }
 }
@@ -957,6 +995,7 @@ fn gemma3_12b_spec() -> ModelSpec {
         },
         untied_lm: false,
         fuse_gu: true,
+        shexp_wgu: false,
         rope_freqs_len: None,
     }
 }
@@ -998,6 +1037,7 @@ fn qwen35_4b_spec() -> ModelSpec {
         },
         untied_lm: false,
         fuse_gu: true,
+        shexp_wgu: false,
         rope_freqs_len: None,
     }
 }
@@ -1045,6 +1085,7 @@ fn lfm3_17b_spec() -> ModelSpec {
         },
         untied_lm: false,
         fuse_gu: true,
+        shexp_wgu: false,
         rope_freqs_len: Some(64),
     }
 }
@@ -1135,6 +1176,7 @@ fn zero_fill_detector_flags_read_before_write_and_partial_write() {
         rows: 1,
         dim: 64,
         eps: 1e-6,
+        scale: 1.0,
     });
     // `partial` receives only half its elements via Copy, then is read -> flagged.
     g.push(Op::Copy {
@@ -1445,4 +1487,78 @@ fn activation_arena_estimate_report() {
     ] {
         println!("  {line}");
     }
+}
+
+/// A layer-span graph declares weight handles and per-layer KV-cache Inputs only for its span,
+/// not for every layer of the model.
+#[test]
+fn a_layer_span_graph_declares_only_its_layer_weights_and_kv() {
+    use infr_core::graph::TensorKind;
+
+    let spec = qwen3_8b_spec();
+    let n_layer = spec.cfg.n_layer;
+    let (slot_count, layout) = weight_layout(&spec, true);
+    let model_wide = slot_count - layout.layers.iter().map(|r| r.len()).sum::<usize>();
+    let (full_graph, full_handles) = build_model_graph_with(&spec, 2, 0, 4096, Some(0..n_layer));
+    let (span_graph, span_handles) = build_model_graph_with(&spec, 2, 0, 4096, Some(1..2));
+    let weight_tensors = |g: &Graph| {
+        g.tensors
+            .iter()
+            .filter(|t| matches!(t.kind, TensorKind::Weight))
+            .count()
+    };
+    let input_tensors = |g: &Graph| {
+        g.tensors
+            .iter()
+            .filter(|t| matches!(t.kind, TensorKind::Input))
+            .count()
+    };
+
+    assert_eq!(full_handles.k_cache.range(), 0..n_layer);
+    assert_eq!(full_handles.weights.len(), slot_count);
+    assert_eq!(weight_tensors(&full_graph), slot_count);
+
+    assert_eq!(span_handles.k_cache.range(), 1..2);
+    assert_eq!(span_handles.comp.range(), 1..2);
+    assert_eq!(
+        span_handles.weights.len(),
+        layout.layers[1].len() + model_wide
+    );
+    assert_eq!(weight_tensors(&span_graph), span_handles.weights.len());
+    assert!(weight_tensors(&span_graph) < weight_tensors(&full_graph));
+    assert!(input_tensors(&span_graph) < input_tensors(&full_graph));
+}
+
+/// `layer_stack_spannable` rejects a model whose layer stack carries shared-KV layers even when
+/// `e2b` is false, and a layer span past layer 0 on such a stack is refused rather than built.
+#[test]
+fn shared_kv_layers_are_not_spannable() {
+    let normal = gemma3_12b_spec();
+    assert!(super::super::prefill::layer_stack_spannable(
+        &normal.cfg,
+        false
+    ));
+    assert!(!super::super::prefill::layer_stack_spannable(
+        &normal.cfg,
+        true
+    ));
+
+    let mut shared = gemma3_12b_spec();
+    shared.cfg.gemma4 = true;
+    shared.cfg.n_layer_kv_from_start = 2;
+    assert!(
+        !super::super::prefill::layer_stack_spannable(&shared.cfg, false),
+        "a gemma4 model with shared KV layers must not be spanned"
+    );
+}
+
+/// A layer span starting past layer 0 on a shared-KV model is refused by `build_graph`'s
+/// `layer_span` assertion, so no graph can reach `k_cache[kv_src]` for a layer outside the span.
+#[test]
+#[should_panic(expected = "cannot start a layer span past layer 0")]
+fn a_shared_kv_layer_span_past_layer_0_is_refused() {
+    let mut shared = gemma3_12b_spec();
+    shared.cfg.gemma4 = true;
+    shared.cfg.n_layer_kv_from_start = 2;
+    let _ = build_model_graph_with(&shared, 2, 0, 4096, Some(2..3));
 }

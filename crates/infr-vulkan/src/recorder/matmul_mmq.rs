@@ -179,7 +179,8 @@ impl<'a> Recorder<'a> {
     }
 
     /// Dtype-generic DENSE dp4a (mmq) tiled GEMM: `c = qa·W[w_base]ᵀ` for ANY
-    /// `infr_core::tensor::MOE_MMQ_DTYPES` member, the weight read by 64-bit address `arena_addr`
+    /// `infr_core::tensor::MOE_MMQ_DTYPES` member and the Bonsai 1-bit/ternary formats (`Q1_0`,
+    /// `PQ1_0`, `TQ1_0`, `PTQ1_0`), the weight read by 64-bit address `arena_addr`
     /// (a resident weight's BDA or a streamed pool slot's arena base). The adapter's
     /// `nc_prefill_gemm` dispatches it for the non-coopmat prefill tier (`NcGemm::Mmq`: no usable
     /// f16 coopmat, packed int8 dot present — Intel Arc/ANV, integrated GPUs) and for a streamed
@@ -209,13 +210,14 @@ impl<'a> Recorder<'a> {
         n: usize,
     ) {
         self.matmul_mmq_quant_at(
-            dtype, Q8_PLAIN, qa, dact, sact, arena_addr, w_base, c, m, k, n,
+            dtype, Q8_PLAIN, qa, dact, sact, arena_addr, w_base, c, None, m, k, n,
         );
     }
 
     /// [`Self::matmul_mmq_at`] on codes the quantizer `quant` wrote, which its tag declares: the
     /// plain quantizer's, or one code of the two-code activations, which `gemm.mmq_lo`'s two-pass
-    /// arm reads one pass at a time.
+    /// arm reads one pass at a time. `residual`: fused `c = residual + qa·Wᵀ` through the dense
+    /// `-DUSE_RES` build, one residual row per output row (`[m, n]`).
     #[expect(
         clippy::too_many_arguments,
         reason = "one argument per binding and push constant, what picks the kernel, and the \
@@ -231,6 +233,7 @@ impl<'a> Recorder<'a> {
         arena_addr: u64,
         w_base: usize,
         c: &dyn Buffer,
+        residual: Option<&dyn Buffer>,
         m: usize,
         k: usize,
         n: usize,
@@ -238,12 +241,21 @@ impl<'a> Recorder<'a> {
         if !self.native_k_fits("matmul_mmq_at", k) {
             return;
         }
-        let (name, spv) = crate::kernels::native_gemm_mmq_dense_spv(dtype)
+        let (name, spv) = crate::kernels::native_gemm_mmq_dense_spv(dtype, residual.is_some())
             .expect("matmul_mmq_at: dtype gated by native_gemm_mmq_dense_spv");
         let needs_sact = infr_core::tensor::moe_mmq_needs_sact(dtype);
         self.label_gemm(name, m, k, n);
-        let nb = if needs_sact { 5 } else { 4 };
-        let kern = self.be.kernel(name, spv, nb, 24);
+        let mut bufs = vec![Self::vkb(qa), Self::vkb(dact)];
+        if needs_sact {
+            bufs.push(Self::vkb(sact));
+        }
+        // Weight slot takes a `qa` filler (the arena is read by address, never bound).
+        bufs.push(Self::vkb(qa));
+        if let Some(r) = residual {
+            bufs.push(Self::vkb(r));
+        }
+        bufs.push(Self::vkb(c));
+        let kern = self.be.kernel(name, spv, bufs.len(), 24);
         let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&(m as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(n as u32).to_ne_bytes());
@@ -253,11 +265,6 @@ impl<'a> Recorder<'a> {
         push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
         let groups = nc_gemm_groups(m, n) as u32;
         self.tag_gemm_wide(crate::work::Family::Int8, m, k, n);
-        let mut bufs = vec![Self::vkb(qa), Self::vkb(dact)];
-        if needs_sact {
-            bufs.push(Self::vkb(sact));
-        }
-        bufs.extend_from_slice(&[Self::vkb(qa), Self::vkb(c)]);
         self.math(om::int8(quant));
         self.dispatch_wide(kern, &bufs, 1, &push, groups);
     }
@@ -358,15 +365,15 @@ impl<'a> Recorder<'a> {
         let bm = tile.bm().expect("enabled tile has bm");
         let bn = tile.bn().expect("enabled tile has bn");
         let w_align = match dtype {
-            infr_core::DType::Q4K | infr_core::DType::Q6K => 256,
-            infr_core::DType::Pq2_0 => 128,
-            infr_core::DType::Q2_0 => 64,
+            infr_core::DType::Q4K | infr_core::DType::Q6K | infr_core::DType::Tq1_0 => 256,
+            infr_core::DType::Pq2_0 | infr_core::DType::Q1_0 | infr_core::DType::Ptq1_0 => 128,
+            infr_core::DType::Q2_0 | infr_core::DType::Pq1_0 => 64,
             _ => 32,
         };
-        let k_align = if dtype == infr_core::DType::Pq2_0 {
-            128
-        } else {
-            64
+        let k_align = match dtype {
+            infr_core::DType::Pq2_0 | infr_core::DType::Q1_0 | infr_core::DType::Ptq1_0 => 128,
+            infr_core::DType::Tq1_0 => 256,
+            _ => 64,
         };
         assert!(
             m > 0 && k != 0 && k.is_multiple_of(k_align) && n != 0 && n.is_multiple_of(bn),

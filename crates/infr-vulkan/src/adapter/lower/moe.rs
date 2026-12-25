@@ -10,7 +10,12 @@ pub(in crate::adapter) use small_m::small_m_int8_roles;
 
 pub(in crate::adapter) fn moe_shared_expert_add(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
     let r = cx.resolver();
-    let LowerCtx { rec, .. } = cx;
+    let op_idx = cx.op_idx;
+    let LowerCtx {
+        rec,
+        fused_shared_expert_add,
+        ..
+    } = cx;
     let Op::MoeSharedExpertAdd {
         moe,
         shexp,
@@ -22,14 +27,21 @@ pub(in crate::adapter) fn moe_shared_expert_add(cx: LowerCtx<'_, '_>, op: &Op) -
     else {
         unreachable!("`lower_op` sends only `Op::MoeSharedExpertAdd` here");
     };
+    let fused = fused_shared_expert_add.get(&op_idx).copied();
+    let gate = gate.as_ref().map(|g| r(*g)).transpose()?;
+    let (dst, residual) = match fused {
+        Some(f) => (r(f.dst)?, Some((r(f.residual)?, f.dst_is_a))),
+        None => (r(*dst)?, None),
+    };
     rec.moe_shared_expert_add(
         r(*moe)?,
         r(*shexp)?,
-        r(*gate)?,
-        r(*dst)?,
+        gate,
+        residual,
+        dst,
         *rows as usize,
         *n as usize,
-    );
+    )?;
     Ok(())
 }
 
@@ -127,6 +139,9 @@ struct MoeFfnCx<'a, 'c> {
     up_exps: TensorId,
     down_exps: TensorId,
     dst: TensorId,
+    /// Absorbed residual `Add` operand and operand order, when the shared fusion plan folded the
+    /// following `Op::Add` into this FFN's epilogue (`dst` above is then the final `Add` dst).
+    residual: Option<(TensorId, bool)>,
     down_scale: Option<TensorId>,
     fused_gate_up: bool,
     weight_before: bool,
@@ -155,6 +170,9 @@ struct MoeFfnCx<'a, 'c> {
     has_bias: bool,
     hash_buf: &'c dyn Buffer,
     hash: bool,
+    op_idx: usize,
+    fused_add: &'c HashMap<usize, (TensorId, TensorId)>,
+    memo_prev: Option<MmvMemo>,
 }
 
 /// Why every routed-expert arm, resident and paged, refuses [`Activation::ReluSquared`].
@@ -162,14 +180,14 @@ pub(in crate::adapter) const MOE_RELU_SQUARED_REFUSAL: &str =
     "vulkan adapter: MoeFfn does not implement Activation::ReluSquared";
 
 /// Whether the batched MoE arms fuse the gated activation's output Q8 quantization into its own
-/// dispatch (`silu_mul_q8` / `silu_mul_fused_q8` / `gelu_mul_fused_q8`) instead of writing `ae`
-/// for a separate `quant_q8` pass. Requires the down-projection on the plain quantizer
-/// (`down_hi == false`, so no outlier remainder buffer), a 32-aligned FFN width whose
+/// dispatch (`silu_mul_q8` / `silu_mul_fused_q8` / `gelu_mul_fused_q8` / `gelu_mul_q8`) instead
+/// of writing `ae` for a separate `quant_q8` pass. Requires the down-projection on the plain
+/// quantizer (`down_hi == false`, so no outlier remainder buffer), a 32-aligned FFN width whose
 /// `n_pairs * nff` total fits in `u32` (the fused kernels' push-constant element count), and an
-/// activation with a `-DQ8` build: split SiLU, or fused SiLU/GELU.
+/// activation with a `-DQ8` build: SiLU or GELU, split or fused. Sigmoid and ReluSquared have
+/// none.
 pub(in crate::adapter) fn fuses_act_q8(
     act: Activation,
-    fused_gate_up: bool,
     down_hi: bool,
     n_pairs: usize,
     nff: usize,
@@ -181,11 +199,7 @@ pub(in crate::adapter) fn fuses_act_q8(
             .checked_mul(nff)
             .and_then(|n| u32::try_from(n).ok())
             .is_some()
-        && match act {
-            Activation::Silu => true,
-            Activation::Gelu => fused_gate_up,
-            Activation::Sigmoid | Activation::ReluSquared => false,
-        }
+        && matches!(act, Activation::Silu | Activation::Gelu)
 }
 
 /// MoE FFN over any number of rows: router GEMV → GPU-resident top-k (gating-dependent weighting,
@@ -193,17 +207,25 @@ pub(in crate::adapter) fn fuses_act_q8(
 /// (`small_m_ffn`) arm: batched only above `moe_small_m_threshold` rows, on a device with the int8
 /// dot, with `moe.int8_experts` on, at expert widths the GEMMs' column tile divides. Mirrors the
 /// CPU `Op::MoeFfn` interpreter. Expert banks must use an id-native quant format.
-pub(in crate::adapter) fn moe_ffn(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
+pub(in crate::adapter) fn moe_ffn(
+    cx: LowerCtx<'_, '_>,
+    op: &Op,
+    memo_prev: Option<MmvMemo>,
+) -> Result<()> {
     let r = cx.resolver();
     let LowerCtx {
         be_,
         graph,
+        op_idx,
         rec,
         transient,
         scratch,
         bindings,
         aliases,
+        fused_add,
+        fused_moe_add,
         pool,
+        mmv_memo,
         ..
     } = cx;
     let Op::MoeFfn {
@@ -351,6 +373,8 @@ pub(in crate::adapter) fn moe_ffn(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
     // `moe_small_m_threshold`), so the seam caps such a model's prefill chunk at that
     // height; this arm does not bound `rows` itself.
     let gu_width = if *fused_gate_up { 2 * nff } else { nff };
+    let fused = fused_moe_add.get(&op_idx).copied();
+    let out_dst = fused.map_or(*dst, |f| f.dst);
     let ffn = MoeFfnCx {
         be_,
         graph,
@@ -363,7 +387,8 @@ pub(in crate::adapter) fn moe_ffn(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
         gate_exps: *gate_exps,
         up_exps: *up_exps,
         down_exps: *down_exps,
-        dst: *dst,
+        dst: out_dst,
+        residual: fused.map(|f| (f.residual, f.dst_is_a)),
         down_scale: *down_scale,
         fused_gate_up: *fused_gate_up,
         weight_before: *weight_before,
@@ -392,13 +417,16 @@ pub(in crate::adapter) fn moe_ffn(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
         has_bias,
         hash_buf,
         hash,
+        op_idx,
+        fused_add,
+        memo_prev,
     };
     if rows > moe_small_m_threshold(be_)
         && be_.caps().i8_dot
         && be_.tuning().moe_int8_experts
         && infr_core::tensor::moe_expert_gemm_widths_ok(gu_width, ne)
     {
-        return batched_ffn(&ffn, rec, transient, pool);
+        return batched_ffn(&ffn, rec, pool);
     }
-    small_m_ffn(&ffn, rec, transient, pool)
+    small_m_ffn(&ffn, rec, transient, pool, mmv_memo)
 }

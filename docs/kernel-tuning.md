@@ -200,6 +200,19 @@ Intel Xe1 `gemv.kq_fma` rows below); `gemm.kq_fma` is off everywhere unless set;
   65504 (an unnormalised down-projection input can get there) becomes inf.
   Unvalidated on hardware (compile-checked and `spirv-val`-validated;
   `moe_f16_coopvec_gemv_matches_host` is the parity test). Default: `false`.
+- `moe.paged_decode_handoff` turns on the opt-in GPU-resident paged-MoE decode
+  handoff. A small-m paged layer whose unrouted experts are not all resident
+  records `moe_paged_hit` over the router's routed ids and the layer's frozen
+  LUT tape window, then gates its paged id-GEMVs through
+  `linear_native_id_multi_paged_indirect`: a full hit skips the synchronous
+  router-id readback (`sync_stream` and the download), while any miss zeroes the
+  GEMV workgroups, rolls the forward's written KV rows and recurrent state back
+  from a snapshot, and reruns the synchronous `execute_static` path. Only graphs
+  whose persistent state is dense F16/F32/BF16 `WriteKv` rows plus whole-buffer
+  recurrent state are eligible; a quantized KV cache or another writer declines
+  the handoff. Unvalidated on hardware; parity test
+  `paged_moe_decode_handoff_full_hit_and_forced_miss_match_execute_static`.
+  Default: `false`.
 - `gemm_bf16cm.enabled` turns on the opt-in native bfloat16 cooperative-matrix
   prefill GEMM (`native_gemm_warp -DBF16CM`), gated on `caps.bf16_coopmat`.
   Default: `false`.
@@ -211,14 +224,19 @@ Intel Xe1 `gemv.kq_fma` rows below); `gemm.kq_fma` is off everywhere unless set;
   (`native_gemm_f8cm_cm2_q8_0`, `native_gemm_f8cm_cm2_q8_0_n128`, built from
   `native_gemm_f8cm_q8_0.comp -DUSE_CM2`), gated on
   `caps.f8_coopmat && caps.coopmat2 && gemm_f8cm.enabled`. Default: `false`.
-- `gemm.kq_fma` turns on the fp32 K-quant prefill GEMM (`native_gemm_kq_fma`:
-  Q4_0/Q4_K/Q6_K weights dequantized in-shader, f32 activations) on a device
-  without cooperative matrices, in place of the int8 GEMMs where the int8 dot is
-  live and of the per-row f32 GEMV where it is not. Default: off on every
-  device. Where int8 arms run, only those Linears move to f32, and gemma-3
-  measured further from the CPU reference with that mix than all-int8; where
-  none run, the plain tile passes the whole-model shadow gate but still reopens
-  gemma-3's `FloatNoCoopmat` `TABLE` row; the per-row GEMV meets that row
+- `gemm.kq_fma` turns on the fp32 quantized-weight prefill GEMM
+  (`native_gemm_kq_fma`: Q4_K/Q6_K weights whose `in_f` is a multiple of 256,
+  and Q4_0/Q5_0/Q8_0/Q4_1/Q5_1/IQ4_NL weights whose `in_f` is a multiple of 32,
+  dequantized in-shader, f32 activations; each 32-element run of `k` summed with
+  FMAs from zero and the run sums added in order) on a device without
+  cooperative matrices, in place of the int8 GEMMs where the int8 dot is live
+  and of the per-row f32 GEMV where it is not. Default: off on every device.
+  Where int8 arms run, only those Linears move to f32, and gemma-3 measured
+  further from the CPU reference with that mix than all-int8; where none run,
+  the tile passed the whole-model shadow gate but reopened gemma-3's
+  `FloatNoCoopmat` `TABLE` row, both measured with its earlier single running
+  sum over `k`; the full gate has not been recorded for the current order; the
+  per-row GEMV meets that row
   ([`testing/gpu-tolerance.md`](testing/gpu-tolerance.md), "Mixing f32 and int8
   prefill Linears" and "The fp32 K-quant prefill GEMM in the float runs"). Set,
   it still leaves a shape to the kernels it ran without it when the device's
@@ -229,21 +247,24 @@ Intel Xe1 `gemv.kq_fma` rows below); `gemm.kq_fma` is off everywhere unless set;
   reports. When it is chosen for a prefill, no row of that prefill runs int8:
   the int8 multi-row GEMV (`mmv_mrow.enabled`, rows 2 to 16 of a weight past
   `mmv_mrow.min_elems`) gives up its int8 arm for every Linear of the graph, of
-  any format (Q5_0 and the other non-K-quants lose it at rows 2 to 8 too), so
-  rows 2 to 8 take the f32 dequantizing multi-row GEMV and rows 9 and up the
+  any format (the formats the tile has no build for lose it at rows 2 to 8 too),
+  so rows 2 to 8 take the f32 dequantizing multi-row GEMV and rows 9 and up the
   tile. The decision is the graph's: if any Linear would still run an int8 arm
   after that, the whole graph keeps its int8 routes, as without the parameter.
   That covers a weight the tile cannot cover that goes to the `mmq` tile and
   int8 routed experts. An MTP verify batch is never demoted, since its int8
   multi-row GEMV must match the m = 1 decode's.
 - `gemm.kq_fma_split_k` lets that GEMM split its k range across workgroups when
-  its tiles alone would leave compute units idle; `splitk_reduce` sums the
-  slices. Off, every shape runs one slice, which changes the last bits. Default:
-  on for every device. On the NVIDIA MX550 one slice measured faster, but no row
-  sets it there, since `gemm.kq_fma` has no row on that card either
+  its tiles alone would leave compute units idle, each slice a whole number of
+  the format's blocks (256 elements for Q4_K/Q6_K, 32 for the rest);
+  `splitk_reduce` sums the slices. Off, every shape runs one slice, which
+  changes the last bits. Default: on for every device. On the NVIDIA MX550 one
+  slice measured faster, but no row sets it there, since `gemm.kq_fma` has no
+  row on that card either
   ([`mx550-float-forward`](backlog/mx550-float-forward.md)). The MX550 run used
-  Qwen3-0.6B Q4_K_M with `gemm.kq_fma` on, three alternated rounds of
-  `infr bench -r 3` under `agent-lock perf`:
+  Qwen3-0.6B Q4_K_M with `gemm.kq_fma` on (the tile then kept one running sum
+  over `k` per slice), three alternated rounds of `infr bench -r 3` under
+  `agent-lock perf`:
   - **pp512:** 1415.7, 1385.2 and 1373.5 t/s with one slice, against 1308.0,
     1275.4 and 1267.6 split.
   - **pp2048:** 1081.7 to 1093.8 t/s with one slice. Split, every round hit the
@@ -264,8 +285,8 @@ Intel Xe1 `gemv.kq_fma` rows below); `gemm.kq_fma` is off everywhere unless set;
   `out_f` is a multiple of 128 (`0`: whenever those hold). And
   `gemm_kq_fma.split_k_per_cu` (`0..=64`, default `8`) is the workgroups per
   compute unit its split-K aims at (a power of two capped by the kernel, each
-  slice whole 256-element blocks; one slice when the grid already reaches the
-  aim, and always at `0`).
+  slice whole blocks of the weight's format; one slice when the grid already
+  reaches the aim, and always at `0`).
 - `gemv_kq_fma.rows` (`auto`, `4` or `8`) pins the output rows per workgroup of
   `native_gemv_kq_fma` and its MTP verify twin. `auto` (the default) takes 8
   only where that fills the last pass of k-items at least 10% better than 4 and
@@ -417,16 +438,16 @@ Intel Xe1 `gemv.kq_fma` rows below); `gemm.kq_fma` is off everywhere unless set;
   block doubles it (at most seven times), and the maximum caps it, as do the
   device's `maxMemoryAllocationSize` and the size of the type's heap. A buffer
   below 32 MiB (`DEDICATED_MIN`) larger than the block its type would open next
-  gets a block of its own; a pooled activation of that size or more
-  (`memory.act_pool_max_mib`) opens a shared block at least its own size. Where
-  the allocation guard refuses the block a pooled buffer would open, the pool
-  plans it once more with a shared block of exactly the buffer's size (counted
-  among the type's open blocks, so it advances the doubling schedule), and
-  refuses the buffer only if that block is refused too; this needs no parameter.
-  A minimum above the maximum opens every block at the maximum. Host-visible
-  types keep their own 4 to 64 MiB schedule. Default: 4 and 256 on every device
-  (`pool::MIN_DEVICE_BLOCK` and `pool::MAX_DEVICE_BLOCK`), the doubling schedule
-  infr has run since `aad0c0d6` (gpu-allocator 0.28), which the heapr pool kept.
+  gets a block of its own; a buffer of `DEDICATED_MIN` or more is dedicated
+  instead. Where the allocation guard refuses the block a pooled buffer would
+  open, the pool plans it once more with a shared block of exactly the buffer's
+  size (counted among the type's open blocks, so it advances the doubling
+  schedule), and refuses the buffer only if that block is refused too; this
+  needs no parameter. A minimum above the maximum opens every block at the
+  maximum. Host-visible types keep their own 4 to 64 MiB schedule. Default: 4
+  and 256 on every device (`pool::MIN_DEVICE_BLOCK` and
+  `pool::MAX_DEVICE_BLOCK`), the doubling schedule infr has run since `aad0c0d6`
+  (gpu-allocator 0.28), which the heapr pool kept.
 - `memory.retain_mib` (0 to 65536) is how many MiB of emptied shared blocks the
   pool keeps open per memory type that is device-local and not host-visible (the
   types the two block sizes apply to; a ReBAR window or a unified-memory
@@ -443,45 +464,17 @@ Intel Xe1 `gemv.kq_fma` rows below); `gemm.kq_fma` is off everywhere unless set;
   reclaimable room (`VramInfo::held`, the unified-memory spill and the
   `kv.overflow` placement), and an allocation the guard or the driver refuses
   destroys them before it is tried again.
-- `memory.act_pool_max_mib` (1 to 4096) is the size, in MiB, from which an
-  activation buffer gets a dedicated `VkDeviceMemory` of its own; a smaller one
-  is a range of the pool's shared blocks. Every other buffer is pooled below
-  `DEDICATED_MIN` (32 MiB) whatever this says, and KV cache, weight and arena
-  buffers are dedicated at any size. A dedicated activation costs a
-  `vkAllocateMemory` every forward, and neither `memory.retain_mib` nor the
-  activation cache (`kernels.vulkan.act_recycle_mib`, which holds only buffers
-  that are not dedicated) keeps it; a pooled one is held by the cache, up to its
-  budget, and its block by the retention rule. A pooled activation of
-  `DEDICATED_MIN` or more opens a shared block at least its own size, whatever
-  `memory.block_min_mib` and `memory.block_max_mib` say, rather than a block of
-  its own that would go when it is freed, and the allocation guard is charged
-  that block, as for any shared request. Below `DEDICATED_MIN` the schedule's
-  rule stands: a buffer larger than the next block gets a block of its own.
-  Default: 32 on every device (`DEDICATED_MIN`), so every activation of 32 MiB
-  or more is dedicated, as before the parameter existed. Measured on the RX 7900
-  XTX (`Vulkan0`, RADV, Mesa 26.3.1, Qwen3-30B-A3B streamed `Q4_K_M` under
-  `INFR_VRAM_LIMIT=10g` and `Q8_0` 30.3 GiB, `pp2048 -u 512` and `tg128` at
-  `d0`/`16k`/`32k`, S4d part 1 build, interleaved under `gatr perf`):
-  `memory.act_pool_max_mib=512` cut prefill opens from 27 to 19 per 11 forwards
-  (and to 5 with `memory.retain_mib=512` at ~320 MiB more peak) while every cell
-  stayed within ~1% of default, so the default stays 32. On the same build,
-  turning the recycler off (`INFR_ACT_RECYCLE_MB=0` vs default 64 MiB) was
-  within ±1% on the XTX (up to +2% faster on `Q8_0` decode, opens 27→48, peak
-  −180–220 MiB) and within 0.6% on the Raphael iGPU (`Vulkan1`, RADV,
-  `Qwen3-0.6B:Q4_K_M` `d0`/`d4096`/`d16384`, opens 4→32, peak −63.8 MiB); on the
-  RX 9060 XT under the AMD Windows driver, the Xe1 and the MX550 it made
-  `pp2048` `d0` prefill about 2% slower, so the recycler stays on at 64 MiB
-  everywhere (`docs/internals/vulkan-memory.md`).
 - `memory.act_arena` (bool) packs a static forward's used `Internal` activation
-  tensors and op-internal `ScratchPool` scratch into one lifetime-planned arena
-  buffer (`infr_core::graph::plan_arena_with_scratch`) instead of allocating one
-  buffer per tensor, explicitly zeroing only tensors read before a clean full
-  write and falling back to `Internal`-only or separate buffers when the planned
-  arena exceeds `maxStorageBufferRange`. Default: `true` on every device.
-  Validated bit-identical across Qwen3-8B, Qwen3-30B-A3B, gemma-3-12b,
-  Qwen3.5-4B-MTP, and LFM3-1.7B on the RX 7900 XTX (`Vulkan0`, RADV): `pp2048`
-  is +0.1–0.2% faster, `tg128` at `d0` and `d16384` is within 0.2%, and the
-  activation reserve drops by ~55% on Qwen3-8B and ~64% on Qwen3-30B-A3B.
+  tensors and op-internal `ScratchPool` scratch, including batched MoE routing
+  and DeltaNet split-scan scratch, into one lifetime-planned arena buffer
+  (`infr_core::graph::plan_arena_with_scratch`) instead of allocating one buffer
+  per tensor, explicitly zeroing only tensors read before a clean full write and
+  falling back to `Internal`-only or separate buffers when the planned arena
+  exceeds `maxStorageBufferRange`. Default: `true` on every device. Validated
+  bit-identical across Qwen3-8B, Qwen3-30B-A3B, gemma-3-12b, Qwen3.5-4B-MTP, and
+  LFM3-1.7B on the RX 7900 XTX (`Vulkan0`, RADV): `pp2048` is +0.1–0.2% faster,
+  `tg128` at `d0` and `d16384` is within 0.2%, and the activation reserve drops
+  by ~55% on Qwen3-8B and ~64% on Qwen3-30B-A3B.
 - `logits.decode_row` chooses where the LM head writes a session's decode logits
   row (`auto` or `direct`). `auto` (the default) writes a device-local buffer
   that the host reads through one copy per row it reads (recorded in-graph as an
@@ -692,15 +685,15 @@ serial).
   charges device heap 0 for them. Nothing priced it. `kv_stays_in_vram` now
   keeps one more buffer's commitment free past the reserve, which is the
   placement's granularity; the case passes at 32 MiB.
-- **The fit planned room the guard did not have.** Not `act_held`, which read 0
-  at the refusal. The 128 MiB upload staging ring is allocated on the device's
-  small device-local host-visible heap, and that driver lowers `heapBudget` by
-  what is allocated there, so the guard's free figure for that heap fell by
-  232,783,872 bytes (222 MiB) while the ring stood. The weight load is now
-  priced at twice the ring's bytes where the driver reports the heap's budget
-  below its size (`staging_ring_price`), and `VramInfo::held` keeps held
-  activations out of every plan; the 892 MiB case now loads instead of being
-  refused mid-way.
+- **The fit planned room the guard did not have.** Not the activation cache,
+  which read 0 at the refusal. The 128 MiB upload staging ring is allocated on
+  the device's small device-local host-visible heap, and that driver lowers
+  `heapBudget` by what is allocated there, so the guard's free figure for that
+  heap fell by 232,783,872 bytes (222 MiB) while the ring stood. The weight load
+  is now priced at twice the ring's bytes where the driver reports the heap's
+  budget below its size (`staging_ring_price`), and `VramInfo::held` keeps the
+  activation memory the backend holds out of every plan; the 892 MiB case now
+  loads instead of being refused mid-way.
 
 **The ring lever, done 2026-12-13:** `memory.staging_ring` (`auto`, `bar`,
 `system`) places the weight-load ring in host-visible system memory, and `auto`
@@ -1222,8 +1215,10 @@ coopmat K-quant GEMMs), OFF (`gemm.quant_coopmat=false`: the int8 dp4a mmq
 GEMMs) and KQ (`gemm.quant_coopmat=false,gemm.kq_fma=true`: the fp32 K-quant
 tile). Speed is `infr bench` on a release build, ABBA (`ON OFF KQ KQ OFF ON`)
 inside one `gatr perf` call, `-r 3` at depth 0 and `-r 2` at depth, the warm-up
-rep kept, 1-minute load 0.05 to 0.94. Prefill t/s, the mean of the two runs of
-each arm, ratio to ON:
+rep kept, 1-minute load 0.05 to 0.94. The KQ arm's speed and accuracy figures,
+here and in the full account below, were taken with the tile's single running
+sum over `k`, not its current sums of 32-element runs. Prefill t/s, the mean of
+the two runs of each arm, ratio to ON:
 
 | Model, cell             | ON t/s  | OFF t/s | OFF / ON | KQ t/s  | KQ / ON |
 | ----------------------- | ------- | ------- | -------- | ------- | ------- |
@@ -2210,6 +2205,19 @@ another workgroup fit a WGP. The output is bit-identical to `attn_flash_warp` at
 the same split boundaries. Default: off, except on discrete RDNA3, where the
 rows `radv-rdna3-flash-row-own` (RADV) and `amd-proprietary-rdna3-flash-row-own`
 (the AMD Windows driver) turn it on.
+
+At head dim 256 the coopmat flash prefill takes the dedicated
+`attn_flash_own_bm16_hd256` build (`BM=16`, `HD_TILE=256`): the accumulator-O
+kernel with the head split across the same two column bands, so its shared
+memory stays 588 B a query row (9,408 B at `BM=16`, inside every 32 KiB device)
+while `ATTN_FLASH_MAX_HD` stays 128 for the shared-O hd<=128 builds' 32 KiB `Os`
+slab. It is taken only for causal prefill on the bound direct-read path
+(`attn_flash.stage`, `attn_flash.dequant` and `attn_flash.kv_bda` stay
+hd=128-only), with f16 K/V (a quantized cache reaches it through the
+`dequant_kv_f16` prepass), padded scratch, and a 64-key tile-padded K read that
+fits the cache's row capacity; `attn_flash_combine` loops over the head when
+`hd > 128`, so split-K merges hd=256 partials too. Shapes outside those gates
+fall through to `attn_nc_fa`, the non-FA coopmat tier or split-K as before.
 
 `attn_flash.sg_rows` sends the coopmat flash prefill at head dim 128 over a
 bound f16 KV cache to `attn_flash_sg`, in which each of a workgroup's four

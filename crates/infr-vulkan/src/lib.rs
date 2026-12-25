@@ -57,7 +57,6 @@ mod precision_table;
 mod precision_tokens;
 mod probes;
 mod recorder;
-mod recycle;
 mod residency;
 #[cfg(test)]
 mod run_decode_tests;
@@ -106,7 +105,7 @@ pub use recorder::{FlashStage, RecordedCmd, Recorder, check_bda_chunk_cap};
 pub use staging::{
     WeightLoadCost, staging_ring_bytes, staging_ring_charge_from, staging_ring_price_from,
 };
-pub use telemetry::{I8cmKqCounts, LinearTierCounts, WeightProgress};
+pub use telemetry::{I8cmKqCounts, LinearTierCounts, PagedHandoffCounts, WeightProgress};
 pub use tp::{TensorParallelBackend, TpBuffer, TpRole};
 pub use tp_allreduce::{AllReduce, AllReduceMode};
 pub use tp_sem::{TpExportSemaphore, TpImportSemaphore};
@@ -138,7 +137,9 @@ pub const FLASH_SHARED_PER_ROW: u32 = 972;
 /// Shared-memory bytes consumed per query row of the `attn_flash_own` prefill tile: `Ss`, `Ps`,
 /// the per-subgroup rescale scratch, softmax state and the masked V tiles, at `BN=64` /
 /// `HD=128`. 588, down from [`FLASH_SHARED_PER_ROW`] because the loop-carried O accumulators
-/// need no `Os` slab. Keep in sync with `attn_flash_own.comp`.
+/// need no `Os` slab. The hd=256 `BM=16` build (`attn_flash_own_bm16_hd256`) shares the same
+/// per-row 588 B (`HD` splits across its two column bands), 9,408 B at `BM=16`.
+/// Keep in sync with `attn_flash_own.comp`.
 pub const FLASH_OWN_SHARED_PER_ROW: u32 = 588;
 /// Shared-memory bytes per query row of the GQA-folded `attn_flash_own` tile: identical to
 /// [`FLASH_OWN_SHARED_PER_ROW`] (588) because the fold stages Q through `Ps` in `BN`-column
@@ -382,6 +383,14 @@ impl VulkanBackend {
 
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl Backend for VulkanBackend {
+    fn attn_strided(&self) -> bool {
+        true
+    }
+
+    fn rope_kv_bias(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "vulkan"
     }
@@ -783,8 +792,8 @@ impl Backend for VulkanBackend {
             .is_some_and(crate::pager::DensePagerSession::holds_every_block)
     }
 
-    /// Single-row DeltaNet has a strided build (`Recorder::deltanet_strided`); the adapter
-    /// refuses the stride on the multi-row paths, which the runner never strides.
+    /// Every DeltaNet route has a strided build (`-DSTRIDED` on the multi-row kernels and
+    /// `deltanet_strided` / `deltanet_decode_strided` for the serial ones).
     fn deltanet_strided(&self) -> bool {
         true
     }
@@ -811,9 +820,6 @@ pub(crate) fn test_has_f16_coopmat(be: &VulkanBackend, test: &str) -> bool {
 #[cfg(test)]
 pub(crate) fn test_config() -> Config {
     let mut cfg = Config::default();
-    // The tests that count a forward's frees (the pool's block counts, the allocation tallies') see them
-    // happen; the ones of the cache itself turn it on (`pool::gpu_tests::recycling_config`).
-    cfg.kernels.vulkan.act_recycle_mib = 0;
     cfg.device.dev = VulkanBackend::cfg_from_env()
         .expect("test environment config")
         .device

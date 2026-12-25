@@ -202,6 +202,11 @@ fn elementwise_ops_split_wide_grids() {
     const NQ8: usize = 32 * 11;
     // `quant_q8`: QUANT_Q8_BLOCKS_PER_WG blocks per workgroup, the last workgroup ragged.
     const NQ8B: usize = 32 * (QUANT_Q8_BLOCKS_PER_WG * 4 + 3);
+    // Weight-before Q8 SiLU grid cases: `rows * nff` elements with nff a multiple of the Q8
+    // kernel's 32-element block, wide enough that the split grid exceeds `SPLIT_AT`.
+    const WB_ROWS: usize = 5;
+    const WB_W: usize = 64;
+    const NQWB: usize = WB_ROWS * WB_W;
     // Workgroup-per-unit kernels (rope, attn_kv, qk_norm_rope, native_gemv_bf16_anyk).
     const HD: usize = 64;
     const UNITS: usize = 5;
@@ -258,7 +263,7 @@ fn elementwise_ops_split_wide_grids() {
             "hadamard",
             vec![f(ROWS * HAD_N), f(HAD_N), f(ROWS * HAD_N)],
             Box::new(|r, b| {
-                r.hadamard(b[0], b[1], b[2], ROWS, HAD_N, HAD_BLOCK, true)
+                r.hadamard(b[0], b[1], b[2], ROWS, HAD_N, HAD_BLOCK, true, None)
                     .unwrap()
             }),
         ),
@@ -269,8 +274,11 @@ fn elementwise_ops_split_wide_grids() {
         ),
         (
             "moe_shared_expert_add",
-            vec![f(N), f(N), f(ROWS), f(N)],
-            Box::new(|r, b| r.moe_shared_expert_add(b[0], b[1], b[2], b[3], ROWS, W)),
+            vec![f(N), f(N), f(ROWS), f(N), f(N)],
+            Box::new(|r, b| {
+                r.moe_shared_expert_add(b[0], b[1], Some(b[2]), Some((b[3], true)), b[4], ROWS, W)
+                    .unwrap()
+            }),
         ),
         (
             "add_scaled_id",
@@ -283,6 +291,28 @@ fn elementwise_ops_split_wide_grids() {
             Box::new(|r, b| r.silu_mul(b[0], b[1], b[2], N, None)),
         ),
         (
+            "silu_mul_weight_before",
+            vec![f(N), f(N), f(ROWS), f(N)],
+            Box::new(|r, b| r.silu_mul_weight_before(b[0], b[1], b[2], b[3], N, W, None)),
+        ),
+        (
+            "silu_mul_q8_weight_before",
+            vec![
+                f(NQWB),
+                f(NQWB),
+                f(WB_ROWS),
+                f(NQWB),
+                f(NQWB),
+                f(NQWB),
+                f(NQWB),
+            ],
+            Box::new(|r, b| {
+                r.silu_mul_q8_weight_before(
+                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], NQWB, WB_W, None,
+                )
+            }),
+        ),
+        (
             "gelu_mul_off",
             vec![f(N), f(N), f(N)],
             Box::new(|r, b| r.gelu_mul_off(b[0], b[1], 0, 0, N, 0, 0, 0, b[2], N)),
@@ -291,6 +321,20 @@ fn elementwise_ops_split_wide_grids() {
             "silu_mul_fused",
             vec![f(2 * N), f(N)],
             Box::new(|r, b| r.silu_mul_fused(b[0], b[1], ROWS, W, None)),
+        ),
+        (
+            "silu_mul_fused_weight_before",
+            vec![f(2 * N), f(ROWS), f(N)],
+            Box::new(|r, b| r.silu_mul_fused_weight_before(b[0], b[1], b[2], ROWS, W, None)),
+        ),
+        (
+            "silu_mul_fused_q8_weight_before",
+            vec![f(2 * NQWB), f(WB_ROWS), f(NQWB), f(NQWB), f(NQWB), f(NQWB)],
+            Box::new(|r, b| {
+                r.silu_mul_fused_q8_weight_before(
+                    b[0], b[1], b[2], b[3], b[4], b[5], WB_ROWS, WB_W, None,
+                )
+            }),
         ),
         (
             "gelu_mul_fused",
@@ -485,6 +529,7 @@ fn elementwise_ops_split_wide_grids() {
                     128,
                     DN_SEQ_NCOL,
                     1e-6,
+                    0,
                 )
             }),
         ),
@@ -743,6 +788,9 @@ fn elementwise_ops_split_wide_grids() {
                     0,
                     1e-6,
                     None,
+                    0,
+                    0,
+                    0,
                 )
             }),
         ),
@@ -791,6 +839,9 @@ fn elementwise_ops_split_wide_grids() {
                     0,
                     1e-6,
                     0,
+                    0,
+                    0,
+                    0,
                 )
             }),
         ),
@@ -814,6 +865,9 @@ fn elementwise_ops_split_wide_grids() {
                     0,
                     1e-6,
                     None,
+                    0,
+                    0,
+                    0,
                 )
             }),
         ),
@@ -884,7 +938,12 @@ fn elementwise_ops_split_wide_grids() {
         (
             "rmsnorm_add",
             vec![f(N), f(W), f(N)],
-            Box::new(|r, b| r.rmsnorm_add(b[0], b[1], b[2], ROWS, W, 1e-6)),
+            Box::new(|r, b| r.rmsnorm_add(b[0], b[1], b[2], ROWS, W, 1e-6, 1.0)),
+        ),
+        (
+            "rmsnorm_act_quant",
+            vec![f(N), f(W), f(N)],
+            Box::new(|r, b| r.rmsnorm_act_quant(b[0], b[1], b[2], ROWS, W, 1e-6)),
         ),
     ];
     // Pinned to two PV splits so the non-flash prefill attention reaches `attn_pv_reduce`.
@@ -1256,4 +1315,153 @@ fn an_eager_grid_past_the_group_count_is_refused() {
     run(9).expect("a grid at the device's limit must run");
     let e = run(8).expect_err("dispatched").to_string();
     assert!(e.contains("maxComputeWorkGroupCount[0]"), "{e}");
+}
+
+/// A strided DeltaNet op dispatches the `-DSTRIDED` builds (and only those) for each route.
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn deltanet_strided_selects_the_strided_kernels() {
+    let be = be_with(|_| {});
+    let alloc = |n: usize| nan_buffer(&be, n * 4, BufferUsage::Activations);
+    let (rows, nv, nk, kd, vd) = (8usize, 4usize, 1usize, 128usize, 64usize);
+    let stride = 2 * nk * kd + nv * vd;
+    let (q, k, v) = (
+        alloc(rows * nk * kd),
+        alloc(rows * nk * kd),
+        alloc(rows * nv * vd),
+    );
+    let src = alloc(rows * stride);
+    let (blog, alpha) = (alloc(rows * nv), alloc(rows * nv));
+    let (acoef, dtbias) = (alloc(nv), alloc(nv));
+    let state = alloc(nv * kd * vd);
+    let out = alloc(rows * nv * vd);
+    let kn = alloc(rows * nk * kd);
+    let qn = alloc(rows * nk * kd);
+    let (bet, dec) = (alloc(rows * nv), alloc(rows * nv));
+    let (dk, dq) = (alloc(nk * 1024), alloc(nk * 1024));
+    let (betag, gg) = (alloc(nv * 32), alloc(nv * 32));
+
+    let captured = |strided: bool, which: u8| {
+        let (q, k, v) = if strided {
+            (src.as_ref(), src.as_ref(), src.as_ref())
+        } else {
+            (q.as_ref(), k.as_ref(), v.as_ref())
+        };
+        let (_, grids) = capture_test_grids(|| {
+            let rec = be.recorder().unwrap();
+            match which {
+                0 => rec.deltanet_seq_split(
+                    q,
+                    k,
+                    v,
+                    blog.as_ref(),
+                    alpha.as_ref(),
+                    acoef.as_ref(),
+                    dtbias.as_ref(),
+                    state.as_ref(),
+                    out.as_ref(),
+                    kn.as_ref(),
+                    qn.as_ref(),
+                    bet.as_ref(),
+                    dec.as_ref(),
+                    rows,
+                    nv,
+                    nk,
+                    kd,
+                    vd,
+                    1e-6,
+                    if strided { stride } else { 0 },
+                ),
+                1 => rec.deltanet_chunked_split(
+                    q,
+                    k,
+                    v,
+                    blog.as_ref(),
+                    alpha.as_ref(),
+                    acoef.as_ref(),
+                    dtbias.as_ref(),
+                    state.as_ref(),
+                    out.as_ref(),
+                    kn.as_ref(),
+                    qn.as_ref(),
+                    dk.as_ref(),
+                    dq.as_ref(),
+                    betag.as_ref(),
+                    gg.as_ref(),
+                    rows,
+                    nv,
+                    nk,
+                    kd,
+                    vd,
+                    1e-6,
+                    if strided { stride } else { 0 },
+                ),
+                _ => rec.deltanet_chunked(
+                    q,
+                    k,
+                    v,
+                    blog.as_ref(),
+                    alpha.as_ref(),
+                    acoef.as_ref(),
+                    dtbias.as_ref(),
+                    state.as_ref(),
+                    out.as_ref(),
+                    rows,
+                    nv,
+                    nk,
+                    kd,
+                    vd,
+                    1e-6,
+                    if strided { stride } else { 0 },
+                ),
+            }
+            rec.finish().unwrap();
+        });
+        grids
+    };
+
+    let names = |g: &[(&'static str, [u32; 3])]| g.iter().map(|&(k, _)| k).collect::<Vec<_>>();
+    let seq = |strided: bool| {
+        let want = if strided {
+            vec![
+                "deltanet_norm_strided",
+                "deltanet_gates_seq",
+                "deltanet_seq_strided",
+            ]
+        } else {
+            vec!["deltanet_norm", "deltanet_gates_seq", "deltanet_seq"]
+        };
+        let g = captured(strided, 0);
+        assert_eq!(names(&g), want, "seq route strided={strided}");
+        assert_eq!(g.len(), 3);
+    };
+    let split = |strided: bool| {
+        let want = if strided {
+            vec![
+                "deltanet_prep_strided",
+                "deltanet_gates",
+                "deltanet_scan_strided",
+            ]
+        } else {
+            vec!["deltanet_prep", "deltanet_gates", "deltanet_scan"]
+        };
+        let g = captured(strided, 1);
+        assert_eq!(names(&g), want, "chunked-split route strided={strided}");
+        assert_eq!(g.len(), 3);
+    };
+    let chunked = |strided: bool| {
+        let want = if strided {
+            vec!["deltanet_chunked_strided"]
+        } else {
+            vec!["deltanet_chunked"]
+        };
+        let g = captured(strided, 2);
+        assert_eq!(names(&g), want, "chunked route strided={strided}");
+        assert_eq!(g.len(), 1);
+    };
+    for strided in [false, true] {
+        seq(strided);
+        split(strided);
+        chunked(strided);
+    }
 }

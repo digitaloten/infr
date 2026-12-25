@@ -34,8 +34,12 @@ pub(super) struct ArenaScratchEnv<'a> {
     pub(super) rmsnorm_q8_ok: bool,
     pub(super) rmsnorm_wide_q8_ok: bool,
     pub(super) rmsnorm_gate_q8_ok: bool,
+    pub(super) add_rmsnorm_q8_ok: bool,
+    pub(super) add_rmsnorm_wide_q8_ok: bool,
     pub(super) hadamard_q8_ok: bool,
     pub(super) hadamard_narrow_q8_ok: bool,
+    pub(super) hadamard_s512_q8_ok: bool,
+    pub(super) hadamard_s1024_q8_ok: bool,
 }
 
 impl<'a> ArenaScratchEnv<'a> {
@@ -68,12 +72,26 @@ impl<'a> ArenaScratchEnv<'a> {
                 pinned32,
                 wave64,
             ),
+            add_rmsnorm_q8_ok: limits.admits(
+                crate::kernels::add_rmsnorm_q8_spv(),
+                pinned32,
+                wave64,
+            ),
+            add_rmsnorm_wide_q8_ok: limits.admits(
+                crate::kernels::add_rmsnorm_wide_q8_spv(),
+                pinned32,
+                wave64,
+            ),
             hadamard_q8_ok: limits.admits(crate::kernels::hadamard_q8_spv(), pinned32, wave64),
             hadamard_narrow_q8_ok: limits.admits(
                 crate::kernels::hadamard_narrow_q8_spv(),
                 pinned32,
                 wave64,
             ),
+            hadamard_s512_q8_ok: be_.shared.subgroup_shuffle
+                && limits.admits(crate::kernels::hadamard_s512_q8_spv(), pinned32, wave64),
+            hadamard_s1024_q8_ok: be_.shared.subgroup_shuffle
+                && limits.admits(crate::kernels::hadamard_s1024_q8_spv(), pinned32, wave64),
         }
     }
 
@@ -98,6 +116,14 @@ impl<'a> ArenaScratchEnv<'a> {
     }
 }
 
+/// Whether a fused Q8 norm launch may take the sharded `-DWIDE -DQ8` build: pass 2 is split into
+/// one workgroup per 1024-element shard and every shard recomputes pass 1 while writing its own
+/// shard, so an output aliasing an input races past `dim = 1024` at `rows == 1`. `rows > 1` always
+/// takes the unsharded 256-thread kernel, and `dim <= 1024` has `split == 1`.
+pub(in crate::adapter) fn q8_shard_ok(rows: usize, dim: usize, aliased: bool) -> bool {
+    rows > 1 || dim <= 1024 || !aliased
+}
+
 /// Collect op-internal scratch intervals for `graph` under `be_`'s active configuration, fusion
 /// plan, and pager state.
 #[expect(
@@ -107,9 +133,12 @@ impl<'a> ArenaScratchEnv<'a> {
 pub(super) fn collect_extra_scratch(
     be_: &VulkanBackend,
     graph: &Graph,
+    folds: &exl3_linear::Exl3Folds,
     bindings: &Bindings,
     aliases: Option<&crate::pager::WeightAliases>,
     fused_add: &HashMap<usize, (TensorId, TensorId)>,
+    fused_add_rms_norm: &HashMap<usize, usize>,
+    fused_indexer_mask: &HashMap<usize, usize>,
     skip_op: &HashSet<usize>,
     is_dynamic: bool,
     dense_paged: bool,
@@ -150,7 +179,10 @@ pub(super) fn collect_extra_scratch(
     collect_extra_scratch_with(
         env,
         graph,
+        folds,
         fused_add,
+        fused_add_rms_norm,
+        fused_indexer_mask,
         skip_op,
         is_dynamic,
         is_streamed_linear,
@@ -160,10 +192,17 @@ pub(super) fn collect_extra_scratch(
 
 /// Pure core of [`collect_extra_scratch`] parameterized by [`ArenaScratchEnv`] and pager
 /// predicates so CPU unit tests can verify scratch lifetimes and `mmv_memo` chaining.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "graph, fold table, fusion maps, skip set, dynamic flag, and the two pager predicates"
+)]
 pub(super) fn collect_extra_scratch_with(
     env: ArenaScratchEnv<'_>,
     graph: &Graph,
+    folds: &exl3_linear::Exl3Folds,
     fused_add: &HashMap<usize, (TensorId, TensorId)>,
+    fused_add_rms_norm: &HashMap<usize, usize>,
+    fused_indexer_mask: &HashMap<usize, usize>,
     skip_op: &HashSet<usize>,
     is_dynamic: bool,
     is_streamed_linear: impl Fn(TensorId) -> bool,
@@ -193,16 +232,22 @@ pub(super) fn collect_extra_scratch_with(
         }
 
         match op {
-            Op::RmsNorm { .. }
+            Op::Add { .. }
+            | Op::RmsNorm { .. }
             | Op::GatedRmsNorm { .. }
             | Op::GatedAct { .. }
             | Op::GatedActFused { .. }
-            | Op::Hadamard { .. } => {
+            | Op::Hadamard { .. }
+            | Op::HadamardPerm { .. }
+            | Op::HeadGate { .. }
+            | Op::ShortConv { .. } => {
                 collect_q8_producer(
                     &mut b,
                     env,
                     graph,
+                    folds,
                     fused_add,
+                    fused_add_rms_norm,
                     op_idx,
                     op,
                     &is_streamed_linear,
@@ -231,8 +276,16 @@ pub(super) fn collect_extra_scratch_with(
                 ..
             } => {
                 if *kv_len > 0 && *top_k > 0 && top_k <= kv_len && head_dim.is_multiple_of(2) {
-                    b.add_op_local(
+                    // A fused `LightningIndexer -> TopkMask` writes the mask at `op_idx`, so the
+                    // score scratch stays live through the absorbed `TopkMask` op.
+                    let last_op = if fused_indexer_mask.contains_key(&op_idx) {
+                        op_idx + 1
+                    } else {
+                        op_idx
+                    };
+                    b.add_op_span(
                         op_idx,
+                        last_op,
                         "lidx_scores",
                         (*rows as usize) * (*kv_len as usize) * 4,
                     );
@@ -273,7 +326,62 @@ pub(super) fn collect_extra_scratch_with(
                 }
             }
             Op::MoeFfn { .. } => {
-                collect_moe_ffn(&mut b, env, graph, op_idx, op, &is_paged_moe);
+                collect_moe_ffn(
+                    &mut b,
+                    env,
+                    graph,
+                    fused_add,
+                    op_idx,
+                    op,
+                    memo_prev,
+                    &is_paged_moe,
+                    &is_streamed_linear,
+                );
+            }
+            Op::DeltaNet {
+                rows,
+                n_vhead,
+                n_khead,
+                head_k,
+                head_v,
+                ..
+            } => {
+                let (rows, nv, nk, kd, vd) = (
+                    *rows as usize,
+                    *n_vhead as usize,
+                    *n_khead as usize,
+                    *head_k as usize,
+                    *head_v as usize,
+                );
+                if kd <= super::lower::recurrent::DN_MAX_KD {
+                    let route = deltanet_route(
+                        env.tuning.deltanet_prefill,
+                        rows,
+                        kd,
+                        vd,
+                        env.caps.f16_coopmat(),
+                    );
+                    match route {
+                        DeltaNetRoute::Seq => {
+                            b.add_op_local(op_idx, "deltanet_kn", rows * nk * kd * 4);
+                            b.add_op_local(op_idx, "deltanet_qn", rows * nk * kd * 4);
+                            b.add_op_local(op_idx, "deltanet_bet", rows * nv * 4);
+                            b.add_op_local(op_idx, "deltanet_dec", rows * nv * 4);
+                        }
+                        DeltaNetRoute::ChunkedSplit
+                            if kd.is_multiple_of(super::lower::recurrent::DN_PREP_KSTEP) =>
+                        {
+                            let nchunk = rows.div_ceil(32);
+                            b.add_op_local(op_idx, "deltanet_kn", rows * nk * kd * 4);
+                            b.add_op_local(op_idx, "deltanet_qn", rows * nk * kd * 4);
+                            b.add_op_local(op_idx, "deltanet_dk", nchunk * nk * 1024 * 4);
+                            b.add_op_local(op_idx, "deltanet_dq", nchunk * nk * 1024 * 4);
+                            b.add_op_local(op_idx, "deltanet_bg", nchunk * nv * 32 * 4);
+                            b.add_op_local(op_idx, "deltanet_gg", nchunk * nv * 32 * 4);
+                        }
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
@@ -307,21 +415,25 @@ impl ScratchBuilder {
     }
 
     fn add_op_local(&mut self, op_idx: usize, tag: &'static str, bytes: usize) {
+        self.add_op_span(op_idx, op_idx, tag, bytes);
+    }
+
+    fn add_op_span(&mut self, first_op: usize, last_op: usize, tag: &'static str, bytes: usize) {
         let aligned = bytes.max(4).next_multiple_of(4);
         if crate::buffer::check_bindable_size(aligned).is_err() {
             return;
         }
-        if self.planned.contains_key(&(op_idx, tag, aligned)) {
+        if self.planned.contains_key(&(first_op, tag, aligned)) {
             return;
         }
         let id = self.extra.len();
         self.extra.push(ExtraScratch {
             id: id as u32,
             size: aligned,
-            first_op: op_idx,
-            last_op: op_idx,
+            first_op,
+            last_op,
         });
-        self.planned.insert((op_idx, tag, aligned), id);
+        self.planned.insert((first_op, tag, aligned), id);
     }
 
     fn add_q8_unmemoized(
@@ -499,7 +611,32 @@ fn next_linear_q8_consumer(
     dim: usize,
     is_streamed_linear: &impl Fn(TensorId) -> bool,
 ) -> Option<Q8Consumer> {
-    let next_idx = op_idx + 1;
+    next_linear_q8_consumer_at(
+        env,
+        graph,
+        fused_add,
+        op_idx + 1,
+        dst,
+        rows,
+        dim,
+        is_streamed_linear,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "environment, graph, fusion map, consumer op index/identity/shape, and residency predicate"
+)]
+fn next_linear_q8_consumer_at(
+    env: ArenaScratchEnv<'_>,
+    graph: &Graph,
+    fused_add: &HashMap<usize, (TensorId, TensorId)>,
+    next_idx: usize,
+    dst: TensorId,
+    rows: usize,
+    dim: usize,
+    is_streamed_linear: &impl Fn(TensorId) -> bool,
+) -> Option<Q8Consumer> {
     let Op::Linear {
         x,
         weight,
@@ -534,20 +671,84 @@ fn next_linear_q8_consumer(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scratch builder, environment, graph, EXL3 fold table, both fusion maps, op identity, and residency predicate"
+)]
 fn collect_q8_producer(
     b: &mut ScratchBuilder,
     env: ArenaScratchEnv<'_>,
     graph: &Graph,
+    folds: &exl3_linear::Exl3Folds,
     fused_add: &HashMap<usize, (TensorId, TensorId)>,
+    fused_add_rms_norm: &HashMap<usize, usize>,
     op_idx: usize,
     op: &Op,
     is_streamed_linear: &impl Fn(TensorId) -> bool,
 ) {
     match op {
+        Op::Add {
+            a,
+            b: b_in,
+            dst: residual,
+            ..
+        } => {
+            let Some(&norm_idx) = fused_add_rms_norm.get(&op_idx) else {
+                return;
+            };
+            let Some(Op::RmsNorm {
+                weight,
+                dst,
+                rows,
+                dim,
+                ..
+            }) = graph.ops.get(norm_idx)
+            else {
+                return;
+            };
+            let (rows_n, dim_n) = (*rows as usize, *dim as usize);
+            let shard_ok = q8_shard_ok(
+                rows_n,
+                dim_n,
+                *residual == *a || *residual == *b_in || *dst == *a || *dst == *b_in,
+            );
+            let width_ok = if rows_n == 1 {
+                let single_pass_wg = (dim_n <= 256 && env.add_rmsnorm_q8_ok)
+                    || (env.tuning.rmsnorm_wide && env.add_rmsnorm_wide_q8_ok);
+                dim_n <= env.tuning.rmsnorm_fuse_q8_max_dim && single_pass_wg
+            } else {
+                env.add_rmsnorm_q8_ok
+            };
+            if rows_n > 0
+                && dim_n > 0
+                && dim_n.is_multiple_of(32)
+                && env.tuning.rmsnorm_fuse_q8
+                && width_ok
+                && shard_ok
+                && graph.desc(*a).dtype == infr_core::DType::F32
+                && graph.desc(*b_in).dtype == infr_core::DType::F32
+                && graph.desc(*weight).dtype == infr_core::DType::F32
+                && graph.desc(*residual).dtype == infr_core::DType::F32
+                && graph.desc(*dst).dtype == infr_core::DType::F32
+                && let Some(consumer) = next_linear_q8_consumer_at(
+                    env,
+                    graph,
+                    fused_add,
+                    norm_idx + 1,
+                    *dst,
+                    rows_n,
+                    dim_n,
+                    is_streamed_linear,
+                )
+            {
+                b.use_q8_consumer_memo(op_idx, *dst, rows_n, dim_n, consumer);
+            }
+        }
         Op::RmsNorm {
             x, dst, rows, dim, ..
         } => {
             let (rows_n, dim_n) = (*rows as usize, *dim as usize);
+            let shard_ok = q8_shard_ok(rows_n, dim_n, *x == *dst);
             let width_ok = if rows_n == 1 {
                 let single_pass_wg =
                     dim_n <= 256 || (env.tuning.rmsnorm_wide && env.rmsnorm_wide_q8_ok);
@@ -560,6 +761,7 @@ fn collect_q8_producer(
                 && dim_n.is_multiple_of(32)
                 && env.tuning.rmsnorm_fuse_q8
                 && width_ok
+                && shard_ok
                 && graph.desc(*x).dtype == infr_core::DType::F32
                 && graph.desc(*dst).dtype == infr_core::DType::F32
                 && let Some(consumer) = next_linear_q8_consumer(
@@ -626,14 +828,18 @@ fn collect_q8_producer(
             up_stride,
             gate_stride,
             gate_block_width,
-            ..
+            swiglu_clamp,
         } => {
             let (rows_n, nff_n) = (*rows as usize, *nff as usize);
-            if *act == Activation::Silu
-                && *up_off == 0
-                && *up_stride == 0
-                && *gate_stride == 0
-                && *gate_block_width == 0
+            let act_ok = match act {
+                Activation::Silu => {
+                    *up_off == 0 && *up_stride == 0 && *gate_stride == 0 && *gate_block_width == 0
+                }
+                Activation::Sigmoid => swiglu_clamp.is_none() && *up_off == 0 && *up_stride == 0,
+                Activation::Gelu => swiglu_clamp.is_none(),
+                Activation::ReluSquared => false,
+            };
+            if act_ok
                 && rows_n > 0
                 && nff_n > 0
                 && nff_n.is_multiple_of(32)
@@ -696,16 +902,25 @@ fn collect_q8_producer(
             n,
             block,
             ..
+        }
+        | Op::HadamardPerm {
+            x,
+            dst,
+            rows,
+            n,
+            block,
+            ..
         } => {
-            if matches!(
-                exl3_linear::fold_of(graph, op_idx, env.tuning.exl3_mmv_fuse_had, env.vk.fuse_add),
-                Some(exl3_linear::Fold::Skip)
-            ) {
+            if matches!(folds.fold(op_idx), Some(exl3_linear::Fold::Skip)) {
                 return;
             }
             let (rows_n, n_n, block_n) = (*rows as usize, *n as usize, *block as usize);
             let spv_ok = if block_n <= crate::recorder::HADAMARD_NARROW_BLOCK {
                 env.hadamard_narrow_q8_ok
+            } else if (block_n == crate::recorder::HADAMARD_S512_BLOCK && env.hadamard_s512_q8_ok)
+                || (block_n == crate::recorder::HADAMARD_S1024_BLOCK && env.hadamard_s1024_q8_ok)
+            {
+                true
             } else {
                 env.hadamard_q8_ok
             };
@@ -731,6 +946,74 @@ fn collect_q8_producer(
                 )
             {
                 b.use_q8_consumer_memo(op_idx, *dst, rows_n, n_n, consumer);
+            }
+        }
+        Op::HeadGate {
+            x,
+            gate,
+            dst,
+            rows,
+            n_head,
+            head_dim,
+        } => {
+            let (rows_n, nh, hd) = (*rows as usize, *n_head as usize, *head_dim as usize);
+            let dim = nh * hd;
+            if rows_n > 0
+                && hd > 0
+                && dim > 0
+                && dim.is_multiple_of(32)
+                && rows_n
+                    .checked_mul(dim)
+                    .is_some_and(|total| u32::try_from(total).is_ok())
+                && graph.desc(*x).dtype == infr_core::DType::F32
+                && graph.desc(*gate).dtype == infr_core::DType::F32
+                && graph.desc(*dst).dtype == infr_core::DType::F32
+                && let Some(consumer) = next_linear_q8_consumer(
+                    env,
+                    graph,
+                    fused_add,
+                    op_idx,
+                    *dst,
+                    rows_n,
+                    dim,
+                    is_streamed_linear,
+                )
+            {
+                b.use_q8_consumer_memo(op_idx, *dst, rows_n, dim, consumer);
+            }
+        }
+        Op::ShortConv {
+            bcx,
+            weight,
+            state,
+            dst,
+            rows,
+            channels,
+            ..
+        } => {
+            let (rows_n, cc) = (*rows as usize, *channels as usize);
+            if rows_n > 0
+                && cc > 0
+                && cc.is_multiple_of(32)
+                && rows_n
+                    .checked_mul(cc)
+                    .is_some_and(|total| u32::try_from(total).is_ok())
+                && graph.desc(*bcx).dtype == infr_core::DType::F32
+                && graph.desc(*weight).dtype == infr_core::DType::F32
+                && graph.desc(*state).dtype == infr_core::DType::F32
+                && graph.desc(*dst).dtype == infr_core::DType::F32
+                && let Some(consumer) = next_linear_q8_consumer(
+                    env,
+                    graph,
+                    fused_add,
+                    op_idx,
+                    *dst,
+                    rows_n,
+                    cc,
+                    is_streamed_linear,
+                )
+            {
+                b.use_q8_consumer_memo(op_idx, *dst, rows_n, cc, consumer);
             }
         }
         _ => {}
@@ -802,9 +1085,8 @@ fn collect_linear(
         return;
     }
 
-    if !streamed && fused_add.contains_key(&op_idx) {
-        if w_off == 0
-            && native_dense_supported(dt)
+    if m == 1 && w_off == 0 && fused_add.contains_key(&op_idx) {
+        if native_dense_supported(dt)
             && decode_linear_uses_q8_memo_for(
                 env.caps, env.vk, env.tuning, graph, dt, in_f, out_f, 0, true,
             )
@@ -1375,16 +1657,24 @@ fn collect_attention(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scratch builder, environment, graph, fusion map, op identity, paging/residency predicates and prior memo state"
+)]
 fn collect_moe_ffn(
     b: &mut ScratchBuilder,
     env: ArenaScratchEnv<'_>,
     graph: &Graph,
+    fused_add: &HashMap<usize, (TensorId, TensorId)>,
     op_idx: usize,
     op: &Op,
+    memo_prev: Option<ActiveMemo>,
     is_paged_moe: &impl Fn(TensorId) -> bool,
+    is_streamed_linear: &impl Fn(TensorId) -> bool,
 ) {
     let Op::MoeFfn {
         x,
+        dst,
         gate_exps,
         up_exps,
         down_exps,
@@ -1394,6 +1684,7 @@ fn collect_moe_ffn(
         n_used,
         n_ff_exp,
         act,
+        ep_band,
         ..
     } = op
     else {
@@ -1408,6 +1699,7 @@ fn collect_moe_ffn(
         *n_used as usize,
         *n_ff_exp as usize,
     );
+    let n_expert_local = ep_band.map_or(n_expert, |(_, nl)| nl as usize);
     let rows = graph.desc(*x).numel() / ne.max(1);
     let gu_width = if *fused_gate_up { 2 * nff } else { nff };
     let (gdt, udt, ddt) = (
@@ -1475,6 +1767,15 @@ fn collect_moe_ffn(
     {
         let n_pairs = n_slots;
         let npad = n_pairs.div_ceil(64) * 64 + 64;
+        b.add_op_local(op_idx, "moe_logits", rows * n_expert * 4);
+        b.add_op_local(op_idx, "moe_ids", n_pairs * 4);
+        b.add_op_local(op_idx, "moe_wts", n_pairs * 4);
+        b.add_op_local(op_idx, "moe_counts", n_expert_local * 4);
+        b.add_op_local(op_idx, "moe_offsets", n_expert_local * 4);
+        b.add_op_local(op_idx, "moe_fill", n_expert_local * 4);
+        b.add_op_local(op_idx, "moe_bucket_rows", n_pairs * 4);
+        b.add_op_local(op_idx, "moe_bucket_wts", n_pairs * 4);
+        b.add_op_local(op_idx, "moe_inv_pos", n_pairs * 4);
         b.add_op_local(op_idx, "moe_qa", npad * ne);
         b.add_op_local(op_idx, "moe_qda", npad * (ne / 32) * 2);
         b.add_op_local(op_idx, "moe_qsa", npad * (ne / 32) * 2);
@@ -1519,9 +1820,34 @@ fn collect_moe_ffn(
             ddt,
         );
         if gu_int8 {
-            b.add_op_local(op_idx, "moe_sm_qa", rows * ne);
-            b.add_op_local(op_idx, "moe_sm_qda", rows * (ne / 32) * 2);
-            b.add_op_local(op_idx, "moe_sm_qsa", rows * (ne / 32) * 2);
+            let consumer = if *dst != *x {
+                next_linear_q8_consumer(
+                    env,
+                    graph,
+                    fused_add,
+                    op_idx,
+                    *x,
+                    rows,
+                    ne,
+                    is_streamed_linear,
+                )
+            } else {
+                None
+            };
+            let (tags, alloc_rows, memo_tag) = match consumer {
+                Some(c) => (c.tags, c.alloc_rows, c.memo_tag),
+                None => (("moe_sm_qa", "moe_sm_qda", "moe_sm_qsa"), rows, "moe_sm"),
+            };
+            if *dst == *x {
+                b.add_q8_unmemoized(op_idx, alloc_rows, ne, tags);
+            } else {
+                let specs = [
+                    (tags.0, alloc_rows * ne),
+                    (tags.1, alloc_rows * (ne / 32) * 2),
+                    (tags.2, alloc_rows * (ne / 32) * 2),
+                ];
+                b.use_memo(op_idx, memo_prev, (*x, rows, ne, memo_tag), &specs);
+            }
         }
         if down_int8 {
             b.add_op_local(op_idx, "moe_sm_dqa", n_slots * nff);

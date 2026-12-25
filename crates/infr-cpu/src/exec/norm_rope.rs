@@ -70,6 +70,17 @@ pub fn hyper_sinkhorn(m: &mut [f32], hc: usize, eps: f32, n_iter: u32) {
     }
 }
 
+/// `ActQuant`'s per-row absmax scale: `127.0 / max(1e-5, max_i |row[i]|)`.
+fn act_quant_scale(row: &[f32]) -> f32 {
+    let amax = row.iter().fold(1e-5_f32, |m, &v| m.max(v.abs()));
+    127.0_f32 / amax
+}
+
+/// One `ActQuant` value: `clamp(roundEven(v * scale), -128.0, 127.0) / scale`.
+fn act_quant_round(v: f32, scale: f32) -> f32 {
+    (v * scale).round_ties_even().clamp(-128.0, 127.0) / scale
+}
+
 impl CpuBackend {
     pub(super) fn op_act_quant(&self, cx: ExecCtx<'_>, op: &Op) -> Result<()> {
         let ExecCtx { vals, rc, .. } = cx;
@@ -81,10 +92,9 @@ impl CpuBackend {
         let mut out = rc.for_overwrite(rows * dim);
         self.pool().for_chunks_mut(&mut out, dim, 4, &|r, orow| {
             let xrow = &xs[r * dim..r * dim + dim];
-            let amax = xrow.iter().fold(1e-5_f32, |m, &v| m.max(v.abs()));
-            let scale = 127.0_f32 / amax;
+            let scale = act_quant_scale(xrow);
             for i in 0..dim {
-                orow[i] = (xrow[i] * scale).round_ties_even().clamp(-128.0, 127.0) / scale;
+                orow[i] = act_quant_round(xrow[i], scale);
             }
         });
         rc.set(vals, dst.0 as usize, out);
@@ -119,6 +129,9 @@ impl CpuBackend {
         let (rows, dim) = (rows as usize, dim as usize);
         let xs = &vals[x.0 as usize];
         let ws = weight(w)?;
+        // `RmsNorm -> in-place ActQuant`: compute each normalized row, then round it with the
+        // exact `op_act_quant` formula; the absorbed `ActQuant` is skipped by the walk.
+        let fused_act_quant = fusion.is_some_and(|f| f.rmsnorm_act_quant.contains_key(&op_idx));
         let compute_row = |r: usize, orow: &mut [f32]| {
             let xrow = &xs[r * dim..r * dim + dim];
             let ss: f32 = (0..dim).map(|i| xrow[i] * xrow[i]).sum::<f32>() / dim as f32;
@@ -126,8 +139,25 @@ impl CpuBackend {
             for i in 0..dim {
                 orow[i] = xrow[i] * s * ws[i];
             }
+            if fused_act_quant {
+                let scale = act_quant_scale(orow);
+                for v in orow.iter_mut() {
+                    *v = act_quant_round(*v, scale);
+                }
+            }
         };
         if !reference && let Some(&emit) = fusion.and_then(|f| f.quant_emit.get(&op_idx)) {
+            // With a fused `RmsNorm -> ActQuant`, the `ActQuant` op is skipped and `dst` itself
+            // must hold the act-quantized f32 row its consumers read, so a `quant_only` emitter
+            // still has to write the f32 output.
+            let emit = if fused_act_quant {
+                fusion::QuantEmit {
+                    quant_only: false,
+                    ..emit
+                }
+            } else {
+                emit
+            };
             let mut out = (!emit.quant_only).then(|| rc.for_overwrite(rows * dim));
             fusion::run_with_quant_emit(
                 self.pool(),
@@ -395,6 +425,7 @@ impl CpuBackend {
             rows,
             dim,
             eps,
+            scale,
         } = *op
         else {
             unreachable!("`exec_op` sends only `Op::RmsNormAdd` here")
@@ -433,7 +464,8 @@ impl CpuBackend {
                     let ss: f32 = (0..dim).map(|i| xrow[i] * xrow[i]).sum::<f32>() / dim as f32;
                     let s = 1.0 / (ss + eps).sqrt();
                     for i in 0..dim {
-                        drow[i] += xrow[i] * s * ws[i];
+                        let v = drow[i] + xrow[i] * s * ws[i];
+                        drow[i] = if scale == 1.0 { v } else { v * scale };
                     }
                 });
         }
@@ -629,7 +661,14 @@ impl CpuBackend {
     }
 
     pub(super) fn op_rope(&self, cx: ExecCtx<'_>, op: &Op) -> Result<()> {
-        let ExecCtx { vals, rc, .. } = cx;
+        let ExecCtx {
+            g,
+            bindings,
+            vals,
+            rc,
+            ..
+        } = cx;
+        let weight = self.weight_reader(g, bindings);
         let Op::Rope {
             x,
             positions,
@@ -643,40 +682,31 @@ impl CpuBackend {
             neox,
             backward,
             x_stride,
+            x_off,
+            bias,
         } = *op
         else {
             unreachable!("`exec_op` sends only `Op::Rope` here")
         };
-        // As for QkNorm: only QkNormRope reads strided rows.
-        ensure!(x_stride == 0, "Rope: strided x is not supported");
         let (rows, nh, hd, rd) = (
             rows as usize,
             n_head as usize,
             head_dim as usize,
             rope_dim as usize,
         );
-        // Borrow the inputs (no clone) — `out` is the single owned copy we mutate and
-        // then move into `vals[dst]`; the borrows end before that write (NLL). If
-        // dst == x this still holds: `out` is an independent Vec.
+        let src_stride = if x_stride == 0 {
+            nh * hd
+        } else {
+            x_stride as usize
+        };
+        let x_off = x_off as usize;
         let xs = &vals[x.0 as usize];
         let pos = &vals[positions.0 as usize];
         let ff = freq_factors.map(|f| &vals[f.0 as usize]);
-        let mut out = rc.copy_of(xs); // dims beyond rope_dim pass through unchanged
-        // Pair p's two elements: INTERLEAVED (2p, 2p+1) for llama.cpp's ROPE_TYPE_NORM
-        // (the llama family, DeepSeek's q_pe/k_pe), SPLIT-HALF (p, p + rope_dim/2) for
-        // NEOX (deepseek32's lightning indexer). Angles and pass-through tail are the
-        // same either way — see `Op::Rope::neox`, and QkNormRope for the same pairing
-        // applied unconditionally.
+        let bs = bias.map(weight).transpose()?;
+        let mut out = rc.for_overwrite(rows * nh * hd);
         let hf = rd / 2;
-        // `ggml_rope_ext_back` is this rotation with `sin` negated and `cos`
-        // untouched (`sin_sign` in ggml_compute_forward_rope_flt) — the transpose,
-        // which is the inverse because nothing scales the magnitude here. See
-        // `Op::Rope::backward`.
         let sin_sign = if backward { -1.0 } else { 1.0 };
-        // Parallel over rows. A pair's frequency depends only on the op's shape, so
-        // it is computed once per op; its angle depends on the row's position and the
-        // pair index, never the head, so each row computes its (sin, cos) table once
-        // and every head reuses it — the same values the per-head form computed.
         let freqs = self.rope_freqs(theta, rd);
         self.pool()
             .for_chunks_mut(&mut out[..rows * nh * hd], nh * hd, 1, &|r, orow| {
@@ -687,17 +717,24 @@ impl CpuBackend {
                         (s * sin_sign, c)
                     })
                     .collect();
-                let xr = &xs[r * nh * hd..(r + 1) * nh * hd];
+                let row_base = r * src_stride + x_off;
                 for h in 0..nh {
                     let b = h * hd;
+                    for i in 0..hd {
+                        let src = xs[row_base + b + i];
+                        orow[b + i] = match &bs {
+                            Some(bs) => src + bs[b + i],
+                            None => src,
+                        };
+                    }
                     for (p, &(s, c)) in sc.iter().enumerate() {
                         let (i0, i1) = if neox {
                             (p, p + hf)
                         } else {
                             (2 * p, 2 * p + 1)
                         };
-                        let a = xr[b + i0];
-                        let bb = xr[b + i1];
+                        let a = orow[b + i0];
+                        let bb = orow[b + i1];
                         orow[b + i0] = a * c - bb * s;
                         orow[b + i1] = a * s + bb * c;
                     }
@@ -729,6 +766,8 @@ impl CpuBackend {
             eps,
             freq_factors,
             x_stride,
+            x_off,
+            x_head_stride,
             ..
         } = *op
         else {
@@ -742,31 +781,20 @@ impl CpuBackend {
         );
         let raw = &vals[x.0 as usize];
         let x_stride = x_stride as usize;
-        // If input is interleaved (stride > 0), extract packed query data per row.
-        let xs: std::borrow::Cow<[f32]> = if x_stride > 0 {
-            let mut packed = vec![0f32; rows * nh * hd];
-            for r in 0..rows {
-                let row_base = r * x_stride;
-                for h in 0..nh {
-                    let src = row_base + h * 2 * hd; // head h query starts here
-                    let dst = (r * nh + h) * hd;
-                    packed[dst..dst + hd].copy_from_slice(&raw[src..src + hd]);
-                }
-            }
-            packed.into()
+        let src_stride = if x_stride > 0 { x_stride } else { nh * hd };
+        let head_stride = if x_head_stride > 0 {
+            x_head_stride as usize
+        } else if x_stride > 0 {
+            x_stride / nh.max(1)
         } else {
-            raw.as_slice().into()
+            hd
         };
-        let xs = &xs;
+        let x_off = x_off as usize;
         let ws = weight(w)?;
         let pos = &vals[positions.0 as usize];
         let ff = freq_factors.map(|f| &vals[f.0 as usize]);
         let mut out = rc.for_overwrite(rows * nh * hd);
         let hf = rd / 2;
-        // Parallel over the m rows. The frequencies depend only on the op's shape
-        // (computed once per op); within a row the RoPE angles depend only on the
-        // position (not the head), so precompute (cos,sin) per rope index ONCE per row
-        // and reuse across all heads: the sin/cos are the bulk of the work.
         let freqs = self.rope_freqs(theta, rd);
         self.pool()
             .for_chunks_mut(&mut out, nh * hd, 1, &|r, orow| {
@@ -777,13 +805,17 @@ impl CpuBackend {
                         (c, s)
                     })
                     .collect();
-                let xr = &xs[r * nh * hd..r * nh * hd + nh * hd];
+                let row_base = r * src_stride + x_off;
                 for h in 0..nh {
                     let b = h * hd;
-                    let ss: f32 = (0..hd).map(|i| xr[b + i] * xr[b + i]).sum::<f32>() / hd as f32;
+                    let src_b = row_base + h * head_stride;
+                    let ss: f32 = (0..hd)
+                        .map(|i| raw[src_b + i] * raw[src_b + i])
+                        .sum::<f32>()
+                        / hd as f32;
                     let s = 1.0 / (ss + eps).sqrt();
                     for i in 0..hd {
-                        orow[b + i] = xr[b + i] * s * ws[i];
+                        orow[b + i] = raw[src_b + i] * s * ws[i];
                     }
                     #[expect(
                         clippy::needless_range_loop,

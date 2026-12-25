@@ -39,7 +39,10 @@ kernel void mul_vec_f32(device const float* x    [[buffer(0)]],
 // (the CPU backend's bits). The block is read before any of it is written, so dst may be x.
 // HADAMARD_MAX_BLOCK is infr_core::graph::HADAMARD_MAX_BLOCK; the host refuses a wider block.
 #define HADAMARD_MAX_BLOCK 4096
-struct HadamardParams { uint n; uint block; uint inverse; uint blocks; };
+struct HadamardParams {
+    uint n; uint block; uint inverse; uint blocks;
+    uint perm_hd; uint perm_nk; uint perm_rep;
+};
 kernel void hadamard_f32(device const float* x     [[buffer(0)]],
                          device const float* signs [[buffer(1)]],
                          device float*       dst   [[buffer(2)]],
@@ -51,8 +54,18 @@ kernel void hadamard_f32(device const float* x     [[buffer(0)]],
     uint base = blk * p.block;
     uint col = (blk % (p.n / p.block)) * p.block;
     for (uint i = tid; i < p.block; i += 256u) {
-        float v = x[base + i];
-        s[i] = p.inverse != 0u ? v : v * signs[col + i];
+        uint c = col + i;
+        float v;
+        if (p.perm_hd == 0u) {
+            v = x[base + i];
+        } else {
+            uint head = c / p.perm_hd;
+            uint lane = c - head * p.perm_hd;
+            uint k = head / p.perm_rep;
+            uint r = head - k * p.perm_rep;
+            v = x[base - col + (r * p.perm_nk + k) * p.perm_hd + lane];
+        }
+        s[i] = p.inverse != 0u ? v : v * signs[c];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint half_block = p.block / 2u;
@@ -184,6 +197,28 @@ kernel void rmsnorm_f32(device const float* x   [[buffer(0)]],
     ss = simd_sum(ss) / (float)p.dim;
     float s = 1.0f / sqrt(ss + p.eps);
     for (uint i = lane; i < p.dim; i += 32u) dst[base + i] = x[base + i] * s * w[i];
+}
+
+// Fused residual add + RMSNorm (Op::RmsNormAdd): dst = (dst + rmsnorm(x, w)) * scale, dst
+// in/out. Same 32-lane per-row shape and reduction as rmsnorm_f32; dst may alias x.
+struct RmsAddParams { uint rows; uint dim; float eps; float scale; };
+kernel void rmsnorm_add_f32(device const float* x   [[buffer(0)]],
+                            device const float* w   [[buffer(1)]],
+                            device float*       dst [[buffer(2)]],
+                            constant RmsAddParams& p [[buffer(3)]],
+                            uint gid  [[thread_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    uint row = gid / 32u;
+    if (row >= p.rows) return;
+    uint base = row * p.dim;
+    float ss = 0.0f;
+    for (uint i = lane; i < p.dim; i += 32u) { float v = x[base + i]; ss += v * v; }
+    ss = simd_sum(ss) / (float)p.dim;
+    float s = 1.0f / sqrt(ss + p.eps);
+    for (uint i = lane; i < p.dim; i += 32u) {
+        float v = dst[base + i] + x[base + i] * s * w[i];
+        dst[base + i] = (p.scale == 1.0f) ? v : v * p.scale;
+    }
 }
 
 // Wide RMSNorm for DECODE (rows == 1): 8 simdgroups (256 threads) cooperate on the one row.

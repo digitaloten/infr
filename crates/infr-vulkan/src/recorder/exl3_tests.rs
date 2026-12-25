@@ -912,12 +912,21 @@ mod tests {
 
         let ((), _, unfused) = with_split(None, || {
             let rec = be.recorder().unwrap();
-            rec.hadamard(x.as_ref(), suh.as_ref(), xr.as_ref(), 1, in_f, 128, false)
-                .unwrap();
+            rec.hadamard(
+                x.as_ref(),
+                suh.as_ref(),
+                xr.as_ref(),
+                1,
+                in_f,
+                128,
+                false,
+                None,
+            )
+            .unwrap();
             let (t, p, y) = (trellis.as_ref(), partials.as_ref(), yr.as_ref());
             rec.exl3_mmv_warps(t, xr.as_ref(), p, y, in_f, out_f, bits, splits, warps)
                 .unwrap();
-            rec.hadamard(y, svh.as_ref(), dst.as_ref(), 1, out_f, 128, true)
+            rec.hadamard(y, svh.as_ref(), dst.as_ref(), 1, out_f, 128, true, None)
                 .unwrap();
             rec.finish().unwrap();
         });
@@ -1693,6 +1702,7 @@ mod tests {
                         rec.exl3_mmv_mrow_warps(
                             trellis.as_ref(),
                             x_all.as_ref(),
+                            None,
                             partials.as_ref(),
                             y.as_ref(),
                             rows,

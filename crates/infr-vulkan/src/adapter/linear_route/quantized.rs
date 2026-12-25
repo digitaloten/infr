@@ -170,7 +170,7 @@ pub(in crate::adapter) fn quant_linear(
     // the Linears it covers, and only under `gemm.cm8`.
     // Three arms (`nc_gemm_choice`), same padded-dst convention as `is_gemm`:
     //  • `NcGemm::KqFma`: the tuning parameter `gemm.kq_fma` (off unless set; see its rule)
-    //    and a Q4_0/Q4_K/Q6_K weight whose plan fits the device (`kq_fma_plan`) → the fp32
+    //    and a weight it covers (`kq_fma_covers`, `native_gemm_kq_fma_block`'s formats) → the fp32
     //    K-quant tile (`matmul_kq_fma_at`, native_gemm_kq_fma.comp — f32 activations, no int8
     //    prepass).
     //    A shape it declines takes the arms below.
@@ -219,7 +219,14 @@ pub(in crate::adapter) fn quant_linear(
     } else if let Some(kind) = nc {
         // Non-coopmat prefill GEMM tier (see the NON-COOPMAT doc above), reading the weight by
         // address.
-        nc_prefill_gemm(call.with_weight(w.addr), kind, pool, transient, mmv_memo)?;
+        nc_prefill_gemm(
+            call.with_weight(w.addr),
+            kind,
+            None,
+            pool,
+            transient,
+            mmv_memo,
+        )?;
     } else if native_dense_supported(dt) {
         per_row_gemv(call, pool, mmv_memo)?;
     } else {
@@ -482,7 +489,7 @@ fn mrow_route(
             );
             return Ok(true);
         }
-        rec.linear_native_mrow_at(dt, w.addr, w_off, xb, y, m, in_f, out_f);
+        rec.linear_native_mrow_at(dt, w.addr, w_off, xb, None, y, m, in_f, out_f);
         return Ok(true);
     }
     // Past the bands, on a shape the tiled tier cannot take: the same int8 kernel and activation
@@ -669,22 +676,12 @@ pub(in crate::adapter) fn linear_q8_consumer_for(
     {
         return None;
     }
-    if is_fused_add {
-        if m != 1 || !resident_buf || w_off != 0 {
-            return None;
-        }
-        return decode_linear_uses_q8_memo_for(
-            caps, vk, tuning, graph, dt, in_f, out_f, w_off, true,
-        )
-        .then_some(Q8Consumer {
-            tags: Q8_TAGS_DECODE,
-            memo_tag: "mmv",
-            alloc_rows: 1,
-        });
-    }
     if m == 1 {
+        // `w_off != 0` skips the fused residual epilogue in `lower::linear` and runs the unfused
+        // pair, so the Linear consumes the memo as its unfused route does.
+        let fused = is_fused_add && w_off == 0;
         return decode_linear_uses_q8_memo_for(
-            caps, vk, tuning, graph, dt, in_f, out_f, w_off, false,
+            caps, vk, tuning, graph, dt, in_f, out_f, w_off, fused,
         )
         .then_some(Q8Consumer {
             tags: Q8_TAGS_DECODE,
@@ -692,6 +689,10 @@ pub(in crate::adapter) fn linear_q8_consumer_for(
             alloc_rows: 1,
         });
     }
+    // Prefill (`m > 1`): a fused `Linear + Add` runs either the fused `_res` twin of the same
+    // route (same int8 activation memo) or, where that route has no residual build (or `w_off`
+    // is set), falls back to the unfused Linear + Add, which runs these same steps. So
+    // `is_fused_add` does not change which memo the Linear consumes at `m > 1`.
 
     let breaches = crate::recorder::bda_weight_breaches(dt, in_f, out_f, vk);
     let moe_float = tuning.mmv_mw_moe_float && graph.has_routed_experts();
@@ -912,7 +913,25 @@ pub(in crate::adapter) fn next_linear_q8_consumer(
     rows: usize,
     dim: usize,
 ) -> Option<Q8Consumer> {
-    let next_idx = op_idx + 1;
+    next_linear_q8_consumer_at(be_, bindings, graph, fused_add, op_idx + 1, dst, rows, dim)
+}
+
+/// Like [`next_linear_q8_consumer`], but checks the consumer op at an explicit `next_idx` (used
+/// when a fused producer absorbs the following op, e.g. `Add + RmsNorm` consuming at `op_idx + 2`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "backend, bindings, graph, fusion map, and consumer op index/identity/shape"
+)]
+pub(in crate::adapter) fn next_linear_q8_consumer_at(
+    be_: &VulkanBackend,
+    bindings: &Bindings,
+    graph: &Graph,
+    fused_add: &HashMap<usize, (TensorId, TensorId)>,
+    next_idx: usize,
+    dst: TensorId,
+    rows: usize,
+    dim: usize,
+) -> Option<Q8Consumer> {
     let Op::Linear {
         x,
         weight,

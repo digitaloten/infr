@@ -188,11 +188,17 @@ const ACCESSORS: &[Accessor] = &[
     profiled("repack_q8_to_f8_streamed").parity_only(),
     // SPIR-V for the MoE weighted-accumulate (sum of selected experts' down outputs into hidden).
     profiled("moe_accumulate"),
+    // SPIR-V for the MoE weighted-accumulate with a residual epilogue (`-DUSE_RES`).
+    profiled("moe_accumulate_res"),
     // SPIR-V for the MoE weighted-accumulate with a per-expert down-output scale (diffusion-gemma
     // `ffn_down_exps.scale`).
     profiled("moe_accumulate_scaled"),
+    profiled("moe_accumulate_scaled_res"),
     // SPIR-V for the GPU MoE router top-k.
     profiled("moe_topk"),
+    // SPIR-V for the paged-MoE decode hit-check (routed-id LUT residency check + indirect GEMV
+    // dispatch args + per-layer miss flag).
+    profiled("moe_paged_hit"),
     // SPIR-V for the expert-parallel (multi-GPU EP) band remap — rewrite router-selected GLOBAL expert
     // ids into this rank's LOCAL expert-shard indices (out-of-band → id 0, weight 0). See
     // `Op::MoeFfn`'s `ep_band` and `moe_ep_band_remap.comp`.
@@ -333,6 +339,10 @@ const ACCESSORS: &[Accessor] = &[
     // SPIR-V for the 1024-thread vec4 RMSNorm (`rmsnorm.comp`'s -DWIDE build) — the decode-shaped
     // twin of [`rmsnorm_spv`], picked by the recorder when `rows==1 && dim>=2048 && dim%4==0`.
     profiled("rmsnorm_wide"),
+    // SPIR-V for fused RMSNorm + in-place ActQuant (`rmsnorm.comp`'s -DACT_QUANT builds),
+    // bit-identical to `rmsnorm`/`rmsnorm_wide` followed by `act_quant`/`act_quant_wide`.
+    profiled("rmsnorm_act_quant"),
+    profiled("rmsnorm_act_quant_wide"),
     // SPIR-V for fused decode RMSNorm + Q8 activation quantize (`rmsnorm.comp`'s -DQ8 and
     // -DWIDE -DQ8 builds).
     profiled("rmsnorm_q8"),
@@ -344,6 +354,12 @@ const ACCESSORS: &[Accessor] = &[
     profiled("rmsnorm_gate_q8"),
     // SPIR-V for fused RMSNorm + in-place add (`rmsnorm.comp`'s -DADD build, `Op::RmsNormAdd`).
     profiled("rmsnorm_add"),
+    // SPIR-V for fused pre-norm residual add + RMSNorm (`add_rmsnorm.comp`): `res = a + b`,
+    // `y = rmsnorm(a + b) * w`; its decode `-DWIDE` twin and fused Q8 activation builds.
+    profiled("add_rmsnorm"),
+    profiled("add_rmsnorm_wide"),
+    profiled("add_rmsnorm_q8"),
+    profiled("add_rmsnorm_wide_q8"),
     // SPIR-V for f16-in/f16-out RMSNorm (`rmsnorm.comp`'s -DF16IO build) — llama4's post-rope
     // weightless Q/K L2-norm (`Op::QkNorm` on the f16 rope scratch).
     profiled("rmsnorm_f16"),
@@ -379,6 +395,15 @@ const ACCESSORS: &[Accessor] = &[
     // SPIR-V for the DeepSeek V4 compressor pooling (`compress_pool.comp`, `Op::CompressPool`). Used
     // by the recorder's `compress_pool`.
     profiled("compress_pool"),
+    // Fused DeepSeek chain kernels with their `-DFREQ_FACTORS` twins and the fused
+    // lightning-indexer + top-k mask build.
+    profiled("mla_kv_norm_rope_write"),
+    profiled("mla_kv_norm_rope_write_ff"),
+    profiled("indexer_kv_write"),
+    profiled("indexer_kv_write_ff"),
+    profiled("rope_gain"),
+    profiled("rope_gain_ff"),
+    profiled("lightning_indexer_mask"),
     // SPIR-V for the 256-thread subgroup row-softmax (`y=softmax(x*scale)`). Used by the recorder's
     // `softmax` (diffusion-gemma's in-graph self-conditioning).
     profiled("softmax"),
@@ -399,6 +424,12 @@ const ACCESSORS: &[Accessor] = &[
     // `HADAMARD_NARROW_BLOCK` elements, and shared memory to match, plus its fused Q8 twin.
     profiled("hadamard_s128").named("hadamard_narrow_spv"),
     profiled("hadamard_s128_q8").named("hadamard_narrow_q8_spv"),
+    // The block-exact builds of `hadamard.comp` for blocks 512 and 1024: one block per workgroup,
+    // `subgroupShuffleXor` inner stages and its fused Q8 twins.
+    profiled("hadamard_s512"),
+    profiled("hadamard_s512_q8"),
+    profiled("hadamard_s1024"),
+    profiled("hadamard_s1024_q8"),
     // SPIR-V for the position-dependent attention temperature (`Op::AttnTemp`).
     profiled("attn_temp"),
     // SPIR-V for the qwen35moe shared-expert combine (`dst[r,c] = moe[r,c] + sigmoid(gate[r]) *
@@ -518,12 +549,17 @@ const ACCESSORS: &[Accessor] = &[
     profiled("native_gemm_mmq_q6k_xp32_hi"),
     profiled("native_gemm_mmq_q6k_xp32w_hi"),
     profiled("moe_scatter_reduce"),
+    profiled("moe_scatter_reduce_res"),
     // SPIR-V for the row gather (`dst[j]=src[idx[j]]`).
     // SPIR-V for the weighted row scatter-add (`dst[idx[j]] += w[j]*y[j]`).
     // SPIR-V for the SwiGLU activation (`y=silu(gate)*up`) and its fused Q8 activation quantize
     // twin (`silu_mul.comp`'s -DQ8 build).
     profiled("silu_mul"),
     profiled("silu_mul_q8"),
+    // SPIR-V for llama4's weight-before-FFN folded into the SiLU activation (`silu_mul.comp`'s
+    // -DWEIGHT_BEFORE builds): the per-row routing weight multiplies gate/up before activation.
+    profiled("silu_mul_weight_before"),
+    profiled("silu_mul_q8_weight_before"),
     // SPIR-V for the gated-DeltaNet recurrence step (qwen35/Qwen3.5 SSM).
     profiled("deltanet"),
     // SPIR-V for DeltaNet reading q/k/v from a single strided source buffer (env-gated).
@@ -545,6 +581,12 @@ const ACCESSORS: &[Accessor] = &[
     profiled("deltanet_seq"),
     // SPIR-V for the CHUNKED gated-DeltaNet prefill (chunkwise delta rule, C=32).
     profiled("deltanet_chunked"),
+    // SPIR-V for the multi-row DeltaNet kernels reading q/k/v from the packed conv output.
+    profiled("deltanet_chunked_strided"),
+    profiled("deltanet_prep_strided"),
+    profiled("deltanet_scan_strided"),
+    profiled("deltanet_norm_strided"),
+    profiled("deltanet_seq_strided"),
     // SPIR-V for the BATCH depthwise conv1d history rebuild (pass 2; never reads the weight, so it
     // has no STREAMED twin — the same build serves both the sequential and batch conv paths).
     profiled("conv1d_shift"),
@@ -565,19 +607,30 @@ const ACCESSORS: &[Accessor] = &[
     profiled("shortconv"),
     profiled("shortconv_par"),
     profiled("shortconv_shift"),
-    // SPIR-V for the per-head sigmoid output gate (`Op::HeadGate`, LFM3 attention).
+    profiled("shortconv_q8"),
+    profiled("shortconv_par_q8"),
+    // SPIR-V for the per-head sigmoid output gate (`Op::HeadGate`, LFM3 attention), and its
+    // fused Q8 output quantization twin (`head_gate.comp`'s -DQ8 build).
     profiled("head_gate"),
+    profiled("head_gate_q8"),
     // SPIR-V for the batched strided row copy (Op::CopyStrided in one dispatch).
     profiled("copy_strided"),
-    // SPIR-V for the elementwise sigmoid gate `y = a * sigmoid(b)`.
+    // SPIR-V for the elementwise sigmoid gate `y = a * sigmoid(b)`, and its fused Q8 output
+    // quantization twin (`mul_sigmoid.comp`'s -DQ8 build).
     profiled("mul_sigmoid"),
+    profiled("mul_sigmoid_q8"),
     // SPIR-V for the GeGLU activation with separate gate/up buffers (`y=gelu(gate)*up`). gemma4's
-    // per-layer-embd gate.
+    // per-layer-embd gate, and its fused Q8 twin (`silu_mul.comp`'s -DGELU -DQ8 build).
     profiled("gelu_mul"),
+    profiled("gelu_mul_q8"),
     // SPIR-V for the fused SwiGLU over a combined gate||up buffer, and its fused Q8 twin
     // (`silu_mul_fused.comp`'s -DQ8 build).
     profiled("silu_mul_fused"),
     profiled("silu_mul_fused_q8"),
+    // SPIR-V for the weight-before-FFN folded into the fused SwiGLU (`silu_mul_fused.comp`'s
+    // -DWEIGHT_BEFORE builds).
+    profiled("silu_mul_fused_weight_before"),
+    profiled("silu_mul_fused_q8_weight_before"),
     // SPIR-V for the fused GeGLU (GELU tanh-approx gate) over a combined gate||up buffer (gemma),
     // and its fused Q8 twin (`silu_mul_fused.comp`'s -DGELU -DQ8 build).
     profiled("gelu_mul_fused"),
@@ -627,6 +680,43 @@ const ACCESSORS: &[Accessor] = &[
     profiled("qk_norm_rope"),
     // SPIR-V for QK-norm + RoPE with proportional-rope freq_factors (gemma4 full-attention layers).
     profiled("qk_norm_rope_ff"),
+    // Q8_0-cache twins of the qk_norm_rope builds: write the planar Q8_0 K cache directly
+    // (absorbing store_q8) with an SWA ring row map.
+    unprofiled("qk_norm_rope_q8_bda"),
+    unprofiled("qk_norm_rope_q8_ff_bda"),
+    unprofiled("qk_norm_rope_q8_dyn_bda"),
+    unprofiled("qk_norm_rope_q8_dyn_ff_bda"),
+    // Post-RoPE L2-norm + cache-write twins (Llama4 Rope → QkNorm → WriteKv): f16 and Q8 caches,
+    // static and record-once.
+    unprofiled("rope_f16_q8_bda"),
+    unprofiled("rope_f16_q8_ff_bda"),
+    unprofiled("rope_f16_q8_dyn_bda"),
+    unprofiled("rope_f16_q8_dyn_ff_bda"),
+    unprofiled("rope_f16_strided"),
+    unprofiled("rope_f16_dyn_strided"),
+    unprofiled("rope_f16_strided_bda"),
+    unprofiled("rope_f16_dyn_strided_bda"),
+    unprofiled("rope_f16_q8_strided_bda"),
+    unprofiled("rope_f16_q8_dyn_strided_bda"),
+    unprofiled("rope_f16_bias"),
+    unprofiled("rope_f16_dyn_bias"),
+    unprofiled("rope_f16_bias_bda"),
+    unprofiled("rope_f16_dyn_bias_bda"),
+    unprofiled("rope_f16_q8_bias_bda"),
+    unprofiled("rope_f16_q8_dyn_bias_bda"),
+    unprofiled("rope_f16_l2norm_bda"),
+    unprofiled("rope_f16_l2norm_ff_bda"),
+    unprofiled("rope_f16_l2norm_dyn_bda"),
+    unprofiled("rope_f16_l2norm_dyn_ff_bda"),
+    unprofiled("rope_f16_l2norm_q8_bda"),
+    unprofiled("rope_f16_l2norm_q8_ff_bda"),
+    unprofiled("rope_f16_l2norm_q8_dyn_bda"),
+    unprofiled("rope_f16_l2norm_q8_dyn_ff_bda"),
+    // Per-head RMSNorm writing the f16/Q8_0 KV cache directly (Gemma4 V-norm → WriteKv).
+    unprofiled("rmsnorm_kv_f16_bda"),
+    unprofiled("rmsnorm_kv_f16_dyn_bda"),
+    unprofiled("rmsnorm_kv_q8_bda"),
+    unprofiled("rmsnorm_kv_q8_dyn_bda"),
     // Record-once decode variants (`-DUSE_PARAMS`): read the per-token pos/kv_len from a host-updated
     // params SSBO instead of push constants, so the decode command buffer can be replayed across tokens.
     unprofiled("qk_norm_rope_dyn"),
@@ -681,6 +771,10 @@ const ACCESSORS: &[Accessor] = &[
     unprofiled("attn_kv_dyn_q8_bda"),
     unprofiled("store_q8"),
     unprofiled("store_q8_dyn"),
+    unprofiled("store_q8_strided"),
+    unprofiled("store_q8_dyn_strided"),
+    unprofiled("store_q8_bias"),
+    unprofiled("store_q8_dyn_bias"),
     unprofiled("store_q8_f16"),
     unprofiled("store_q8_f16_dyn"),
     // Mainline low-bit KV quants: per-format quantize (f32 V / f16 K) + dequant→f16 prefix expander.
@@ -715,6 +809,14 @@ const ACCESSORS: &[Accessor] = &[
     // getters were deleted.
     unprofiled("store_f16_bda"),
     unprofiled("store_f16_dyn_bda"),
+    unprofiled("store_f16_strided"),
+    unprofiled("store_f16_strided_bda"),
+    unprofiled("store_f16_dyn_strided"),
+    unprofiled("store_f16_dyn_strided_bda"),
+    unprofiled("store_f16_bias"),
+    unprofiled("store_f16_bias_bda"),
+    unprofiled("store_f16_dyn_bias"),
+    unprofiled("store_f16_dyn_bias_bda"),
     unprofiled("rope_f16_bda"),
     unprofiled("rope_f16_dyn_bda"),
     unprofiled("rope_f16_ff_bda"),

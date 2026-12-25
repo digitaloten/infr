@@ -8,7 +8,6 @@ use super::*;
 pub(super) fn batched_ffn(
     ffn: &MoeFfnCx<'_, '_>,
     rec: &Recorder<'_>,
-    transient: &mut Vec<Box<dyn Buffer>>,
     pool: &mut ScratchPool,
 ) -> Result<()> {
     let &MoeFfnCx {
@@ -65,7 +64,6 @@ pub(super) fn batched_ffn(
                  down={ddt:?} act={act:?} fused={fused_gate_up})"
         )));
     }
-    let alu = |n: usize| be_.alloc_uninit(n.max(4), BufferUsage::Activations);
     let n_pairs = rows * n_used;
     let xb = r(x)?;
     let yb = r(dst)?;
@@ -89,20 +87,22 @@ pub(super) fn batched_ffn(
     // discarded) — pad the packed row dimension so the LAST expert's overread stays
     // in-bounds.
     let npad = n_pairs.div_ceil(64) * 64 + 64;
-    let logits = alu(rows * n_expert * 4)?;
-    let ids = alu(n_pairs * 4)?;
-    let wts = alu(n_pairs * 4)?;
+    // Routing scratch, POOLED — one set serves every MoE layer when unplanned, and the
+    // planned arena places it per op when `memory.act_arena` is on.
+    let logits = pooled(pool, be_, "moe_logits", rows * n_expert * 4)?;
+    let ids = pooled(pool, be_, "moe_ids", n_pairs * 4)?;
+    let wts = pooled(pool, be_, "moe_wts", n_pairs * 4)?;
     // Bucket arrays index the LOCAL expert shard under EP (ids are remapped to
     // `[0, n_expert_local)` right after top-k); `n_expert_local == n_expert` off EP.
     // Device-zeroed by `rec.zero(counts,…)` in `route_into_buckets` (bucket_count accumulates),
-    // so the non-blocking `alu` alloc is correct — the blocking zeroing alloc would add one
+    // so the uninit pooled alloc is correct — a blocking zeroing alloc would add one
     // pointless host `queue_wait_idle` per MoE layer for a buffer re-zeroed on-GPU anyway.
-    let counts = alu(n_expert_local * 4)?;
-    let offsets = alu(n_expert_local * 4)?;
-    let fill = alu(n_expert_local * 4)?;
-    let bucket_rows = alu(n_pairs * 4)?;
-    let bucket_wts = alu(n_pairs * 4)?;
-    let inv_pos = alu(n_pairs * 4)?;
+    let counts = pooled(pool, be_, "moe_counts", n_expert_local * 4)?;
+    let offsets = pooled(pool, be_, "moe_offsets", n_expert_local * 4)?;
+    let fill = pooled(pool, be_, "moe_fill", n_expert_local * 4)?;
+    let bucket_rows = pooled(pool, be_, "moe_bucket_rows", n_pairs * 4)?;
+    let bucket_wts = pooled(pool, be_, "moe_bucket_wts", n_pairs * 4)?;
+    let inv_pos = pooled(pool, be_, "moe_inv_pos", n_pairs * 4)?;
 
     // Packed scratch, POOLED — one set serves every MoE layer in the graph. `gu_width`
     // is the fused gate|up GEMM's output width (2*nff) vs split's (nff); `ue` (the
@@ -140,15 +140,15 @@ pub(super) fn batched_ffn(
     };
 
     let buckets = Buckets {
-        logits: logits.as_ref(),
-        ids: ids.as_ref(),
-        wts: wts.as_ref(),
-        counts: counts.as_ref(),
-        offsets: offsets.as_ref(),
-        fill: fill.as_ref(),
-        bucket_rows: bucket_rows.as_ref(),
-        bucket_wts: bucket_wts.as_ref(),
-        inv_pos: inv_pos.as_ref(),
+        logits: pool[&logits].as_ref(),
+        ids: pool[&ids].as_ref(),
+        wts: pool[&wts].as_ref(),
+        counts: pool[&counts].as_ref(),
+        offsets: pool[&offsets].as_ref(),
+        fill: pool[&fill].as_ref(),
+        bucket_rows: pool[&bucket_rows].as_ref(),
+        bucket_wts: pool[&bucket_wts].as_ref(),
+        inv_pos: pool[&inv_pos].as_ref(),
     };
     route_into_buckets(ffn, &buckets, rxb, n_pairs, rec)?;
 
@@ -170,17 +170,6 @@ pub(super) fn batched_ffn(
         dha,
     };
     run_bucketed_experts(ffn, &buckets, &pass, rec, pool)?;
-    transient.extend([
-        logits,
-        ids,
-        wts,
-        counts,
-        offsets,
-        fill,
-        bucket_rows,
-        bucket_wts,
-        inv_pos,
-    ]);
     Ok(())
 }
 
@@ -359,6 +348,7 @@ fn run_bucketed_experts(
         stride,
         down_stride,
         n_expert_local,
+        residual,
         ..
     } = ffn;
     let r = |id: TensorId| resolve(scratch, bindings, aliases, id);
@@ -389,7 +379,7 @@ fn run_bucketed_experts(
     } = pass;
     let (gw, dw) = (r(gate_exps)?, r(down_exps)?);
     // `ae` stays allocated as an unread sink: the `-DQ8` shaders unconditionally write `y[i] = v`.
-    let fuse_act_q8 = super::fuses_act_q8(act, ue.is_none(), dha.is_some(), n_pairs, nff);
+    let fuse_act_q8 = super::fuses_act_q8(act, dha.is_some(), n_pairs, nff);
     // Gather+quant all assignments into the packed layout in one pass.
     let qh = qha.map(|k| pool[&k].as_ref());
     rec.quant_q8_gather_with(
@@ -455,24 +445,65 @@ fn run_bucketed_experts(
             n_used,
         );
         rec.suppress_sync(false);
-        // llama4 weight-before-FFN: scale the gate/up GEMM outputs by the packed
-        // per-pair routing weight (`bucket_wts`, indexed the same way `ge`/`ue` are
-        // packed) BEFORE the activation — exact-equivalent to the CPU's input-side
-        // fold (see `moe_weight_scale`'s doc). `moe_scatter_reduce` below is told
-        // `prescaled` so it doesn't apply the weight a second time.
-        if weight_before {
+        // llama4 weight-before-FFN: fold the gate/up GEMM outputs' packed per-pair routing weight
+        // (`bucket_wts`, indexed the same way `ge`/`ue` are packed) into the SiLU activation
+        // dispatch itself; a non-Silu weight_before keeps the standalone `moe_weight_scale`
+        // pre-pass (exact-equivalent to the CPU's input-side fold — see its doc).
+        // `moe_scatter_reduce` below is told `prescaled` so it doesn't apply the weight a second
+        // time.
+        if weight_before && act != Activation::Silu {
             rec.moe_weight_scale(pool[&ge].as_ref(), bucket_wts, n_pairs, nff);
             rec.moe_weight_scale(pool[&ue].as_ref(), bucket_wts, n_pairs, nff);
         }
         if fuse_act_q8 {
-            rec.silu_mul_q8(
+            match act {
+                Activation::Silu if weight_before => rec.silu_mul_q8_weight_before(
+                    pool[&ge].as_ref(),
+                    pool[&ue].as_ref(),
+                    bucket_wts,
+                    pool[&ae].as_ref(),
+                    pool[&dqa].as_ref(),
+                    pool[&dda].as_ref(),
+                    pool[&dsa].as_ref(),
+                    n_pairs * nff,
+                    nff,
+                    swiglu_clamp,
+                ),
+                Activation::Silu => rec.silu_mul_q8(
+                    pool[&ge].as_ref(),
+                    pool[&ue].as_ref(),
+                    pool[&ae].as_ref(),
+                    pool[&dqa].as_ref(),
+                    pool[&dda].as_ref(),
+                    pool[&dsa].as_ref(),
+                    n_pairs * nff,
+                    swiglu_clamp,
+                ),
+                Activation::Gelu => rec.gelu_mul_q8(
+                    pool[&ge].as_ref(),
+                    pool[&ue].as_ref(),
+                    0,
+                    0,
+                    nff,
+                    0,
+                    nff,
+                    0,
+                    pool[&ae].as_ref(),
+                    pool[&dqa].as_ref(),
+                    pool[&dda].as_ref(),
+                    pool[&dsa].as_ref(),
+                    n_pairs * nff,
+                ),
+                _ => unreachable!("fuses_act_q8 excludes non-SiLU/GELU activations"),
+            }
+        } else if weight_before && act == Activation::Silu {
+            rec.silu_mul_weight_before(
                 pool[&ge].as_ref(),
                 pool[&ue].as_ref(),
+                bucket_wts,
                 pool[&ae].as_ref(),
-                pool[&dqa].as_ref(),
-                pool[&dda].as_ref(),
-                pool[&dsa].as_ref(),
                 n_pairs * nff,
+                nff,
                 swiglu_clamp,
             );
         } else {
@@ -486,11 +517,25 @@ fn run_bucketed_experts(
         }
     } else {
         // Fused: `ge` already holds [n_pairs, 2*nff] (gate half first, up half second
-        // per row) from the single wide GEMM above.
-        if weight_before {
+        // per row) from the single wide GEMM above. The SiLU weight_before path folds the
+        // per-row routing weight into the activation dispatch; a non-Silu weight_before keeps
+        // the standalone `moe_weight_scale` pre-pass.
+        if weight_before && act != Activation::Silu {
             rec.moe_weight_scale(pool[&ge].as_ref(), bucket_wts, n_pairs, gu_width);
         }
         match act {
+            Activation::Silu if weight_before && fuse_act_q8 => rec
+                .silu_mul_fused_q8_weight_before(
+                    pool[&ge].as_ref(),
+                    bucket_wts,
+                    pool[&ae].as_ref(),
+                    pool[&dqa].as_ref(),
+                    pool[&dda].as_ref(),
+                    pool[&dsa].as_ref(),
+                    n_pairs,
+                    nff,
+                    swiglu_clamp,
+                ),
             Activation::Silu if fuse_act_q8 => rec.silu_mul_fused_q8(
                 pool[&ge].as_ref(),
                 pool[&ae].as_ref(),
@@ -507,6 +552,14 @@ fn run_bucketed_experts(
                 pool[&dqa].as_ref(),
                 pool[&dda].as_ref(),
                 pool[&dsa].as_ref(),
+                n_pairs,
+                nff,
+                swiglu_clamp,
+            ),
+            Activation::Silu if weight_before => rec.silu_mul_fused_weight_before(
+                pool[&ge].as_ref(),
+                bucket_wts,
+                pool[&ae].as_ref(),
                 n_pairs,
                 nff,
                 swiglu_clamp,
@@ -570,15 +623,29 @@ fn run_bucketed_experts(
         n_expert_local,
         n_used,
     );
-    rec.moe_scatter_reduce(
-        pool[&ye].as_ref(),
-        bucket_wts,
-        inv_pos,
-        yb,
-        rows,
-        ne,
-        n_used,
-        weight_before,
-    );
+    match residual {
+        Some((res, dst_is_a)) => rec.moe_scatter_reduce_res(
+            pool[&ye].as_ref(),
+            bucket_wts,
+            inv_pos,
+            r(res)?,
+            yb,
+            rows,
+            ne,
+            n_used,
+            weight_before,
+            dst_is_a,
+        ),
+        None => rec.moe_scatter_reduce(
+            pool[&ye].as_ref(),
+            bucket_wts,
+            inv_pos,
+            yb,
+            rows,
+            ne,
+            n_used,
+            weight_before,
+        ),
+    }
     Ok(())
 }

@@ -86,14 +86,24 @@ pub(super) enum FfnW {
 /// sigmoid on `gate_inp`'s (scalar) output. `Copy` (all `TensorId` fields) so `FfnW::Moe` stays
 /// matchable-by-value through a `&LayerW`, exactly like every other all-`TensorId` `FfnW` variant.
 #[derive(Clone, Copy)]
-pub(super) struct MoeSharedW {
-    /// `ffn_gate_inp_shexp.weight` `[ne]`: projects the FFN input to ONE raw (pre-sigmoid) gate
-    /// logit per token (`Op::Linear` with `out_f=1`). `Some` for the sigmoid-gated qwen35moe
-    /// shared expert; `None` for llama4 (its shared expert is summed in plain — no gate tensor).
-    pub(super) gate_inp: Option<TensorId>,
-    pub(super) wgate: TensorId,
-    pub(super) wup: TensorId,
-    pub(super) wdown: TensorId,
+pub(super) enum MoeSharedW {
+    /// Combined gate+up weight `[2*sff, ne]` (one GEMV/GEMM + `GatedActFused`); see
+    /// `shexp_wgu_decision`.
+    Fused {
+        /// `ffn_gate_inp_shexp.weight` `[ne]`: projects the FFN input to ONE raw (pre-sigmoid) gate
+        /// logit per token (`Op::Linear` with `out_f=1`). `Some` for the sigmoid-gated qwen35moe
+        /// shared expert; `None` for llama4 (its shared expert is summed in plain — no gate tensor).
+        gate_inp: Option<TensorId>,
+        wgu: TensorId,
+        wdown: TensorId,
+    },
+    /// Separate gate and up weights (the split form a backend without `combined_gu` uses).
+    Split {
+        gate_inp: Option<TensorId>,
+        wgate: TensorId,
+        wup: TensorId,
+        wdown: TensorId,
+    },
 }
 
 /// Attention-mixer weights (the classic transformer token mixer: QKV projections + output;
@@ -317,6 +327,18 @@ pub(super) struct LayerW {
     pub(super) pl_post_norm: Option<TensorId>,
 }
 
+/// Where each layer's weight specs and the native EXL3 rotation sign vectors sit in a model's
+/// weight list, so a graph holding one layer span can declare only the slots it owns.
+#[derive(Clone, Debug, Default)]
+pub struct WeightLayout {
+    /// Per-layer range of the uploaded weights, in layer order.
+    pub(super) layers: Vec<std::ops::Range<usize>>,
+    /// First weight-list slot of the native EXL3 rotation sign vectors (after every weight).
+    pub(super) exl3_sign_start: usize,
+    /// Weight-list slot of each native EXL3 weight, in sign-vector order.
+    pub(super) exl3_weights: Vec<usize>,
+}
+
 /// The upload-once half of a [`SeamKv`]: weight buffers + their declared (dtype, numel) specs and
 /// the rope_freqs constant. Shared across conversation slots via `Arc`.
 pub struct SeamWeights {
@@ -327,6 +349,8 @@ pub struct SeamWeights {
     pub(super) yff_buf: Option<(Box<dyn Buffer>, usize)>,
     /// Per-layer: whether `ffn_exp_probs_b.weight` was loaded (DeepSeek V3+ router bias).
     pub(super) layer_has_epb: Vec<bool>,
+    /// Where each layer's weights and the EXL3 signs live in `wspecs`.
+    pub(super) layout: WeightLayout,
 }
 
 /// What a cold init bound for one backend and derived from the model: the weights and the

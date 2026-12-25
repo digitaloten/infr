@@ -315,9 +315,6 @@ impl VulkanBackend {
             i8_dot_detected,
         );
 
-        // The held-buffer cache's budget, in bytes (`recycle.rs`).
-        let act_recycle_bytes = vkcfg.act_recycle_mib.saturating_mul(1 << 20);
-
         let pipeline_cache =
             create_pipeline_cache(&device, &props, vkcfg.pipeline_cache_disk, &mut cleanup);
 
@@ -447,6 +444,7 @@ impl VulkanBackend {
                 ),
                 rte_f16: AtomicBool::new(false),
                 wave64,
+                subgroup_shuffle: sg_ops.contains(vk::SubgroupFeatureFlags::SHUFFLE),
                 slow_device,
                 i8cm_layout: OnceLock::new(),
                 push_descriptor,
@@ -468,8 +466,6 @@ impl VulkanBackend {
                 device_used: AtomicU64::new(0),
                 act_live: AtomicU64::new(0),
                 act_peak: AtomicU64::new(0),
-                act_recycler: Mutex::new(recycle::Recycler::new(act_recycle_bytes)),
-                act_held: AtomicU64::new(0),
                 vram_checkpoints: VramCheckpoints::default(),
                 decode_recordings: AtomicU64::new(0),
                 precision: precision::PrecisionLog::default(),
@@ -477,6 +473,7 @@ impl VulkanBackend {
                 i8cm_kq_counts: [const { AtomicU64::new(0) }; 3],
                 linear_tier_counts: [const { AtomicU64::new(0) }; 3],
                 static_executes: AtomicU64::new(0),
+                paged_handoff: [const { AtomicU64::new(0) }; 5],
                 arena_barriers: AtomicU64::new(0),
                 submit_dispatch_cap: AtomicUsize::new(submit_dispatch_cap),
                 split_prefill_only: AtomicBool::new(split_prefill_only),

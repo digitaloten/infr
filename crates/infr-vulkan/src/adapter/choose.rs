@@ -216,12 +216,17 @@ fn small_m_deep_covers(
             && rows.saturating_mul(nkv) >= min_head_rows)
 }
 
-/// Whether a device with `max_shared` bytes of shared memory can run the default coopmat flash
-/// prefill tier (its smallest unstaged tile, `BM = 32`, takes `flash_min_shared_bytes()` =
-/// 31,104 B). Below this, the adapter skips coopmat flash and falls through to the other prefill
-/// tiers.
-pub(super) fn flash_shared_admits(max_shared: u32) -> bool {
-    max_shared >= crate::recorder::flash_min_shared_bytes()
+/// Whether a device with `max_shared` bytes of shared memory can run the coopmat flash
+/// prefill tier for head dim `hd`: the hd<=128 builds' smallest unstaged tile (`BM = 32`, takes
+/// `flash_min_shared_bytes()` = 31,104 B), or the hd=256 `BM = 16` accumulator-O build
+/// (`flash_hd256_tile_shared_bytes()` = 9,408 B). Below the bound the adapter skips coopmat
+/// flash and falls through to the other prefill tiers.
+pub(super) fn flash_shared_admits(hd: usize, max_shared: u32) -> bool {
+    if hd == crate::recorder::ATTN_FLASH_HD256_MAX_HD {
+        max_shared >= crate::recorder::flash_hd256_tile_shared_bytes()
+    } else {
+        max_shared >= crate::recorder::flash_min_shared_bytes()
+    }
 }
 
 /// The KV format the coopmat flash prefill decodes in-kernel (dequant-in-flash), or `None` for the
@@ -475,7 +480,7 @@ impl VulkanBackend {
             self.caps().compute_units.max(1) as usize,
             self.caps().max_shared_memory_bytes,
             self.kernel_limits().workgroup_count[0],
-            super::linear_route::KqFmaFill::of(self.tuning()),
+            super::linear_route::KqFmaFill::fma_wide(self.tuning()),
         )
         .map(|(bn, splits)| {
             let splits = if self.tuning().gemm_kq_fma_split_k {
@@ -507,12 +512,13 @@ pub(super) fn i8cm_kq_choice(
 ) -> Option<crate::kernels::I8cmTile> {
     use crate::kernels::I8cmTile;
     use infr_core::DType::{
-        Iq4Nl, Iq4Xs, Pq2_0, Q2_0, Q2K, Q3K, Q4_0, Q4_1, Q4K, Q5_0, Q5_1, Q5K, Q6K, Q8_0,
+        Iq4Nl, Iq4Xs, Pq1_0, Pq2_0, Ptq1_0, Q1_0, Q2_0, Q2K, Q3K, Q4_0, Q4_1, Q4K, Q5_0, Q5_1, Q5K,
+        Q6K, Q8_0, Tq1_0,
     };
     let align = match dt {
-        Q4K | Q5K | Q6K | Q3K | Q2K | Iq4Xs => 256,
-        Pq2_0 => 128,
-        Q2_0 => 64,
+        Q4K | Q5K | Q6K | Q3K | Q2K | Iq4Xs | Tq1_0 => 256,
+        Pq2_0 | Q1_0 | Ptq1_0 => 128,
+        Q2_0 | Pq1_0 => 64,
         Q8_0 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Iq4Nl => 32,
         _ => return None,
     };
@@ -1031,6 +1037,6 @@ pub(super) fn mmv_mw_choice(
     }
     // SPIR-V existence gate: the rows=1 path dispatches exactly the build this lookup names (same
     // knobs, same residual flag), so `true` here can never reach a variant the recorder lacks —
-    // the residual builds exist only under `mmv_m4`, and not for every dtype.
+    // the residual twins cover the same layouts as the plain int8 mrow builds.
     crate::recorder::mmv_mrow_variant(vk, dt, 1, in_f, res, crate::recorder::MmvO4::of(t)).is_some()
 }

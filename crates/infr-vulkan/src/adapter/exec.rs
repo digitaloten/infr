@@ -379,9 +379,12 @@ thread_local! {
 }
 
 /// Per-forward runtime state for a planned activation arena in `execute_static`.
-struct ArenaRuntime {
+pub(super) struct ArenaRuntime {
     plan: infr_core::graph::ArenaPlan,
-    zeroed: Vec<bool>,
+    /// Indices into `plan.slots` of the slots needing zero fill, sorted by `first_op`.
+    pending_zf: Vec<usize>,
+    /// Next `pending_zf` entry not yet zero-filled; entries before it have been reported.
+    zf_cursor: usize,
     #[cfg(test)]
     junk_filled: Vec<bool>,
     #[cfg(test)]
@@ -389,13 +392,17 @@ struct ArenaRuntime {
 }
 
 impl ArenaRuntime {
-    fn new(plan: infr_core::graph::ArenaPlan) -> Self {
+    pub(super) fn new(plan: infr_core::graph::ArenaPlan) -> Self {
         let n = plan.slots.len();
+        let mut pending_zf: Vec<usize> =
+            (0..n).filter(|&i| plan.slots[i].needs_zero_fill).collect();
+        pending_zf.sort_by_key(|&i| plan.slots[i].first_op);
         #[cfg(test)]
         let ns = plan.scratch_slots.len();
         Self {
             plan,
-            zeroed: vec![false; n],
+            pending_zf,
+            zf_cursor: 0,
             #[cfg(test)]
             junk_filled: vec![false; n],
             #[cfg(test)]
@@ -410,13 +417,27 @@ impl ArenaRuntime {
         scratch: &[Option<Box<dyn Buffer>>],
         op_idx: usize,
     ) {
-        for (i, slot) in self.plan.slots.iter().enumerate() {
-            if slot.needs_zero_fill && !self.zeroed[i] && slot.first_op <= op_idx {
-                if let Some(buf) = &scratch[slot.tid.0 as usize] {
-                    rec.zero(buf.as_ref(), slot.size / 4);
-                }
-                self.zeroed[i] = true;
+        self.drain_zero_fill_due(op_idx, |slot| {
+            if let Some(buf) = &scratch[slot.tid.0 as usize] {
+                rec.zero(buf.as_ref(), slot.size / 4);
             }
+        });
+    }
+
+    /// Report each pending zero-fill slot whose `first_op <= op_idx` to `on_due`, in `first_op`
+    /// order, advancing the cursor so every slot is reported once while `op_idx` is monotonic.
+    pub(super) fn drain_zero_fill_due(
+        &mut self,
+        op_idx: usize,
+        mut on_due: impl FnMut(&infr_core::graph::ArenaSlot),
+    ) {
+        while let Some(&i) = self.pending_zf.get(self.zf_cursor) {
+            let slot = &self.plan.slots[i];
+            if slot.first_op > op_idx {
+                break;
+            }
+            on_due(slot);
+            self.zf_cursor += 1;
         }
     }
 
@@ -459,15 +480,22 @@ fn slots_overlap(a: &infr_core::graph::ArenaSlot, b: &infr_core::graph::ArenaSlo
     a.offset < b_end && b.offset < a_end
 }
 
-/// Unfuse any `Linear -> Add` fusion where the fused dispatch would read `Linear::x` and write
-/// `Add::dst` into overlapping arena bytes (possible because `x.last_op == op_idx` and
-/// `dst.first_op == op_idx + 1` are disjoint in the unfused graph), or where `Add::res` needs
-/// zero-fill at `op_idx + 1`.
-fn unfuse_arena_aliasing_adds(
+/// Unfuse fused residual adds where the fused dispatch would read an operand and write an output
+/// into overlapping arena bytes (possible because `last_op == op_idx` and `first_op == op_idx + 1`
+/// are disjoint in the unfused graph), or where the absorbed `Add`'s residual operand needs
+/// zero-fill at `op_idx + 1`. Covers `Linear -> Add`, `MoeFfn -> Add`,
+/// `MoeSharedExpertAdd -> Add` and `Add -> RmsNorm`.
+pub(super) fn unfuse_arena_aliasing_adds(
     plan: &mut infr_core::fusion::FusionPlan,
     graph: &Graph,
     arena: &infr_core::graph::ArenaPlan,
 ) {
+    let overlaps = |a: TensorId, b: TensorId| -> bool {
+        matches!(
+            (arena.slot_of(a), arena.slot_of(b)),
+            (Some(sa), Some(sb)) if slots_overlap(sa, sb)
+        )
+    };
     let drop_ops: Vec<usize> = plan
         .linear_add
         .iter()
@@ -475,10 +503,7 @@ fn unfuse_arena_aliasing_adds(
             let Op::Linear { x, .. } = graph.ops[op_idx] else {
                 return None;
             };
-            let x_dst_overlap = matches!(
-                (arena.slot_of(x), arena.slot_of(dst)),
-                (Some(sx), Some(sd)) if slots_overlap(sx, sd)
-            );
+            let x_dst_overlap = overlaps(x, dst);
             let res_needs_zf = arena
                 .slot_of(res)
                 .is_some_and(|sr| sr.needs_zero_fill && sr.first_op == op_idx + 1);
@@ -487,6 +512,145 @@ fn unfuse_arena_aliasing_adds(
         .collect();
     for op_idx in drop_ops {
         plan.linear_add.remove(&op_idx);
+        plan.skip.remove(&(op_idx + 1));
+    }
+
+    // `MoeFfn + Add`: the fused epilogue writes `add_dst` at `op_idx` instead of `op_idx + 1`, and
+    // reads the residual at `op_idx` instead of `op_idx + 1`.
+    let drop_moe: Vec<usize> = plan
+        .moe_add
+        .iter()
+        .filter_map(|(&op_idx, &(residual, add_dst))| {
+            let op = &graph.ops[op_idx];
+            if !matches!(op, Op::MoeFfn { .. }) {
+                return None;
+            }
+            let res_needs_zf = arena
+                .slot_of(residual)
+                .is_some_and(|sr| sr.needs_zero_fill && sr.first_op == op_idx + 1);
+            let mut reads_hit_dst = false;
+            let mut residual_overlap = false;
+            op.visit_io(
+                |id| {
+                    reads_hit_dst |= id == add_dst || overlaps(id, add_dst);
+                    // The residual is read one op earlier when fused: its slot must not overlap a
+                    // tensor only the MoE op reads (whose lifetime ends at `op_idx`).
+                    residual_overlap |= id != residual && overlaps(id, residual);
+                },
+                |_| {},
+            );
+            let dst_overlap = reads_hit_dst || (residual != add_dst && overlaps(residual, add_dst));
+            (res_needs_zf || dst_overlap || residual_overlap).then_some(op_idx)
+        })
+        .collect();
+    for op_idx in drop_moe {
+        plan.moe_add.remove(&op_idx);
+        plan.skip.remove(&(op_idx + 1));
+    }
+
+    // `MoeSharedExpertAdd + Add`: same alias/zero-fill risk as `MoeFfn + Add`.
+    let drop_shexp: Vec<usize> = plan
+        .shared_expert_add
+        .iter()
+        .filter_map(|(&op_idx, &(residual, add_dst))| {
+            let op = &graph.ops[op_idx];
+            if !matches!(op, Op::MoeSharedExpertAdd { .. }) {
+                return None;
+            }
+            let res_needs_zf = arena
+                .slot_of(residual)
+                .is_some_and(|sr| sr.needs_zero_fill && sr.first_op == op_idx + 1);
+            let mut reads_hit_dst = false;
+            let mut residual_overlap = false;
+            op.visit_io(
+                |id| {
+                    reads_hit_dst |= id == add_dst || overlaps(id, add_dst);
+                    residual_overlap |= id != residual && overlaps(id, residual);
+                },
+                |_| {},
+            );
+            let dst_overlap = reads_hit_dst || (residual != add_dst && overlaps(residual, add_dst));
+            (res_needs_zf || dst_overlap || residual_overlap).then_some(op_idx)
+        })
+        .collect();
+    for op_idx in drop_shexp {
+        plan.shared_expert_add.remove(&op_idx);
+        plan.skip.remove(&(op_idx + 1));
+    }
+
+    // `Add + RmsNorm`: the fused kernel writes `norm_dst` at `op_idx` instead of `op_idx + 1`
+    // while still reading the Add's operands (`a`, `b`, `weight`) in the same dispatch.
+    let drop_rms: Vec<usize> = plan
+        .add_rms_norm
+        .iter()
+        .filter_map(|(&op_idx, &norm_idx)| {
+            let (
+                Op::Add {
+                    a, b, dst: add_dst, ..
+                },
+                Some(Op::RmsNorm {
+                    weight,
+                    dst: norm_dst,
+                    ..
+                }),
+            ) = (&graph.ops[op_idx], graph.ops.get(norm_idx))
+            else {
+                return None;
+            };
+            let norm_needs_zf = arena
+                .slot_of(*norm_dst)
+                .is_some_and(|sn| sn.needs_zero_fill && sn.first_op == op_idx + 1);
+            let risk = norm_needs_zf
+                || [*a, *b, *add_dst, *weight]
+                    .into_iter()
+                    .any(|id| overlaps(id, *norm_dst));
+            risk.then_some(op_idx)
+        })
+        .collect();
+    for op_idx in drop_rms {
+        plan.add_rms_norm.remove(&op_idx);
+        plan.skip.remove(&(op_idx + 1));
+    }
+
+    // `LightningIndexer + TopkMask`: the fused kernel writes the mask at `op_idx` instead of
+    // `op_idx + 1`; unfuse when the mask slot overlaps an input the indexer reads there, or its
+    // zero-fill lands at `op_idx + 1` after the fused write.
+    let drop_idx_mask: Vec<usize> = plan
+        .indexer_mask
+        .iter()
+        .filter_map(|(&op_idx, &mask_idx)| {
+            if !matches!(&graph.ops[op_idx], Op::LightningIndexer { .. }) {
+                return None;
+            }
+            let Op::TopkMask { dst: mask_dst, .. } = &graph.ops[mask_idx] else {
+                return None;
+            };
+            let mask_slot = arena.slot_of(*mask_dst);
+            let zf = mask_slot.is_some_and(|s| s.needs_zero_fill && s.first_op == op_idx + 1);
+            let mut read_hits = false;
+            graph.ops[op_idx].visit_io(
+                |id| {
+                    if overlaps(id, *mask_dst) {
+                        read_hits = true;
+                    }
+                },
+                |_| {},
+            );
+            // `lidx_scores` is op-local scratch the fused indexer also writes at `op_idx`; an arena
+            // scratch slot live at `op_idx` that shares the mask's bytes aliases the mask write.
+            let scratch_hit = mask_slot.is_some_and(|ms| {
+                arena.scratch_slots.iter().any(|s| {
+                    s.first_op <= op_idx
+                        && op_idx <= s.last_op
+                        && s.offset < ms.offset.saturating_add(ms.size)
+                        && ms.offset < s.offset.saturating_add(s.size)
+                })
+            });
+            (zf || read_hits || scratch_hit).then_some(op_idx)
+        })
+        .collect();
+    for op_idx in drop_idx_mask {
+        plan.indexer_mask.remove(&op_idx);
         plan.skip.remove(&(op_idx + 1));
     }
 }
@@ -629,10 +793,35 @@ fn alloc_arena_scratch(
 /// could serve but is kept off (`replay = false`, a paged MoE model). The first two lower in
 /// Static mode (pos as a push constant read from `positions[0]`); the last in the replay's own
 /// Dynamic mode, its `params` written from that position.
+///
+/// With `moe.paged_decode_handoff` on and a paged MoE layer that is not wholly resident, this runs
+/// one speculative forward first ([`HandoffAttempt`]): the layer's GPU hit-check skips its router
+/// readback on a full hit, and a miss rolls the forward's persistent state back and reruns the
+/// synchronous path. Opt-in and off by default.
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
 fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Result<()> {
     be_.note_static_execute();
+    let Some(mut attempt) = prepare(be_, graph, bindings)? else {
+        return execute_static_inner(be_, graph, bindings, None);
+    };
+    execute_static_inner(be_, graph, bindings, Some(&mut attempt))?;
+    if attempt.has_miss(be_)? {
+        be_.note_paged_handoff(PagedHandoffEvent::Miss);
+        attempt.restore(be_, bindings)?;
+        execute_static_inner(be_, graph, bindings, None)
+    } else {
+        be_.note_paged_handoff(PagedHandoffEvent::Hit);
+        Ok(())
+    }
+}
 
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+fn execute_static_inner(
+    be_: &VulkanBackend,
+    graph: &Graph,
+    bindings: &Bindings,
+    mut handoff: Option<&mut HandoffAttempt>,
+) -> Result<()> {
     // Resident replacements for promoted paged expert banks (plan 14). The read lock is taken for
     // this whole forward, which is what keeps a promotion from landing between this snapshot and
     // the paged-or-resident decision below; with no aliases — every run that never promotes — the
@@ -644,72 +833,98 @@ fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Re
         Some(&*aliases)
     };
 
-    let plan_for = |g: &Graph| -> Result<(infr_core::fusion::FusionPlan, bool)> {
-        let mut plan = infr_core::fusion::plan_fusions(g, &fusion_cfg(be_));
-        // Dense layer streaming: no streamed Linear keeps its residual Add fused.
-        let dense_paged = if let Some(sess) = be_
+    let plan_for = |g: &Graph| -> Result<(infr_core::fusion::FusionPlan, bool, bool)> {
+        let plan = infr_core::fusion::plan_fusions(g, &fusion_cfg(be_));
+        // Dense layer streaming: a streamed weight's fused Linear+Add reads its arena slot
+        // address like the rest of the Linear routes, so the pair stays fused.
+        let dense_paged = be_
             .dense_pager()
             .lock()
             .expect("dense pager poisoned")
-            .as_ref()
-        {
-            unfuse_streamed_adds(&mut plan, g, bindings, |wid| sess.is_streamed(wid))?;
-            true
-        } else {
-            false
-        };
-        Ok((plan, dense_paged))
+            .is_some();
+        // Eligibility only asks whether a `WriteKv` is absorbed by the KV-write pass, which the
+        // full plan answers, so reuse `plan.skip` instead of planning the graph again.
+        let is_dynamic = graph_decode_refusal_with_kv(g, &plan.skip).is_none();
+        Ok((plan, dense_paged, is_dynamic))
     };
 
-    let (active_graph, mut plan, dense_paged, scratch, mut arena_rt, mut pool) = if be_
-        .tuning()
-        .memory_act_arena
-    {
-        // Split each cleanly-overwritten `Internal` tensor into a fresh SSA `TensorId` per def
-        // so `plan_arena_with_scratch` gives every layer and phase its own disjoint lifetime.
-        // `Input`, `Weight`, and `Output` IDs are untouched, so `bindings` stays valid.
-        let ssa = graph.ssa_split_internals();
-        let (plan, dense_paged) = plan_for(&ssa)?;
-        let is_dynamic = graph_decode_refusal(&ssa).is_none();
-        let extra_plan = arena_scratch::collect_extra_scratch(
-            be_,
-            &ssa,
-            bindings,
-            aliases,
-            &plan.linear_add,
-            &plan.skip,
-            is_dynamic,
-            dense_paged,
-        );
-        match alloc_arena_scratch(be_, &ssa, extra_plan)? {
-            Some((scratch, arena_rt, pool)) => (ssa, plan, dense_paged, scratch, arena_rt, pool),
-            None => {
-                // Separate fallback: revert to the compact original graph so `alloc_scratch`
-                // does not allocate per-layer copies of every `Internal` tensor.
-                let (plan, dense_paged) = plan_for(graph)?;
-                let scratch = alloc_scratch(be_, graph)?;
-                (
-                    std::borrow::Cow::Borrowed(graph),
+    let (active_graph, mut plan, dense_paged, is_dynamic, scratch, mut arena_rt, mut pool, folds) =
+        if be_.tuning().memory_act_arena {
+            // Split each cleanly-overwritten `Internal` tensor into a fresh SSA `TensorId` per def
+            // so `plan_arena_with_scratch` gives every layer and phase its own disjoint lifetime.
+            // `Input`, `Weight`, and `Output` IDs are untouched, so `bindings` stays valid.
+            let ssa = graph.ssa_split_internals();
+            let (plan, dense_paged, is_dynamic) = plan_for(&ssa)?;
+            let folds = exl3_linear::Exl3Folds::plan(
+                &ssa,
+                be_.tuning().exl3_mmv_fuse_had,
+                be_.cfg().kernels.vulkan.fuse_add,
+            );
+            let extra_plan = arena_scratch::collect_extra_scratch(
+                be_,
+                &ssa,
+                &folds,
+                bindings,
+                aliases,
+                &plan.linear_add,
+                &plan.add_rms_norm,
+                &plan.indexer_mask,
+                &plan.skip,
+                is_dynamic,
+                dense_paged,
+            );
+            match alloc_arena_scratch(be_, &ssa, extra_plan)? {
+                Some((scratch, arena_rt, pool)) => (
+                    ssa,
                     plan,
                     dense_paged,
+                    is_dynamic,
                     scratch,
-                    None,
-                    ScratchPool::unplanned(),
-                )
+                    arena_rt,
+                    pool,
+                    folds,
+                ),
+                None => {
+                    // Separate fallback: revert to the compact original graph so `alloc_scratch`
+                    // does not allocate per-layer copies of every `Internal` tensor.
+                    let (plan, dense_paged, is_dynamic) = plan_for(graph)?;
+                    let scratch = alloc_scratch(be_, graph)?;
+                    let folds = exl3_linear::Exl3Folds::plan(
+                        graph,
+                        be_.tuning().exl3_mmv_fuse_had,
+                        be_.cfg().kernels.vulkan.fuse_add,
+                    );
+                    (
+                        std::borrow::Cow::Borrowed(graph),
+                        plan,
+                        dense_paged,
+                        is_dynamic,
+                        scratch,
+                        None,
+                        ScratchPool::unplanned(),
+                        folds,
+                    )
+                }
             }
-        }
-    } else {
-        let (plan, dense_paged) = plan_for(graph)?;
-        let scratch = alloc_scratch(be_, graph)?;
-        (
-            std::borrow::Cow::Borrowed(graph),
-            plan,
-            dense_paged,
-            scratch,
-            None,
-            ScratchPool::unplanned(),
-        )
-    };
+        } else {
+            let (plan, dense_paged, is_dynamic) = plan_for(graph)?;
+            let scratch = alloc_scratch(be_, graph)?;
+            let folds = exl3_linear::Exl3Folds::plan(
+                graph,
+                be_.tuning().exl3_mmv_fuse_had,
+                be_.cfg().kernels.vulkan.fuse_add,
+            );
+            (
+                std::borrow::Cow::Borrowed(graph),
+                plan,
+                dense_paged,
+                is_dynamic,
+                scratch,
+                None,
+                ScratchPool::unplanned(),
+                folds,
+            )
+        };
     let graph: &Graph = &active_graph;
 
     let rope_pos = rope_positions(be_, graph, &scratch, bindings)?;
@@ -717,8 +932,16 @@ fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Re
     if let Some(rt) = &arena_rt {
         unfuse_arena_aliasing_adds(&mut plan, graph, &rt.plan);
     }
+    let fused_moe_add = fused_moe_add_map(&plan);
+    let fused_shared_expert_add = fused_shared_expert_add_map(&plan);
+    let fused_mla_kv = plan.mla_kv;
+    let fused_indexer_kv = plan.indexer_kv;
+    let fused_rope_gain = plan.rope_gain;
+    let fused_indexer_mask = plan.indexer_mask;
     let fused_kv_write = plan.kv_write;
     let fused_add = plan.linear_add;
+    let fused_add_rms_norm = plan.add_rms_norm;
+    let fused_rmsnorm_act_quant = plan.rmsnorm_act_quant;
     let skip_op = plan.skip;
 
     // Transient buffers allocated inside the op loop (GEMM/attention/MoE scratch) must outlive the
@@ -728,7 +951,7 @@ fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Re
     let first = be_.recorder()?;
     let mut tap = ForwardTap::open(graph);
     // `Recorder` has no `Drop`, and `ForwardSegments` does not own this one yet.
-    let live = match live_decode_params(be_, graph, &rope_pos) {
+    let live = match live_decode_params(be_, graph, &rope_pos, is_dynamic) {
         Ok(live) => live,
         Err(e) => return Err(abort_segment(be_, Some(first), e)),
     };
@@ -737,6 +960,13 @@ fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Re
         Some((_, params)) => RopeMode::Dynamic(params.as_ref()),
         None => RopeMode::Static(&rope_pos),
     };
+    if let Some(h) = handoff.as_deref_mut()
+        && let Err(e) =
+            h.record_snapshots(be_, graph, bindings, &first, live_pos.map(|p| p as usize))
+    {
+        return Err(abort_segment(be_, Some(first), e));
+    }
+    let handoff_ref: Option<&HandoffAttempt> = handoff.as_deref();
     let mut dyn_args: Vec<DynAttnCtx> = Vec::new();
     let mut mmv_memo: Option<MmvMemo> = None;
 
@@ -774,12 +1004,21 @@ fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Re
     let mut lowering = StaticLowering {
         be_,
         graph,
+        folds: &folds,
         scratch: &scratch,
         bindings,
         aliases,
         dense_paged,
         fused_kv_write: &fused_kv_write,
         fused_add: &fused_add,
+        fused_add_rms_norm: &fused_add_rms_norm,
+        fused_rmsnorm_act_quant: &fused_rmsnorm_act_quant,
+        fused_moe_add: &fused_moe_add,
+        fused_shared_expert_add: &fused_shared_expert_add,
+        fused_mla_kv: &fused_mla_kv,
+        fused_indexer_kv: &fused_indexer_kv,
+        fused_rope_gain: &fused_rope_gain,
+        fused_indexer_mask: &fused_indexer_mask,
         mode: &mode,
         live_kv_len: live_pos.map_or(0, kv_len_at),
         tap: &mut tap,
@@ -787,6 +1026,7 @@ fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Re
         dyn_args: &mut dyn_args,
         pool: &mut pool,
         mmv_memo: &mut mmv_memo,
+        handoff: handoff_ref,
     };
     // Graph order with the fused-away indices elided — the shared walk definition
     // (`infr_core::exec::live_ops`). Only the WALK is shared: everything between ops below (the
@@ -839,8 +1079,16 @@ fn execute_static(be_: &VulkanBackend, graph: &Graph, bindings: &Bindings) -> Re
         }
         #[cfg(test)]
         if let Some(rt) = &mut arena_rt {
-            if fused_kv_write.contains_key(&op_idx) || fused_add.contains_key(&op_idx) {
-                covered_end = op_idx + 1;
+            if let Some(kv) = fused_kv_write.get(&op_idx) {
+                covered_end = covered_end.max(kv.write_op(op_idx));
+            }
+            if fused_add.contains_key(&op_idx)
+                || fused_add_rms_norm.contains_key(&op_idx)
+                || fused_rmsnorm_act_quant.contains_key(&op_idx)
+                || fused_moe_add.contains_key(&op_idx)
+                || fused_shared_expert_add.contains_key(&op_idx)
+            {
+                covered_end = covered_end.max(op_idx + 1);
             }
             let rec = segments
                 .rec
@@ -905,17 +1153,20 @@ thread_local! {
 }
 
 /// The position and `params` buffer of a decode that takes the replay's own lowering here, `None`
-/// for any other graph. A decode the replay could serve, run by `execute_static` because the
-/// `replay` knob is off or a pager forbids replay, is executed once with `params` set from the
-/// host as the replay's host fallback sets them. The static `rope`/`store`/`attention` builds are
-/// only reassociation-equivalent to the `_dyn` ones, so without this the decode's bits would depend
-/// on which path ran it (a paged MoE model's on its VRAM headroom).
+/// for any other graph. `is_dynamic` is the caller's `graph_decode_refusal_with_kv` verdict
+/// (`None` means dynamic), already computed against the active graph's fusion plan. A decode the
+/// replay could serve, run by `execute_static` because the `replay` knob is off or a pager forbids
+/// replay, is executed once with `params` set from the host as the replay's host fallback sets
+/// them. The static `rope`/`store`/`attention` builds are only reassociation-equivalent to the
+/// `_dyn` ones, so without this the decode's bits would depend on which path ran it (a paged MoE
+/// model's on its VRAM headroom).
 fn live_decode_params(
     be_: &VulkanBackend,
     graph: &Graph,
     rope_pos: &HashMap<u32, usize>,
+    is_dynamic: bool,
 ) -> Result<Option<(u32, Box<dyn Buffer>)>> {
-    if graph_decode_refusal(graph).is_some() {
+    if !is_dynamic {
         return Ok(None);
     }
     // The first positions tensor in graph order, as the replay takes it.
@@ -1071,12 +1322,21 @@ enum Folded {
 struct StaticLowering<'be, 'a> {
     be_: &'be VulkanBackend,
     graph: &'a Graph,
+    folds: &'a exl3_linear::Exl3Folds,
     scratch: &'a [Option<Box<dyn Buffer>>],
     bindings: &'a Bindings<'a>,
     aliases: Option<&'a crate::pager::WeightAliases>,
     dense_paged: bool,
-    fused_kv_write: &'a HashMap<usize, (TensorId, usize)>,
+    fused_kv_write: &'a HashMap<usize, infr_core::fusion::KvWrite>,
     fused_add: &'a HashMap<usize, (TensorId, TensorId)>,
+    fused_add_rms_norm: &'a HashMap<usize, usize>,
+    fused_rmsnorm_act_quant: &'a HashMap<usize, usize>,
+    fused_moe_add: &'a HashMap<usize, FusedMoeAdd>,
+    fused_shared_expert_add: &'a HashMap<usize, FusedMoeAdd>,
+    fused_mla_kv: &'a HashMap<usize, infr_core::fusion::MlaKvNormRope>,
+    fused_indexer_kv: &'a HashMap<usize, infr_core::fusion::IndexerKvWrite>,
+    fused_rope_gain: &'a HashMap<usize, usize>,
+    fused_indexer_mask: &'a HashMap<usize, usize>,
     mode: &'a RopeMode<'a>,
     live_kv_len: usize,
     tap: &'a mut Option<ForwardTap>,
@@ -1084,6 +1344,7 @@ struct StaticLowering<'be, 'a> {
     dyn_args: &'a mut Vec<DynAttnCtx>,
     pool: &'a mut ScratchPool,
     mmv_memo: &'a mut Option<MmvMemo>,
+    handoff: Option<&'a HandoffAttempt>,
 }
 
 impl<'be> StaticLowering<'be, '_> {
@@ -1119,7 +1380,11 @@ impl<'be> StaticLowering<'be, '_> {
         }
         if self.is_paged_moe(op)? {
             if let Some(t) = &self.tap {
-                t.skipped(&[op_idx], "a paged MoeFfn");
+                if self.fused_moe_add.contains_key(&op_idx) {
+                    t.skipped(&[op_idx, op_idx + 1], "a paged MoeFfn");
+                } else {
+                    t.skipped(&[op_idx], "a paged MoeFfn");
+                }
             }
             execute_paged_moe(
                 be_,
@@ -1130,6 +1395,9 @@ impl<'be> StaticLowering<'be, '_> {
                 self.pool,
                 rec,
                 stream,
+                self.fused_moe_add.get(&op_idx).copied(),
+                self.handoff,
+                op_idx,
             )?;
             return Ok(Folded::Nothing);
         }
@@ -1154,15 +1422,16 @@ impl<'be> StaticLowering<'be, '_> {
         let segment = rec.as_ref().expect("segment always Some between ops");
         let (scratch, bindings, aliases) = (self.scratch, self.bindings, self.aliases);
         let buffer = |id| resolve(scratch, bindings, aliases, id);
-        crate::op_tap::before(
-            self.tap,
-            be_,
-            segment,
+        let folded = op_tap_folded(
             op_idx,
             self.fused_kv_write,
             self.fused_add,
-            buffer,
-        )?;
+            self.fused_add_rms_norm,
+            self.fused_rmsnorm_act_quant,
+            self.fused_moe_add,
+            self.fused_shared_expert_add,
+        );
+        crate::op_tap::before(self.tap, be_, segment, op_idx, folded, buffer)?;
         self.lower(op_idx, op, segment, None)?;
         if let Some(t) = self.tap {
             t.after(segment, buffer)?;
@@ -1229,12 +1498,21 @@ impl<'be> StaticLowering<'be, '_> {
             LowerCtx {
                 be_: self.be_,
                 graph: self.graph,
+                folds: self.folds,
                 op_idx,
                 rec,
                 scratch: self.scratch,
                 bindings: self.bindings,
                 fused_kv_write: self.fused_kv_write,
                 fused_add: self.fused_add,
+                fused_add_rms_norm: self.fused_add_rms_norm,
+                fused_rmsnorm_act_quant: self.fused_rmsnorm_act_quant,
+                fused_moe_add: self.fused_moe_add,
+                fused_shared_expert_add: self.fused_shared_expert_add,
+                fused_mla_kv: self.fused_mla_kv,
+                fused_indexer_kv: self.fused_indexer_kv,
+                fused_rope_gain: self.fused_rope_gain,
+                fused_indexer_mask: self.fused_indexer_mask,
                 mode: self.mode,
                 live_kv_len: self.live_kv_len,
                 transient: self.transient,

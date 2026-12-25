@@ -74,7 +74,13 @@ fn fusion_cfg() -> infr_core::fusion::FusionCfg<'static> {
             enabled: true,
             allow_prefill: false,
         }),
-        kv_write: false,
+        // f16 Rope/QkNormRope → WriteKv: the fused rope kernels write the cache row directly.
+        kv_write: Some(infr_core::fusion::KvWriteMode::RopeF16),
+        add_rms_norm: false,
+        moe_add: false,
+        shared_expert_add: false,
+        rmsnorm_act_quant: false,
+        mla_indexer: infr_core::fusion::MlaIndexerFolds::default(),
     }
 }
 
@@ -85,6 +91,8 @@ struct RunCtx<'a, 'b> {
     g: &'a infr_core::graph::Graph,
     bindings: &'a Bindings<'b>,
     r: &'a mut Resident,
+    /// The planned `Rope/QkNormRope → WriteKv` redirects (see [`fusion_cfg`]).
+    fused_kv_write: &'a std::collections::HashMap<usize, infr_core::fusion::KvWrite>,
 }
 
 /// This backend's hook into the shared op walk ([`infr_core::exec::run_ops`]): the ambient state
@@ -100,6 +108,7 @@ struct MetalDispatch<'a, 'b, const PROF: bool> {
     g: &'a infr_core::graph::Graph,
     bindings: &'a Bindings<'b>,
     r: &'a mut Resident,
+    fused_kv_write: &'a std::collections::HashMap<usize, infr_core::fusion::KvWrite>,
 }
 
 impl<const PROF: bool> infr_core::exec::OpDispatch for MetalDispatch<'_, '_, PROF> {
@@ -113,6 +122,7 @@ impl<const PROF: bool> infr_core::exec::OpDispatch for MetalDispatch<'_, '_, PRO
             g: self.g,
             bindings: self.bindings,
             r: self.r,
+            fused_kv_write: self.fused_kv_write,
         };
         if let Err(e) = self.be.run_op(cx, op) {
             // Seal the open encoder before unwinding — dropping it un-ended is a Metal
@@ -243,6 +253,7 @@ fn op_name(op: &Op) -> &'static str {
         Op::Scale { .. } => "Scale",
         Op::MulVec { .. } => "MulVec",
         Op::Hadamard { .. } => "Hadamard",
+        Op::HadamardPerm { .. } => "HadamardPerm",
         Op::AttnTemp { .. } => "AttnTemp",
         Op::Softcap { .. } => "Softcap",
         Op::Argmax { .. } => "Argmax",
@@ -426,11 +437,12 @@ impl MetalBackend {
             dynpos: None,
         };
         r.dynpos = live_position(g, bindings);
-        let skip = {
+        let (skip, kv_write) = {
             let plan = infr_core::fusion::plan_fusions(g, &fusion_cfg());
             r.fused = plan.linear_add;
-            plan.skip
+            (plan.skip, plan.kv_write)
         };
+        let fused_kv_write = &kv_write;
         if record {
             bind_for_record(g, bindings, &mut r);
         }
@@ -466,6 +478,7 @@ impl MetalBackend {
                     g,
                     bindings,
                     r: &mut r,
+                    fused_kv_write,
                 },
             )?;
             self.prof.lock().unwrap().add_forward();
@@ -478,6 +491,7 @@ impl MetalBackend {
                     g,
                     bindings,
                     r: &mut r,
+                    fused_kv_write,
                 },
             )?;
         }
@@ -541,7 +555,7 @@ impl MetalBackend {
             Op::AddBias { .. } => self.add_bias(cx, op),
             Op::Scale { .. } => self.scale(cx, op),
             Op::MulVec { .. } => self.mul_vec(cx, op),
-            Op::Hadamard { .. } => self.hadamard(cx, op),
+            Op::Hadamard { .. } | Op::HadamardPerm { .. } => self.hadamard(cx, op),
             Op::AttnTemp { .. } => self.attn_temp(cx, op),
             Op::Softcap { .. } => self.softcap(cx, op),
             Op::Penalties { .. } => self.penalties(),

@@ -51,6 +51,9 @@ the change that closes it; `git log` is the history. Rules: `AGENTS.md`,
 - [Keeping more activation memory may speed up prefill under WDDM](activation-retain-wddm.md)
 - [Fuse the int8 activation quantize into its producer](int8-quantize-fusion.md)
 - [Read the WDDM video-memory budget from DXGI](wddm-video-memory-budget.md)
+- [Final end-of-wave perf sweep](final-perf-sweep.md)
+- [Update the kryptic.sh infr project page](kryptic-sh-infr-page.md)
+- [Shorten and modernize `README.md` layout](readme-modern-layout.md)
 
 ## Tolerance and accuracy
 
@@ -352,7 +355,6 @@ the change that closes it; `git log` is the history. Rules: `AGENTS.md`,
 - [What the pool's growing blocks leave open](pool-growing-blocks.md)
 - [What the pooled-block charge left](pooled-block-charge-left.md)
 - [What the pre-load fit still cannot price](preload-fit-unpriced.md)
-- [Remove the activation recycler (`recycle.rs`)](remove-activation-recycler.md)
 - [A resident placement clamps the context below the request where streaming would hold it](resident-fit-clamps-context.md)
 - [Which prefill chunk a session with a spilled KV cache should use](spilled-kv-prefill-chunk.md)
 - [A tensor larger than a tier's whole budget](stream-a-tensor-larger-than-the-arena.md)

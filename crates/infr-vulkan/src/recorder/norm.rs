@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// Workgroups for a fused Q8 norm launch: the WIDE decode build splits pass 2 into one workgroup
+/// per 1024-element shard (`rmsnorm.comp`/`add_rmsnorm.comp` derive `ceil(dim / 1024)` from
+/// `pc.dim`), so each subgroup runs `exact_div` once for any `dim`; the 256-thread multi-row
+/// build keeps one workgroup per row. Saturating on the product so an oversized launch cannot
+/// wrap to a smaller grid.
+fn q8_grid(rows: usize, dim: usize, wide: bool) -> u32 {
+    if wide {
+        (rows as u32).saturating_mul(dim.div_ceil(1024) as u32)
+    } else {
+        rows as u32
+    }
+}
+
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl<'a> Recorder<'a> {
     /// Per-token 8-bit absmax activation rounding (`act_quant.comp`, `Op::ActQuant`):
@@ -39,8 +52,13 @@ impl<'a> Recorder<'a> {
         self.dispatch_wide(k, &[Self::vkb(x), Self::vkb(y)], 1, &push, rows as u32);
     }
 
-    /// Fused RMSNorm + in-place add: `dst[r*..] += rmsnorm(x)[r*..] * w`. One workgroup per row.
-    /// Replaces the RmsNorm + Add dispatch pair (E2B per-layer projection tail).
+    /// Fused RMSNorm + in-place add: `dst[r*..] = (dst[r*..] + rmsnorm(x)[r*..] * w) * scale`.
+    /// One workgroup per row. Replaces the RmsNorm + Add dispatch pair (E2B per-layer
+    /// projection tail) and absorbs an end-of-layer scalar `scale` into the same dispatch.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant"
+    )]
     pub fn rmsnorm_add(
         &self,
         x: &dyn Buffer,
@@ -49,14 +67,16 @@ impl<'a> Recorder<'a> {
         rows: usize,
         dim: usize,
         eps: f32,
+        scale: f32,
     ) {
         let k = self
             .be
-            .kernel_sg("rmsnorm_add", crate::kernels::rmsnorm_add_spv(), 3, 12, 32);
-        let mut push = [0u8; 12];
+            .kernel_sg("rmsnorm_add", crate::kernels::rmsnorm_add_spv(), 3, 16, 32);
+        let mut push = [0u8; 16];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        push[12..16].copy_from_slice(&scale.to_ne_bytes());
         self.neutral();
         self.dispatch_wide(
             k,
@@ -64,6 +84,148 @@ impl<'a> Recorder<'a> {
             1,
             &push,
             rows as u32,
+        );
+    }
+
+    /// Fused pre-norm residual add + RMSNorm: `res = a + b`, `y = rmsnorm(a + b) * w` (the fused
+    /// `Op::Add` + `Op::RmsNorm` pair). One workgroup per row. `res` may alias `a` or `b`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant"
+    )]
+    pub fn add_rmsnorm(
+        &self,
+        a: &dyn Buffer,
+        b: &dyn Buffer,
+        w: &dyn Buffer,
+        residual: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) {
+        let sg = 32;
+        let wide = rows == 1
+            && self.be.tuning().rmsnorm_wide
+            && dim >= self.be.tuning().rmsnorm_wide_min_dim
+            && dim.is_multiple_of(4)
+            && self.be.kernel_limits().admits(
+                crate::kernels::add_rmsnorm_wide_spv(),
+                crate::spec::Shape::Pinned(sg),
+                self.be.shared.wave64,
+            );
+        let k = if wide {
+            self.be.kernel_sg(
+                "add_rmsnorm_wide",
+                crate::kernels::add_rmsnorm_wide_spv(),
+                5,
+                12,
+                sg,
+            )
+        } else {
+            self.be
+                .kernel_sg("add_rmsnorm", crate::kernels::add_rmsnorm_spv(), 5, 12, sg)
+        };
+        let mut push = [0u8; 12];
+        push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        self.neutral();
+        self.dispatch_wide(
+            k,
+            &[
+                Self::vkb(a),
+                Self::vkb(b),
+                Self::vkb(w),
+                Self::vkb(residual),
+                Self::vkb(y),
+            ],
+            2,
+            &push,
+            rows as u32,
+        );
+    }
+
+    /// Fused pre-norm residual add + RMSNorm + `quant_q8`: writes the residual `a + b`, f32 `y`
+    /// and the int8 activation blocks `(qa, dact, sact)` in one dispatch (`add_rmsnorm.comp`'s
+    /// `-DQ8` and `-DWIDE -DQ8` builds), bit-identical to `add` + `rmsnorm` + `quant_q8`. The
+    /// WIDE decode build shards pass 2 across workgroups past 1024 elements via `q8_grid`, but
+    /// only when `residual` and `y` are disjoint from `a`/`b`; an aliased launch past `dim = 1024`
+    /// uses the non-wide single-workgroup build instead (at `dim <= 1024`, `split == 1`, so the
+    /// wide build stays safe). Caller guarantees `dim > 0 && dim % 32 == 0`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant"
+    )]
+    pub fn add_rmsnorm_q8(
+        &self,
+        a: &dyn Buffer,
+        b: &dyn Buffer,
+        w: &dyn Buffer,
+        residual: &dyn Buffer,
+        y: &dyn Buffer,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        sact: &dyn Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) {
+        let sg = 32;
+        // Sharded pass 2 (dim > 1024) reads the full row in every shard while other shards write
+        // `residual`/`y`, so aliasing any of them against `a`/`b` races; fall back to the non-wide
+        // single-workgroup build there. At dim <= 1024 `split == 1`, so the wide build is safe.
+        let non_aliased = !(crate::buffer::buffers_overlap(a, residual)
+            || crate::buffer::buffers_overlap(b, residual)
+            || crate::buffer::buffers_overlap(a, y)
+            || crate::buffer::buffers_overlap(b, y));
+        let wide = rows == 1
+            && self.be.tuning().rmsnorm_wide
+            && dim > 256
+            && dim.is_multiple_of(4)
+            && (dim <= 1024 || non_aliased)
+            && self.be.kernel_limits().admits(
+                crate::kernels::add_rmsnorm_wide_q8_spv(),
+                crate::spec::Shape::Pinned(sg),
+                self.be.shared.wave64,
+            );
+        let k = if wide {
+            self.be.kernel_sg(
+                "add_rmsnorm_wide_q8",
+                crate::kernels::add_rmsnorm_wide_q8_spv(),
+                8,
+                12,
+                sg,
+            )
+        } else {
+            self.be.kernel_sg(
+                "add_rmsnorm_q8",
+                crate::kernels::add_rmsnorm_q8_spv(),
+                8,
+                12,
+                sg,
+            )
+        };
+        let mut push = [0u8; 12];
+        push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        self.rounds(Rounds::ActInt8(Q8_PLAIN));
+        self.dispatch_wide(
+            k,
+            &[
+                Self::vkb(a),
+                Self::vkb(b),
+                Self::vkb(w),
+                Self::vkb(residual),
+                Self::vkb(y),
+                Self::vkb(qa),
+                Self::vkb(dact),
+                Self::vkb(sact),
+            ],
+            5,
+            &push,
+            q8_grid(rows, dim, wide),
         );
     }
 
@@ -128,11 +290,68 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Fused RMSNorm + in-place `ActQuant`: writes `y = x * scale * w` into `dst` and then the
+    /// per-row 8-bit absmax rounding `exact_div(clamp(roundEven(y * qscale), -128, 127), qscale)`
+    /// in the same dispatch (`rmsnorm.comp`'s -DACT_QUANT and -DWIDE -DACT_QUANT builds),
+    /// bit-identical to [`Self::rmsnorm`] followed by [`Self::act_quant`]. `x` may alias `dst`.
+    pub fn rmsnorm_act_quant(
+        &self,
+        x: &dyn Buffer,
+        w: &dyn Buffer,
+        dst: &dyn Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) {
+        let sg = 32;
+        let wide = rows == 1
+            && self.be.tuning().rmsnorm_wide
+            && dim >= self.be.tuning().rmsnorm_wide_min_dim
+            && dim.is_multiple_of(4)
+            && self.be.kernel_limits().admits(
+                crate::kernels::rmsnorm_act_quant_wide_spv(),
+                crate::spec::Shape::Pinned(sg),
+                self.be.shared.wave64,
+            );
+        let k = if wide {
+            self.be.kernel_sg(
+                "rmsnorm_act_quant_wide",
+                crate::kernels::rmsnorm_act_quant_wide_spv(),
+                3,
+                12,
+                sg,
+            )
+        } else {
+            self.be.kernel_sg(
+                "rmsnorm_act_quant",
+                crate::kernels::rmsnorm_act_quant_spv(),
+                3,
+                12,
+                sg,
+            )
+        };
+        let mut push = [0u8; 12];
+        push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        self.neutral();
+        self.dispatch_wide(
+            k,
+            &[Self::vkb(x), Self::vkb(w), Self::vkb(dst)],
+            1,
+            &push,
+            rows as u32,
+        );
+    }
+
     /// Fused decode RMSNorm + `quant_q8`: writes both `y` (f32) and the int8 activation blocks
     /// `(qa, dact, sact)` in one dispatch (`rmsnorm.comp`'s `-DQ8` and `-DWIDE -DQ8` builds).
     /// Bit-identical to the matching-width `rmsnorm` / `rmsnorm_wide` followed by
-    /// [`Self::quant_q8`], and `(qa, dact, sact)` is always bit-identical to `quant_q8(y)`.
-    /// Caller guarantees `dim > 0 && dim % 32 == 0`.
+    /// [`Self::quant_q8`], and `(qa, dact, sact)` is always bit-identical to `quant_q8(y)`. The
+    /// WIDE decode build shards pass 2 across workgroups past 1024 elements via `q8_grid`, but
+    /// only when `y` does not overlap `x`; an aliased launch past `dim = 1024` uses the non-wide
+    /// single-workgroup build instead (at `dim <= 1024`, `split == 1`, so the wide build stays
+    /// safe). Caller guarantees `dim > 0 && dim % 32 == 0`.
     #[expect(
         clippy::too_many_arguments,
         reason = "one argument per binding and push constant"
@@ -152,10 +371,14 @@ impl<'a> Recorder<'a> {
         let sg = 32;
         // Prefer the 1024-thread build for any decode width past 256 so each wave32 subgroup
         // runs `exact_div` once per block instead of looping 4x in a 256-thread workgroup.
+        // Sharded pass 2 (dim > 1024) reads the full row in every shard while other shards write
+        // `y`, so an aliased `y`/`x` falls back to the non-wide single-workgroup build. At
+        // dim <= 1024 `split == 1`, so the wide build is safe.
         let wide = rows == 1
             && self.be.tuning().rmsnorm_wide
             && dim > 256
             && dim.is_multiple_of(4)
+            && (dim <= 1024 || !crate::buffer::buffers_overlap(x, y))
             && self.be.kernel_limits().admits(
                 crate::kernels::rmsnorm_wide_q8_spv(),
                 crate::spec::Shape::Pinned(sg),
@@ -190,7 +413,7 @@ impl<'a> Recorder<'a> {
             ],
             4,
             &push,
-            rows as u32,
+            q8_grid(rows, dim, wide),
         );
     }
 
@@ -212,6 +435,184 @@ impl<'a> Recorder<'a> {
             1,
             &push,
             rows as u32, // one workgroup per row (cooperative reduction)
+        );
+    }
+
+    /// Fused per-head RMSNorm + KV cache write (`rmsnorm.comp`'s -DKV_WRITE f16 build): writes the
+    /// f16 cache by device address at the row this (batch, head) owns. `rows` is `batch * nheads`;
+    /// `out_base` is the starting cache row (ring-modded by the adapter) and `cap_rows` the cache
+    /// row capacity.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant"
+    )]
+    pub fn rmsnorm_kv_f16_at(
+        &self,
+        x: &dyn Buffer,
+        w: &dyn Buffer,
+        y: &dyn Buffer,
+        y_addr: u64,
+        rows: usize,
+        nheads: usize,
+        dim: usize,
+        eps: f32,
+        out_base: usize,
+        cap_rows: usize,
+    ) {
+        let k = self.be.kernel_sg(
+            "rmsnorm_kv_f16_bda",
+            crate::kernels::rmsnorm_kv_f16_bda_spv(),
+            3,
+            32,
+            32,
+        );
+        let mut push = [0u8; 32];
+        push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        push[12..16].copy_from_slice(&(nheads as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&(out_base as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&(cap_rows as u32).to_ne_bytes());
+        push[24..28].copy_from_slice(&(y_addr as u32).to_ne_bytes());
+        push[28..32].copy_from_slice(&((y_addr >> 32) as u32).to_ne_bytes());
+        self.rounds(om::kv_store(false, infr_core::DType::F16));
+        self.dispatch_wide(
+            k,
+            &[Self::vkb(x), Self::vkb(w), Self::vkb(y)],
+            1,
+            &push,
+            rows as u32,
+        );
+    }
+
+    /// Record-once twin of [`Self::rmsnorm_kv_f16_at`]: `params` carries the position and the write
+    /// row wraps by `cap_rows`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant"
+    )]
+    pub fn rmsnorm_kv_f16_dyn_at(
+        &self,
+        x: &dyn Buffer,
+        w: &dyn Buffer,
+        params: &dyn Buffer,
+        y: &dyn Buffer,
+        y_addr: u64,
+        rows: usize,
+        nheads: usize,
+        dim: usize,
+        eps: f32,
+        cap_rows: usize,
+    ) {
+        let k = self.be.kernel_sg(
+            "rmsnorm_kv_f16_dyn_bda",
+            crate::kernels::rmsnorm_kv_f16_dyn_bda_spv(),
+            4,
+            32,
+            32,
+        );
+        let mut push = [0u8; 32];
+        push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        push[12..16].copy_from_slice(&(nheads as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&(cap_rows as u32).to_ne_bytes());
+        push[24..28].copy_from_slice(&(y_addr as u32).to_ne_bytes());
+        push[28..32].copy_from_slice(&((y_addr >> 32) as u32).to_ne_bytes());
+        self.rounds(om::kv_store(false, infr_core::DType::F16));
+        self.dispatch_wide(
+            k,
+            &[Self::vkb(x), Self::vkb(w), Self::vkb(params), Self::vkb(y)],
+            1,
+            &push,
+            rows as u32,
+        );
+    }
+
+    /// Q8_0-cache twin of [`Self::rmsnorm_kv_f16_at`]: writes the planar Q8_0 cache blocks directly.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant"
+    )]
+    pub fn rmsnorm_kv_q8_at(
+        &self,
+        x: &dyn Buffer,
+        w: &dyn Buffer,
+        y: &dyn Buffer,
+        y_addr: u64,
+        rows: usize,
+        nheads: usize,
+        dim: usize,
+        eps: f32,
+        out_base: usize,
+        cap_rows: usize,
+    ) {
+        let k = self.be.kernel_sg(
+            "rmsnorm_kv_q8_bda",
+            crate::kernels::rmsnorm_kv_q8_bda_spv(),
+            3,
+            32,
+            32,
+        );
+        let mut push = [0u8; 32];
+        push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        push[12..16].copy_from_slice(&(nheads as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&(out_base as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&(cap_rows as u32).to_ne_bytes());
+        push[24..28].copy_from_slice(&(y_addr as u32).to_ne_bytes());
+        push[28..32].copy_from_slice(&((y_addr >> 32) as u32).to_ne_bytes());
+        self.rounds(om::kv_store(false, infr_core::DType::Q8_0));
+        self.dispatch_wide(
+            k,
+            &[Self::vkb(x), Self::vkb(w), Self::vkb(y)],
+            1,
+            &push,
+            rows as u32,
+        );
+    }
+
+    /// Record-once twin of [`Self::rmsnorm_kv_q8_at`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant"
+    )]
+    pub fn rmsnorm_kv_q8_dyn_at(
+        &self,
+        x: &dyn Buffer,
+        w: &dyn Buffer,
+        params: &dyn Buffer,
+        y: &dyn Buffer,
+        y_addr: u64,
+        rows: usize,
+        nheads: usize,
+        dim: usize,
+        eps: f32,
+        cap_rows: usize,
+    ) {
+        let k = self.be.kernel_sg(
+            "rmsnorm_kv_q8_dyn_bda",
+            crate::kernels::rmsnorm_kv_q8_dyn_bda_spv(),
+            4,
+            32,
+            32,
+        );
+        let mut push = [0u8; 32];
+        push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        push[12..16].copy_from_slice(&(nheads as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&(cap_rows as u32).to_ne_bytes());
+        push[24..28].copy_from_slice(&(y_addr as u32).to_ne_bytes());
+        push[28..32].copy_from_slice(&((y_addr >> 32) as u32).to_ne_bytes());
+        self.rounds(om::kv_store(false, infr_core::DType::Q8_0));
+        self.dispatch_wide(
+            k,
+            &[Self::vkb(x), Self::vkb(w), Self::vkb(params), Self::vkb(y)],
+            1,
+            &push,
+            rows as u32,
         );
     }
 

@@ -73,6 +73,9 @@ pub(in crate::adapter) fn write_kv(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> 
         rows,
         row_stride,
         pos,
+        src_off,
+        src_stride,
+        bias,
     } = op
     else {
         unreachable!("`lower_op` sends only `Op::WriteKv` here");
@@ -80,8 +83,10 @@ pub(in crate::adapter) fn write_kv(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> 
     let (rows, rs, pos) = (*rows as usize, *row_stride as usize, *pos as usize);
     let n = rows * rs;
     let (s, c) = (r(*src)?, r(*cache)?);
-    // Q8_0 cache: quantize the row(s) into 34 B/32-elem blocks. For a Q8 cache the K-rope
-    // peephole is disabled, so the K WriteKv (f16 staging) reaches here alongside the f32 V.
+    // Q8_0 cache: quantize the row(s) into 34 B/32-elem blocks. The K-rope peephole fuses a
+    // block-aligned Q8_0 K write into its producer, so a K WriteKv reaching here is the unfused
+    // fallback (a wrap-crossing prefill write or an unsupported producer shape) alongside the V
+    // write; both quantize from f16 K or f32 V (`src_f16` selects).
     let cache_dt = graph.desc(*cache).dtype;
     let cache_q8 = matches!(cache_dt, infr_core::DType::Q8_0);
     let src_f16 = matches!(graph.desc(*src).dtype, infr_core::DType::F16);
@@ -118,6 +123,89 @@ pub(in crate::adapter) fn write_kv(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> 
              multiple of the {q8_block}-element block, got {rs}"
         )));
     }
+    let addressed = *src_off != 0 || *src_stride != 0 || bias.is_some();
+    if addressed {
+        let src_off_n = *src_off as usize;
+        let eff_stride = if *src_stride == 0 {
+            rs
+        } else {
+            *src_stride as usize
+        };
+        let bbuf = match bias {
+            Some(b) => Some(r(*b)?),
+            None => None,
+        };
+        if !matches!(graph.desc(*src).dtype, infr_core::DType::F32) {
+            return Err(be(
+                "vulkan adapter: addressed/bias WriteKv supports an f32 source only",
+            ));
+        }
+        if cache_q8 {
+            match mode {
+                RopeMode::Static(_) => {
+                    for &(sr, dr, nr) in segs.iter().filter(|&&(_, _, nr)| nr > 0) {
+                        rec.store_q8_addressed(
+                            s,
+                            c,
+                            bbuf,
+                            nr * rs,
+                            dr * rs,
+                            cap,
+                            src_off_n + sr * eff_stride,
+                            eff_stride,
+                            rs,
+                        );
+                    }
+                }
+                RopeMode::Dynamic(params) => {
+                    rec.store_q8_addressed_dyn(
+                        s, *params, c, bbuf, n, cap, src_off_n, eff_stride, rs,
+                    );
+                }
+            }
+            return Ok(());
+        }
+        if !matches!(cache_dt, infr_core::DType::F16) {
+            return Err(be(
+                "vulkan adapter: addressed/bias WriteKv supports F16/Q8_0 caches only",
+            ));
+        }
+        match mode {
+            RopeMode::Static(_) => {
+                for &(sr, dr, nr) in segs.iter().filter(|&&(_, _, nr)| nr > 0) {
+                    match c_addr {
+                        Some(a) => rec.store_f16_addressed_at(
+                            s,
+                            c,
+                            a,
+                            bbuf,
+                            nr * rs,
+                            dr * rs,
+                            src_off_n + sr * eff_stride,
+                            eff_stride,
+                            rs,
+                        ),
+                        None => rec.store_f16_addressed(
+                            s,
+                            c,
+                            bbuf,
+                            nr * rs,
+                            dr * rs,
+                            src_off_n + sr * eff_stride,
+                            eff_stride,
+                            rs,
+                        ),
+                    }
+                }
+            }
+            RopeMode::Dynamic(params) => {
+                rec.store_f16_addressed_dyn(
+                    s, *params, c, c_addr, bbuf, n, cap_rows, src_off_n, eff_stride, rs,
+                );
+            }
+        }
+        return Ok(());
+    }
     match mode {
         RopeMode::Static(_) if cache_q8 => {
             for &(sr, dr, nr) in segs.iter().filter(|&&(_, _, nr)| nr > 0) {
@@ -152,8 +240,8 @@ pub(in crate::adapter) fn write_kv(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> 
             }
         }
         RopeMode::Dynamic(params) => match graph.desc(*src).dtype {
-            // The only f16 WriteKv (K) is always fused into the QkNormRope and skipped, so a
-            // standalone f16 WriteKv shouldn't reach the record-once path.
+            // The only f16→f16 WriteKv (K) is fused into its rope/norm producer and skipped, so a
+            // standalone f16 WriteKv into an f16 cache shouldn't reach the record-once path.
             infr_core::DType::F16 => {
                 return Err(be("vulkan adapter: dynamic decode f16 WriteKv unexpected"));
             }
@@ -370,7 +458,17 @@ pub(in crate::adapter) fn attention(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()>
 /// LFM3 attention output gate: one sigmoid per (row, head).
 pub(in crate::adapter) fn head_gate(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
     let r = cx.resolver();
-    let LowerCtx { rec, .. } = cx;
+    let LowerCtx {
+        be_,
+        graph,
+        bindings,
+        op_idx,
+        rec,
+        fused_add,
+        pool,
+        mmv_memo,
+        ..
+    } = cx;
     let Op::HeadGate {
         x,
         gate,
@@ -382,12 +480,36 @@ pub(in crate::adapter) fn head_gate(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()>
     else {
         unreachable!("`lower_op` sends only `Op::HeadGate` here");
     };
-    rec.head_gate(
-        r(*x)?,
-        r(*gate)?,
-        r(*dst)?,
-        (*rows * *n_head * *head_dim) as usize,
-        *head_dim as usize,
-    );
+    let (rows_n, nh, hd) = (*rows as usize, *n_head as usize, *head_dim as usize);
+    let dim = nh * hd;
+    let n = rows_n * dim;
+    if rows_n > 0
+        && hd > 0
+        && dim > 0
+        && dim.is_multiple_of(32)
+        && rows_n
+            .checked_mul(dim)
+            .is_some_and(|total| u32::try_from(total).is_ok())
+        && graph.desc(*x).dtype == infr_core::DType::F32
+        && graph.desc(*gate).dtype == infr_core::DType::F32
+        && graph.desc(*dst).dtype == infr_core::DType::F32
+        && let Some(consumer) =
+            next_linear_q8_consumer(be_, bindings, graph, fused_add, op_idx, *dst, rows_n, dim)
+    {
+        let q8 = alloc_q8_pooled(pool, be_, consumer.alloc_rows, dim, consumer.tags)?;
+        rec.head_gate_q8(
+            r(*x)?,
+            r(*gate)?,
+            r(*dst)?,
+            pool[&q8.qa].as_ref(),
+            pool[&q8.dact].as_ref(),
+            pool[&q8.sact].as_ref(),
+            n,
+            hd,
+        );
+        *mmv_memo = Some(MmvMemo::q8(*dst, rows_n, dim, consumer.memo_tag, &q8));
+    } else {
+        rec.head_gate(r(*x)?, r(*gate)?, r(*dst)?, n, hd);
+    }
     Ok(())
 }

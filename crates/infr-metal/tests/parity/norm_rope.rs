@@ -195,6 +195,58 @@ fn qknorm_parity() {
 
 #[test]
 #[ignore = "requires a Metal GPU"]
+fn rmsnorm_add_parity() {
+    // dst is read-modify-written: non-zero residual, a row width off the 32-lane grid (300), a
+    // decode row, and an in-place dst == x case.
+    for (rows, dim, in_place, scale) in [
+        (5usize, 300usize, false, 1.0f32),
+        (1, 512, false, 0.5),
+        (4, 128, true, 0.5),
+    ] {
+        let n = rows * dim;
+        let mut g = Graph::new();
+        let x = g.input(TensorDesc::new(vec![rows, dim], DType::F32));
+        let w = g.weight(TensorDesc::new(vec![dim], DType::F32));
+        let dst = if in_place {
+            x
+        } else {
+            g.input(TensorDesc::new(vec![rows, dim], DType::F32))
+        };
+        g.push(Op::RmsNormAdd {
+            x,
+            weight: w,
+            dst,
+            rows: rows as u32,
+            dim: dim as u32,
+            eps: 1e-6,
+            scale,
+        });
+        let mut bound = vec![
+            (x, f32_bytes(&rand_f32(n, 220 + rows as u64))),
+            (w, f32_bytes(&rand_f32(dim, 221))),
+        ];
+        if !in_place {
+            bound.push((dst, f32_bytes(&rand_f32(n, 222))));
+        }
+        let reads = [(dst, n)];
+        let cpu = run_multi(&CpuBackend::new(), &g, &bound, &reads);
+        let metal = run_multi(
+            &MetalBackend::new().expect("metal backend"),
+            &g,
+            &bound,
+            &reads,
+        );
+        assert_close(
+            &cpu[0],
+            &metal[0],
+            1e-5,
+            &format!("rmsnorm_add rows={rows} dim={dim} in_place={in_place} scale={scale}"),
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a Metal GPU"]
 fn gated_rmsnorm_in_place_parity() {
     let (rows, nh, hd) = (3usize, 16usize, 128usize);
     let n = rows * nh * hd;
@@ -245,6 +297,8 @@ fn rope_parity() {
         x_stride: 0,
         neox: false,
         backward: false,
+        x_off: 0,
+        bias: None,
     });
     let positions: Vec<i32> = (0..rows as i32).map(|i| i + 3).collect();
     let bound = vec![
@@ -277,6 +331,8 @@ fn rope_partial_with_freq_factors_parity() {
         x_stride: 0,
         neox: false,
         backward: false,
+        x_off: 0,
+        bias: None,
     });
     let positions: Vec<i32> = (0..rows as i32).map(|i| i * 2 + 1).collect();
     let ffv: Vec<f32> = (0..rd / 2).map(|i| 1.0 + i as f32 * 0.1).collect();
@@ -310,6 +366,8 @@ fn qknormrope_parity() {
         eps: 1e-6,
         x_stride: 0,
         freq_factors: None,
+        x_off: 0,
+        x_head_stride: 0,
     });
     let positions: Vec<i32> = (0..rows as i32).map(|i| i + 1).collect();
     let bound = vec![
@@ -348,6 +406,8 @@ fn qknormrope_hd256_partial_parity() {
         eps: 1e-6,
         x_stride: 0,
         freq_factors: None,
+        x_off: 0,
+        x_head_stride: 0,
     });
     let positions: Vec<i32> = (0..rows as i32).collect(); // 0,1,2,3,4,5 — includes pos >= 2
     let bound = vec![
@@ -429,6 +489,8 @@ fn rope_backward_parity() {
         x_stride: 0,
         neox: false,
         backward: true,
+        x_off: 0,
+        bias: None,
     });
     let bound = vec![
         (x, f32_bytes(&xi)),
@@ -458,6 +520,8 @@ fn rope_backward_parity() {
             x_stride: 0,
             neox: false,
             backward,
+            x_off: 0,
+            bias: None,
         });
     }
     let bound2 = vec![

@@ -103,6 +103,111 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
+    /// Paged-MoE decode handoff hit-check (`shaders/moe_paged_hit.comp`): check the `n_slots`
+    /// routed expert ids in `ids` against the layer's frozen LUT windows at `gate_w` / `up_w` /
+    /// `down_w` (word offsets into `tape`), write the expert id-GEMVs' 12-word indirect
+    /// dispatch arg block at `args[args_base..]` (zeroed on a miss) and the layer's miss flag at
+    /// `miss[miss_slot]`. Bound order is inputs first and the two writes trailing, matching the
+    /// shader's bindings and the registry's hazard tracking.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding, push constant and dispatch-grid pair"
+    )]
+    pub fn moe_paged_hit(
+        &self,
+        ids: &dyn Buffer,
+        tape: &dyn Buffer,
+        args: &dyn Buffer,
+        miss: &dyn Buffer,
+        n_slots: usize,
+        n_expert: usize,
+        gate_w: u32,
+        up_w: u32,
+        down_w: u32,
+        roles: u32,
+        args_base: u32,
+        miss_slot: u32,
+        gate_grid: [u32; 2],
+        up_grid: [u32; 2],
+        down_grid: [u32; 2],
+    ) {
+        // Validate every binding extent before recording anything: the shader indexes
+        // `ids[0..n_slots]`, `tape[w..w+n_expert]` for each active role window, the 12-word
+        // `args` block at `args_base`, and `miss[miss_slot]`.
+        let tape_end = |w: u32| {
+            u64::from(w)
+                .checked_add(n_expert as u64)
+                .and_then(|words| words.checked_mul(4))
+        };
+        let mut tape_need = tape_end(gate_w)
+            .zip(tape_end(down_w))
+            .map(|(g, d)| g.max(d));
+        if roles >= 3 {
+            tape_need = tape_need.zip(tape_end(up_w)).map(|(cur, u)| cur.max(u));
+        }
+        let ids_need = (n_slots as u64).checked_mul(4);
+        let args_need = u64::from(args_base)
+            .checked_add(12)
+            .and_then(|words| words.checked_mul(4));
+        let miss_need = u64::from(miss_slot)
+            .checked_add(1)
+            .and_then(|words| words.checked_mul(4));
+        let (Some(ids_need), Some(tape_need), Some(args_need), Some(miss_need)) =
+            (ids_need, tape_need, args_need, miss_need)
+        else {
+            self.fail(be(format!(
+                "moe_paged_hit: n_slots={n_slots}, n_expert={n_expert}, args_base={args_base}, \
+                 miss_slot={miss_slot} overflow the bindings' 64-bit byte extents"
+            )));
+            return;
+        };
+        for (what, have, need) in [
+            ("ids", ids.len_bytes(), ids_need),
+            ("tape", tape.len_bytes(), tape_need),
+            ("args", args.len_bytes(), args_need),
+            ("miss", miss.len_bytes(), miss_need),
+        ] {
+            if (have as u64) < need {
+                self.fail(be(format!(
+                    "moe_paged_hit: {what} holds {have} bytes, short of the {need} bytes its \
+                     windows reach"
+                )));
+                return;
+            }
+        }
+        let k = self
+            .be
+            .kernel("moe_paged_hit", crate::kernels::moe_paged_hit_spv(), 4, 56);
+        let mut push = [0u8; 56];
+        push[0..4].copy_from_slice(&(n_slots as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(n_expert as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&gate_w.to_ne_bytes());
+        push[12..16].copy_from_slice(&up_w.to_ne_bytes());
+        push[16..20].copy_from_slice(&down_w.to_ne_bytes());
+        push[20..24].copy_from_slice(&roles.to_ne_bytes());
+        push[24..28].copy_from_slice(&args_base.to_ne_bytes());
+        push[28..32].copy_from_slice(&miss_slot.to_ne_bytes());
+        push[32..36].copy_from_slice(&gate_grid[0].to_ne_bytes());
+        push[36..40].copy_from_slice(&gate_grid[1].to_ne_bytes());
+        push[40..44].copy_from_slice(&up_grid[0].to_ne_bytes());
+        push[44..48].copy_from_slice(&up_grid[1].to_ne_bytes());
+        push[48..52].copy_from_slice(&down_grid[0].to_ne_bytes());
+        push[52..56].copy_from_slice(&down_grid[1].to_ne_bytes());
+        self.neutral();
+        self.dispatch(
+            k,
+            &[
+                Self::vkb(ids),
+                Self::vkb(tape),
+                Self::vkb(args),
+                Self::vkb(miss),
+            ],
+            2,
+            &push,
+            1,
+        );
+    }
+
     /// Expert-parallel (multi-GPU EP) band remap: after the replicated router `moe_topk`, rewrite
     /// this rank's copy of the GLOBAL top-k `ids` into LOCAL expert-shard indices for the band
     /// `[lo, hi)` (`id-lo` in-band; `0` out-of-band) and zero the out-of-band `wts`, so THIS rank's
@@ -139,11 +244,13 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// llama4 weight-before-FFN: in-place per-row scale `y[row*width+i] *= w[row]` — applied to the
-    /// gate/up projection OUTPUT (before the activation), exact-equivalent to the CPU's
-    /// input-side fold since gate/up are linear (see `Op::MoeFfn`'s `weight_before` doc and the
-    /// shader comment). `n_rows`/`w` are at whatever granularity `y` is packed at (small-m: n_slots
-    /// = rows*n_used; batched: n_pairs bucket-sorted assignments).
+    /// llama4 weight-before-FFN fallback: in-place per-row scale `y[row*width+i] *= w[row]` —
+    /// applied to the gate/up projection OUTPUT (before the activation), exact-equivalent to the
+    /// CPU's input-side fold since gate/up are linear (see `Op::MoeFfn`'s `weight_before` doc and
+    /// the shader comment). The Silu `weight_before` lowering skips this dispatch and folds the
+    /// same multiply into `silu_mul*_weight_before`; this remains for any non-Silu act. `n_rows`/`w`
+    /// are at whatever granularity `y` is packed at (small-m: n_slots = rows*n_used; batched:
+    /// n_pairs bucket-sorted assignments).
     pub fn moe_weight_scale(&self, y: &dyn Buffer, w: &dyn Buffer, n_rows: usize, width: usize) {
         let k = self.be.kernel(
             "moe_weight_scale",
@@ -417,8 +524,55 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// Weighted accumulate of all selected experts' down outputs into hidden:
-    /// `hidden[row*ne+i] += Σ_slot wts[row*n_used+slot] * down[(row*n_used+slot)*ne + i]`. Folds the
+    /// Like [`Self::moe_scatter_reduce`], with a residual epilogue (`-DUSE_RES`):
+    /// `dst = (dst_is_a ? acc + res : res + acc)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant"
+    )]
+    pub fn moe_scatter_reduce_res(
+        &self,
+        y_all: &dyn Buffer,
+        bucket_wts: &dyn Buffer,
+        inv_pos: &dyn Buffer,
+        residual: &dyn Buffer,
+        dst: &dyn Buffer,
+        rows: usize,
+        ne: usize,
+        n_used: usize,
+        prescaled: bool,
+        dst_is_a: bool,
+    ) {
+        let k = self.be.kernel(
+            "moe_scatter_reduce_res",
+            crate::kernels::moe_scatter_reduce_res_spv(),
+            5,
+            20,
+        );
+        let mut push = [0u8; 20];
+        push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(ne as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(n_used as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(prescaled as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&(dst_is_a as u32).to_ne_bytes());
+        self.neutral();
+        self.dispatch_wide(
+            k,
+            &[
+                Self::vkb(y_all),
+                Self::vkb(bucket_wts),
+                Self::vkb(inv_pos),
+                Self::vkb(residual),
+                Self::vkb(dst),
+            ],
+            1,
+            &push,
+            ((rows * ne) as u32).div_ceil(64),
+        );
+    }
+
+    /// Weighted accumulate of all selected experts' down outputs into `dst`:
+    /// `dst[row*ne+i] = Σ_slot wts[row*n_used+slot] * down[(row*n_used+slot)*ne + i]`. Folds the
     /// per-expert axpys into one op. `rows` widens this to independent tokens via grid.y (the MoE
     /// small-m fast path — see `small_m_ffn` in adapter/lower/moe/small_m.rs); `rows == 1` is the
     /// original decode call. `prescaled` (llama4's weight-before-FFN): `wts` was already folded
@@ -460,6 +614,100 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Like [`Self::moe_accumulate`], with a residual epilogue (`-DUSE_RES`):
+    /// `dst = (dst_is_a ? acc + res : res + acc)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant, and what sizes the grid"
+    )]
+    pub fn moe_accumulate_res(
+        &self,
+        down: &dyn Buffer,
+        wts: &dyn Buffer,
+        residual: &dyn Buffer,
+        hidden: &dyn Buffer,
+        ne: usize,
+        n_used: usize,
+        rows: usize,
+        prescaled: bool,
+        dst_is_a: bool,
+    ) {
+        let k = self.be.kernel(
+            "moe_accumulate_res",
+            crate::kernels::moe_accumulate_res_spv(),
+            4,
+            16,
+        );
+        let mut push = [0u8; 16];
+        push[0..4].copy_from_slice(&(ne as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(n_used as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(prescaled as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(dst_is_a as u32).to_ne_bytes());
+        self.neutral();
+        self.dispatch3(
+            k,
+            &[
+                Self::vkb(down),
+                Self::vkb(wts),
+                Self::vkb(residual),
+                Self::vkb(hidden),
+            ],
+            1,
+            &push,
+            (ne as u32).div_ceil(256),
+            rows as u32,
+            1,
+        );
+    }
+
+    /// Like [`Self::moe_accumulate_scaled`], with a residual epilogue (`-DUSE_RES`):
+    /// `dst = (dst_is_a ? acc + res : res + acc)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant, and what sizes the grid"
+    )]
+    pub fn moe_accumulate_scaled_res(
+        &self,
+        down: &dyn Buffer,
+        wts: &dyn Buffer,
+        ids: &dyn Buffer,
+        dscale: &dyn Buffer,
+        residual: &dyn Buffer,
+        hidden: &dyn Buffer,
+        ne: usize,
+        n_used: usize,
+        rows: usize,
+        dst_is_a: bool,
+    ) {
+        let k = self.be.kernel(
+            "moe_accumulate_scaled_res",
+            crate::kernels::moe_accumulate_scaled_res_spv(),
+            6,
+            12,
+        );
+        let mut push = [0u8; 12];
+        push[0..4].copy_from_slice(&(ne as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(n_used as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(dst_is_a as u32).to_ne_bytes());
+        self.neutral();
+        self.dispatch3(
+            k,
+            &[
+                Self::vkb(down),
+                Self::vkb(wts),
+                Self::vkb(ids),
+                Self::vkb(dscale),
+                Self::vkb(residual),
+                Self::vkb(hidden),
+            ],
+            1,
+            &push,
+            (ne as u32).div_ceil(256),
+            rows as u32,
+            1,
+        );
+    }
+
     /// `acc += wts[slot] * x` (indexed axpy) — the scale is read from a GPU buffer (the on-GPU router
     /// weights), so the weighted MoE expert accumulate needs no host scale.
     pub fn add_scaled_id(
@@ -486,41 +734,62 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// qwen35moe shared-expert combine: `dst[r,c] = moe[r,c] + sigmoid(gate[r]) * shexp[r,c]` over
-    /// `total = rows*n` elements — `gate` is a length-`rows` buffer (one raw pre-sigmoid logit per
-    /// row), broadcast across each row's `n` columns (the row-broadcast twin of `mul_vec`'s
-    /// column broadcast). See `Op::MoeSharedExpertAdd`'s doc.
+    /// Shared-expert combine: `dst[r,c] = moe[r,c] + (gate ? sigmoid(gate[r]) : 1) * shexp[r,c]`
+    /// over `total = rows*n` elements — `gate` is a length-`rows` buffer (one raw pre-sigmoid logit
+    /// per row), broadcast across each row's `n` columns. An optional residual add folds the
+    /// following `Add` into the epilogue in the absorbed Add's operand order (`dst_is_a`). See
+    /// `Op::MoeSharedExpertAdd`'s doc.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant, and what sizes the grid"
+    )]
     pub fn moe_shared_expert_add(
         &self,
         moe: &dyn Buffer,
         shexp: &dyn Buffer,
-        gate: &dyn Buffer,
+        gate: Option<&dyn Buffer>,
+        residual: Option<(&dyn Buffer, bool)>,
         dst: &dyn Buffer,
         rows: usize,
         n: usize,
-    ) {
+    ) -> Result<()> {
         let total = (rows * n) as u32;
+        let gate_buf = match gate {
+            Some(g) => g,
+            None => self.be.unused_binding()?,
+        };
+        let (res_buf, dst_is_a) = match residual {
+            Some((r, is_a)) => (r, is_a),
+            None => (self.be.unused_binding()?, false),
+        };
+        let flags = u32::from(gate.is_some())
+            | (u32::from(residual.is_some()) << 1)
+            | (u32::from(dst_is_a) << 2);
         let k = self.be.kernel(
             "moe_shared_expert_add",
             crate::kernels::moe_shared_expert_add_spv(),
-            4,
-            8,
+            5,
+            12,
         );
-        let mut pc = (n as u32).to_ne_bytes().to_vec();
-        pc.extend_from_slice(&total.to_ne_bytes());
+        let mut push = [0u8; 12];
+        push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&total.to_ne_bytes());
+        push[8..12].copy_from_slice(&flags.to_ne_bytes());
         self.neutral();
         self.dispatch_wide(
             k,
             &[
                 Self::vkb(moe),
                 Self::vkb(shexp),
-                Self::vkb(gate),
+                Self::vkb(gate_buf),
+                Self::vkb(res_buf),
                 Self::vkb(dst),
             ],
             1,
-            &pc,
+            &push,
             total.div_ceil(64),
         );
+        Ok(())
     }
 
     /// Like [`Self::moe_accumulate`], but scales each selected expert's down output by a per-expert

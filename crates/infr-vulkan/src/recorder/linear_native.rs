@@ -265,7 +265,7 @@ impl<'a> Recorder<'a> {
             };
         }
         let (name, spv) = if mrow {
-            crate::kernels::native_mrow_spv(dtype).expect("native mrow streamed spv")
+            crate::kernels::native_mrow_spv(dtype, false).expect("native mrow streamed spv")
         } else {
             crate::kernels::native_streamed_build_spv(dtype, res).expect("native streamed GEMV spv")
         };
@@ -285,8 +285,9 @@ impl<'a> Recorder<'a> {
     /// single-M-tile coopmat GEMM
     /// underfills the GPU (measured 51-182 GB/s effective vs the GEMV's 292-651 on a 7900 XTX)
     /// and the plain GEMV re-streams the weight per row. Same push layout as the GEMV; `w_off`
-    /// (fused-QKV slices) rides `w_base`. Caller gates on
-    /// `crate::kernels::native_mrow_kernel_name`.
+    /// (fused-QKV slices) rides `w_base`. `residual`: fused `y = residual + x·Wᵀ` for the
+    /// `native_gemv_mrow.comp` builds (the `-DUSE_RES` twin), one residual row per output row.
+    /// Caller gates on `crate::kernels::native_mrow_kernel_name`.
     #[expect(
         clippy::too_many_arguments,
         reason = "one argument per binding and push constant, and what picks the kernel"
@@ -297,6 +298,7 @@ impl<'a> Recorder<'a> {
         w: &dyn Buffer,
         w_base: usize,
         x: &dyn Buffer,
+        residual: Option<&dyn Buffer>,
         y: &dyn Buffer,
         rows: usize,
         in_f: usize,
@@ -305,14 +307,16 @@ impl<'a> Recorder<'a> {
         let arena_addr = w
             .device_addr()
             .expect("resident-BDA weight: linear_native_mrow requires a u64 BDA device address");
-        self.linear_native_mrow_at(dtype, arena_addr, w_base, x, y, rows, in_f, out_f);
+        self.linear_native_mrow_at(dtype, arena_addr, w_base, x, residual, y, rows, in_f, out_f);
     }
 
     /// `-DSTREAMED` twin of [`Self::linear_native_mrow`] (slice A1 build-variant: see
     /// `crate::kernels::native_mrow_spv`). Same arena-by-address convention as
     /// [`Self::linear_native_at`] — binding 0 (the resident build's weight SSBO) takes a
-    /// small FILLER (`x`) since the arena is never bound as a descriptor. The adapter's
-    /// `quant_linear` dispatches it for resident and streamed weights alike.
+    /// small FILLER (`x`) since the arena is never bound as a descriptor; `residual` inserts the
+    /// residual binding right before the trailing `y` write. The adapter's `quant_linear`
+    /// dispatches it for resident and streamed weights alike; a fused multi-row residual passes
+    /// its `residual` to this same entry.
     #[expect(
         clippy::too_many_arguments,
         reason = "one argument per binding and push constant, and what picks the kernel"
@@ -323,6 +327,7 @@ impl<'a> Recorder<'a> {
         arena_addr: u64,
         w_base: usize,
         x: &dyn Buffer,
+        residual: Option<&dyn Buffer>,
         y: &dyn Buffer,
         rows: usize,
         in_f: usize,
@@ -340,13 +345,6 @@ impl<'a> Recorder<'a> {
         self.label_gemv("mrow_streamed", rows, in_f, out_f);
         self.be
             .note_linear_tier(crate::LinearTierEvent::MrowDequant);
-        let kind = if dtype == infr_core::DType::F16 && rows > GEMV_MROW_ROWS {
-            NativeGemv::MultiRow16
-        } else {
-            NativeGemv::MultiRow
-        };
-        let b = self.native_gemv_build(dtype, kind);
-        let k = self.be.kernel_sg(b.name, b.spv, 3, 24, b.sg);
         let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(in_f as u32).to_ne_bytes());
@@ -354,14 +352,40 @@ impl<'a> Recorder<'a> {
         push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
         push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
-        self.math(b.math);
-        self.dispatch_wide(
-            k,
-            &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
-            1,
-            &push,
-            (out_f as u32).div_ceil(b.per_wg),
-        );
+        if matches!(dtype, infr_core::DType::F16 | infr_core::DType::Bf16) {
+            assert!(
+                residual.is_none(),
+                "linear_native_mrow_at: no fused-residual build for {dtype:?}"
+            );
+            let kind = if dtype == infr_core::DType::F16 && rows > GEMV_MROW_ROWS {
+                NativeGemv::MultiRow16
+            } else {
+                NativeGemv::MultiRow
+            };
+            let b = self.native_gemv_build(dtype, kind);
+            let k = self.be.kernel_sg(b.name, b.spv, 3, 24, b.sg);
+            self.math(b.math);
+            self.dispatch_wide(
+                k,
+                &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
+                1,
+                &push,
+                (out_f as u32).div_ceil(b.per_wg),
+            );
+            return;
+        }
+        let (name, spv) = crate::kernels::native_mrow_spv(dtype, residual.is_some())
+            .unwrap_or_else(|| panic!("native_mrow_spv: no mrow build for {dtype:?}"));
+        let k = self
+            .be
+            .kernel_sg(name, spv, if residual.is_some() { 4 } else { 3 }, 24, 0);
+        let mut bufs = vec![Self::vkb(x), Self::vkb(x)];
+        if let Some(r) = residual {
+            bufs.push(Self::vkb(r));
+        }
+        bufs.push(Self::vkb(y));
+        self.math(om::F32_LINEAR);
+        self.dispatch_wide(k, &bufs, 1, &push, out_f as u32);
     }
 
     /// `-DSTREAMED` twin of the reassociation-tolerant subgroup+NUM_ROWS decode GEMV
@@ -579,8 +603,8 @@ impl<'a> Recorder<'a> {
     /// FILLER (`x`) since the arena is never bound as a descriptor; `arena_lo`/`arena_hi` are
     /// appended LAST to the push block, after the resident `w_base` slot (always 0 — the residual
     /// native GEMV is not used for stacked experts). Reached through [`Self::linear_add_native`]
-    /// for a resident weight; a streamed weight never takes the fused Linear+Add yet (the adapter's
-    /// `execute_static` unfuses it).
+    /// for a resident weight and through the adapter's fused Linear+Add lowering for a streamed
+    /// slot's arena address.
     #[expect(
         clippy::too_many_arguments,
         reason = "one argument per binding and push constant, and what picks the kernel"
@@ -1047,6 +1071,102 @@ impl<'a> Recorder<'a> {
             );
         }
         self.math(om::F32_LINEAR);
+        self.be
+            .note_paged_handoff(crate::telemetry::PagedHandoffEvent::IdmDirect);
         self.dispatch_wide(k, &bufs, 1, &push, (rows * n_used * out_f) as u32);
+    }
+
+    /// [`Self::linear_native_id_multi_paged`]'s indirect twin for the opt-in paged-MoE decode
+    /// handoff: identical kernel, bindings and push constants, but the workgroup count comes from
+    /// a GPU-written `[gx, gy, gz]` triple at `args[args_off..]` (the layer's hit-check writes
+    /// the real grid on a full hit and `[0, gy, 1]` on a miss, so a missed layer records no
+    /// paged-kernel work and never dereferences a `NOT_RESIDENT` slot). No work-model tag is
+    /// attached: an indirect grid is unknown on the host, and [`Self::dispatch_indirect`] refuses
+    /// one.
+    ///
+    /// # Safety
+    /// `args` must be a buffer of this backend holding at `args_off` a 4-byte-aligned
+    /// `[gx, gy, gz]` triple written by a dispatch recorded in the same recording ahead of this
+    /// one (a [`Self::moe_paged_hit`]), whose `gz`/grid dimensions are within the device's
+    /// `maxComputeWorkGroupCount`, and the buffer must live until the recording's submissions
+    /// complete.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant, plus what picks the kernel and the indirect args"
+    )]
+    pub(crate) unsafe fn linear_native_id_multi_paged_indirect(
+        &self,
+        dtype: infr_core::DType,
+        arena_addr: u64,
+        slot_bytes: u32,
+        lut: &dyn Buffer,
+        ids: &dyn Buffer,
+        n_used: usize,
+        lut_base: usize,
+        x: &dyn Buffer,
+        x_per_slot: bool,
+        y: &dyn Buffer,
+        in_f: usize,
+        out_f: usize,
+        rows: usize,
+        args: &dyn Buffer,
+        args_off: u64,
+    ) {
+        if !self.native_k_fits("linear_native_id_multi_paged", in_f) {
+            return;
+        }
+        let [ids_need, x_need, y_need] =
+            expert_gemv_needs(rows, in_f, out_f, ExpertSlots::All { n_used, x_per_slot });
+        if !self.bindings_fit(
+            "linear_native_id_multi_paged",
+            [ids_need, x_need, y_need, expert_lut_need(lut_base)],
+            [ids, x, y, lut],
+        ) {
+            return;
+        }
+        let vk_args = Self::vk_of(args);
+        // The indirect command reads three u32 starting at `args_off`: require a 4-byte aligned
+        // window inside the buffer's logical extent (the GPU writes it as a `uint[]`).
+        if !args_off.is_multiple_of(4)
+            || args_off
+                .checked_add(12)
+                .is_none_or(|end| end > args.len_bytes() as u64)
+        {
+            self.fail(be(format!(
+                "linear_native_id_multi_paged_indirect: indirect args window at {args_off} does \
+                 not hold a 12-byte triple inside the {}-byte buffer",
+                args.len_bytes()
+            )));
+            return;
+        }
+        let mut push = [0u8; 36];
+        push[0..4].copy_from_slice(&(in_f as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(out_f as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(n_used as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(lut_base as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&(x_per_slot as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&(rows as u32).to_ne_bytes());
+        push[24..28].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
+        push[28..32].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        push[32..36].copy_from_slice(&slot_bytes.to_ne_bytes());
+        let bufs = [
+            Self::vkb(lut),
+            Self::vkb(x),
+            Self::vkb(ids),
+            Self::vkb(lut),
+            Self::vkb(y),
+        ];
+        let name =
+            crate::linear::native_idm_paged_kernel_name(dtype).expect("native idm paged kernel");
+        let spv = crate::kernels::native_idm_paged_build_spv(dtype).expect("native idm paged spv");
+        let k = self.be.kernel(name, spv, 5, 36);
+        self.math(om::F32_LINEAR);
+        self.be
+            .note_paged_handoff(crate::telemetry::PagedHandoffEvent::IdmIndirect);
+        // SAFETY: the caller's contract holds `args`'s window at `args_off` written by a
+        // `moe_paged_hit` recorded earlier in this recording and the buffer alive through the
+        // submissions; the kernel, bindings and push constants match the direct twin above.
+        let at = vk_args.sub_offset as u64 + args_off;
+        unsafe { self.dispatch_indirect(k, &bufs, 1, &push, vk_args.buffer, at) };
     }
 }

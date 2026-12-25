@@ -342,6 +342,10 @@ are organized" section states the rules; read it before moving or adding a doc.
   formats, or architecture support, update `README.md` and every other relevant
   doc in that same commit — never defer `README.md` or doc updates to a later
   pass.
+- **Project webpage (`kryptic.sh/projects/infr`):** lives in
+  `https://github.com/kryptic-sh/kryptic-sh.github.io` at `content/infr.html`.
+  Update it after major feature/model additions or end-of-wave benchmark
+  refreshes.
 - A page under `docs/perf/devices/` is edited only by the machine it describes.
 - **Never cite a file that is not in the repo** reaches further here: it covers
   docs, code comments, tuning rows and commit messages, and any directory on one
@@ -372,20 +376,36 @@ infr's own, beside the organisation's "Backlog and plans" rules:
 - **Read `docs/perf/README.md` before editing anything under `docs/perf/`:** it
   holds the full layout and the recording rules.
 - A page under `docs/perf/devices/` holds **only** the latest information for
-  that card: the device specs/details header table, one current summary table
-  covering every tested model and its comparisons against `llama.cpp`, the
-  Bonsai fork, or any other compared inference engine (latest figure per model,
-  quant and shape, with a `Run` column), and the `Runs` provenance list for the
-  runs referenced by that table (date, sha, oracle build and fork/engine,
-  driver, command, arm order, reps, load and each tool's ubatch).
+  that card: the device specs/details header table, **two disjoint current
+  summary tables** covering every tested `(Model, Quant, Shape)` with **no
+  duplicates** (every cell appears in exactly one table, with a `Run` column),
+  and a concise bullet-only `### Runs` provenance list at the bottom for the run
+  numbers referenced in those tables (date, sha, oracle build and fork/engine,
+  driver, command, arm order, reps, load range and each tool's ubatch). The two
+  tables compare `infr` against `llama.cpp`, the Bonsai fork, or any other
+  compared inference engine, latest figure per cell, with the comparison column
+  a **ratio** (`infr/llama`, or `infr/oracle` against multiple engines) to 2–3
+  decimals matching `infr compare` — never a signed percentage (`+%` / `-%`):
+  - **Top table — `## Lagging (infr/llama < 1.0)`** (or `infr/oracle` when
+    comparing against multiple engines): cells where infr is slower than the
+    compared engine.
+  - **Bottom table — `## Winning (infr/llama >= 1.0)`** (or `infr/oracle`):
+    cells where infr matches or beats the compared engine. Per-run per-cell
+    spread/load sub-tables are explicitly not kept; a run's load range (min–max
+    / start–end) belongs folded into its `Runs` bullet.
+  - Both tables hold **only measured cells with numeric ratios** — never put
+    `not run` / `-` / OOM / context-cap rows into either table. Record unrun
+    cells as a concise `Not run:` sub-bullet under the corresponding `Run` entry
+    in `### Runs`, naming the model, shapes and reason (e.g. context window or
+    VRAM limit).
 - **No history and no dated A/B sections.** Old performance figures and dated
   A/B sections do not live on a device page — `git log` is the history. No prose
   either: analysis, diagnosis, profiles, lever A/Bs, history and methodology go
   to the owning topic doc (such as `docs/kernel-tuning.md` or
   `docs/perf/vulkan-*.md`), linked in one line.
 - Freshness: when a newer figure supersedes an entry, replace or delete the old
-  entry and prune any `Runs` entry no longer referenced by the summary table. If
-  something cites an entry being removed, repoint the citation to `<path>` at
+  entry and prune any `Runs` entry no longer referenced by the summary tables.
+  If something cites an entry being removed, repoint the citation to `<path>` at
   `<sha>` first. `git log` is the history.
 
 ## Common commands
@@ -785,6 +805,12 @@ session that learns another sends it to the orchestrator, which adds it here.
   device. Remove now-redundant opt-in rows from `table.toml` and keep explicit
   overrides only for hardware where the parameter was measured to lose or must
   stay off.
+- Run a targeted perf check on direct perf changes before setting them as
+  default. Even when a full-matrix sweep is deferred to the end of a wave, any
+  direct performance change (a new kernel, fusion, or tuning parameter whose
+  default is being raised or enabled) may run a short targeted ABBA check on its
+  affected shape(s) before flipping the default, so defaults are always backed
+  by measurement rather than left unverified or deferred indefinitely.
 - Only hardware-accelerated compute and math features belong in `Capabilities`.
   Mark a Vulkan compute or math feature (`i8_dot`, `f16`, `bf16`, `f8`,
   cooperative matrix, etc.) as available in `Capabilities` only when the driver
@@ -1096,8 +1122,22 @@ missed in a pull request we then had to correct by hand:
   at a time, but stacked changes interact across models, depths, and memory
   tiers. Once 3–5 perf changes have landed on a device, run a fresh full
   hardware sweep (`infr compare --standard`, which carries the 16k/32k deep
-  cells) and update the device's summary table in `docs/perf/devices/`, deleting
-  what it supersedes, and `docs/perf/results.md`.
+  cells) and update the device's summary tables in `docs/perf/devices/`,
+  deleting what it supersedes, and `docs/perf/results.md`.
+- **Diff every sweep cell-by-cell against the prior recorded run.** Do not judge
+  a sweep by `infr/oracle >= 1.0` alone: compare early cells (`pp2`–`pp16`,
+  `tg128`, `pp512`) against the previous run's `infr t/s` on
+  `docs/perf/devices/<card>.md`, and stop to bisect immediately if any shape
+  regresses by more than ~3% before burning a full multi-model sweep. A uniform
+  drop confined to short non-replayed shapes (`pp2`–`pp16`) while `tg128` and
+  `pp512+` stay flat signals constant per-forward host overhead in
+  `execute_static` (such as `O(N^2)` `op.io()` allocations in `plan_fusions`).
+- **Check fused producers with `INFR_PROF_OPS=1` after widening any fusion.**
+  Whenever a change adds or widens a fusion (e.g. prefill `Linear+Add` or
+  `Add+RmsNorm`), check `linear_q8_consumer_for` and verify with
+  `INFR_PROF_OPS=1` that fused `-DQ8` activation producers (`silu_mul_fused_q8`,
+  `rmsnorm_q8`, etc.) still fire and `quant_q8` dispatch counts did not
+  increase.
 
 ## Reviewing outside pull requests
 

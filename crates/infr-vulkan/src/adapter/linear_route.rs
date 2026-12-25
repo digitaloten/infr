@@ -74,17 +74,18 @@ impl<'a, 'r, W> LinearCall<'a, 'r, W> {
     }
 }
 
+pub(super) use coopmat_gemm::coopmat_gemm_fused;
 pub(super) use f32_prefill::mrow_tier_of;
 pub(super) use float::{f16_fused_add_native_ok, f16_native_gemv_choice, float_linear};
 pub(super) use mrow::{MrowArm, mrow_arm, untiled_int8_chunk};
-pub(super) use nc_gemm::{dp4a_kq_ok, mmq_wide_ok};
+pub(super) use nc_gemm::{dp4a_kq_ok, mmq_wide_ok, nc_prefill_gemm};
 pub(super) use nc_tier::{NcGemm, NcTier, gemm_route_caps, nc_gemm_choice};
 pub(super) use q8::{
     Q8_TAGS_DECODE, Q8_TAGS_MMQ, Q8_TAGS_VERIFY, Q8Act, alloc_q8_pooled, quant_q8_pooled,
 };
 pub(super) use quantized::{
     Q8Consumer, QuantWeight, decode_linear_uses_q8_memo, decode_linear_uses_q8_memo_for,
-    linear_q8_consumer_for, next_linear_q8_consumer, quant_linear,
+    linear_q8_consumer_for, next_linear_q8_consumer, next_linear_q8_consumer_at, quant_linear,
 };
 pub(super) use recurrent::{DeltaNetRoute, deltanet_route};
 

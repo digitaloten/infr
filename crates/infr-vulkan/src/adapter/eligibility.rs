@@ -111,6 +111,35 @@ pub(super) fn decode_refusal(be_: &VulkanBackend, graph: &Graph) -> Option<Decod
 /// `replay = false`. `None` for a single-token decode the replay lowering serves, which
 /// `execute_static` then lowers the same way when it runs one.
 pub(super) fn graph_decode_refusal(graph: &Graph) -> Option<DecodeRefusal> {
+    let kv_fused = infr_core::fusion::plan_fusions(
+        graph,
+        &infr_core::fusion::FusionCfg {
+            linear_add: None,
+            kv_write: Some(infr_core::fusion::KvWriteMode::Full),
+            add_rms_norm: false,
+            moe_add: false,
+            shared_expert_add: false,
+            rmsnorm_act_quant: false,
+            mla_indexer: infr_core::fusion::MlaIndexerFolds {
+                mla_kv: true,
+                indexer_kv: true,
+                rope_gain: true,
+                indexer_mask: true,
+            },
+        },
+    );
+    graph_decode_refusal_with_kv(graph, &kv_fused.skip)
+}
+
+/// [`graph_decode_refusal`] with the fusion skips already planned (`plan.skip` from
+/// `plan_fusions` with the adapter's `FusionCfg`), so a caller that already planned the graph does
+/// not plan it again. Eligibility only asks whether a `WriteKv` is absorbed: `plan_kv_write` and
+/// the `mla_kv` / `indexer_kv` folds skip one (the other fusion passes skip none), so a full
+/// plan's `skip` gives the same answer.
+pub(super) fn graph_decode_refusal_with_kv(
+    graph: &Graph,
+    kv_skip: &std::collections::HashSet<usize>,
+) -> Option<DecodeRefusal> {
     // Producer opt-out (see `Graph::no_decode_replay`): the replay tape's `_dyn` kernels are only
     // reassociation-equivalent to the static recording, and some consumers (DiffusionGemma's
     // entropy-bound denoise, which chaotically amplifies a 1-ULP KV delta on the prefill frontier
@@ -120,6 +149,11 @@ pub(super) fn graph_decode_refusal(graph: &Graph) -> Option<DecodeRefusal> {
     }
     let mut has_rope = false;
     let mut has_attn = false;
+    // The KV-write fusions the adapter plans: a `WriteKv` whose op index the plan absorbs is
+    // written by its producer's (or a fused chain's) kernel. It covers Rope/QkNormRope →
+    // WriteKv, Llama4's Rope → QkNorm → WriteKv chain, QkNorm → WriteKv (V-side), and the
+    // `mla_kv` / `indexer_kv` folds; those graphs are still refused below by their `Op::Mla`,
+    // `Op::LightningIndexer` or f32 `Rope` ops.
     // Record-once replay drives ALL pos-dependent ops (QkNormRope/WriteKv/Attention) from ONE shared
     // `params` position (a single-token decode: every layer sits at the same absolute position). A
     // graph whose attention ops sit at DIFFERENT positions (e.g. the MTP self-chaining draft, which
@@ -129,23 +163,17 @@ pub(super) fn graph_decode_refusal(graph: &Graph) -> Option<DecodeRefusal> {
     let mut attn_kv_len: Option<u32> = None;
     for (i, op) in graph.ops.iter().enumerate() {
         match op {
-            // An f16 K row reaches an f16 cache under replay only through the kv_write fusion
-            // (`infr_core::fusion`'s `plan_kv_write`: the rope op RIGHT BEFORE the WriteKv writes
-            // the cache itself); a standalone f16→f16 WriteKv has no dyn kernel. llama4 writes its
-            // K that way on both of its layer kinds — L2-normed after the rope, or the raw cast on
-            // a NoPE layer — and so does any other family's NoPE layer (smollm3), so such a graph
-            // stays static.
+            // An f16 K row reaches an f16 cache under replay only through a fused write (the
+            // kv_write pass — Rope/QkNormRope, the Llama4 Rope → QkNorm chain — or the MLA /
+            // indexer key folds); a standalone f16→f16 WriteKv has no dyn kernel. A NoPE layer
+            // (llama4's or smollm3's, `Config::is_nope_layer`) writes its raw K through an
+            // `Op::Copy` cast with no rope at all, so its WriteKv is not absorbed and such a
+            // graph stays static.
             Op::WriteKv { src, cache, .. }
                 if matches!(graph.desc(*src).dtype, infr_core::DType::F16)
                     && matches!(graph.desc(*cache).dtype, infr_core::DType::F16) =>
             {
-                let fused = i.checked_sub(1).is_some_and(|j| {
-                    matches!(&graph.ops[j],
-                        Op::Rope { dst, .. } | Op::QkNormRope { dst, .. }
-                            if dst == src
-                                && matches!(graph.tensors[src.0 as usize].kind, TensorKind::Internal))
-                });
-                if !fused {
+                if !kv_skip.contains(&i) {
                     return Some(DecodeRefusal::StandaloneF16WriteKv { op: i });
                 }
             }

@@ -8,7 +8,7 @@ use infr_core::emulate::order::{Int8Order, Lanes, ReduceOrder, Term};
 
 /// Whether `matmul_native_off` takes the wide BN=256 warp tile instead of narrow BN=128,
 /// governed by `gemm_warp.wide_min_grid` (default 128).
-pub(super) fn gemm_warp_use_wide_off(t: &crate::tuning::Tuning, m: usize, n: usize) -> bool {
+pub fn gemm_warp_use_wide_off(t: &crate::tuning::Tuning, m: usize, n: usize) -> bool {
     let wide_grid = m.div_ceil(64) * (n / 256).max(1);
     n.is_multiple_of(256) && wide_grid >= t.gemm_warp_wide_min_grid
 }
@@ -198,8 +198,8 @@ impl MmvO4 {
 /// (`mmv_o4`, `mmv_m4`; see [`mmv_o4`]), with or without the fused residual:
 /// `(kernel name, SPIR-V, outputs per workgroup)`. `None` when no
 /// such build exists, so a tier gate that asks this before choosing the kernel can never pick a
-/// variant the recorder would then fail to find — the variant tables are sparse (the residual
-/// builds exist only at `m4`, none at all for some dtypes, and rows past 8 have no residual twin).
+/// variant the recorder would then fail to find — the variant tables are sparse (a residual twin
+/// covers every layout and row tier, but only for the dtypes with builds of their own).
 pub fn mmv_mrow_variant(
     vk: &infr_core::config::VulkanCfg,
     dtype: infr_core::DType,
@@ -209,15 +209,12 @@ pub fn mmv_mrow_variant(
     o4: MmvO4,
 ) -> Option<(&'static str, &'static [u32], u32)> {
     if rows > MMV_MROW_ROWS {
-        if res {
-            return None;
-        }
         if o4.q4k_packed_meta
-            && let Some((n, s)) = crate::kernels::native_mmv_mrow_m16_packed_meta_spv(dtype)
+            && let Some((n, s)) = crate::kernels::native_mmv_mrow_m16_packed_meta_spv(dtype, res)
         {
             return Some((n, s, 2));
         }
-        return crate::kernels::native_mmv_mrow_m16_spv(dtype).map(|(n, s)| (n, s, 2));
+        return crate::kernels::native_mmv_mrow_m16_spv(dtype, res).map(|(n, s)| (n, s, 2));
     }
     let packed_meta = o4.q4k_packed_meta;
     let o4 = mmv_o4(vk, in_f, o4);

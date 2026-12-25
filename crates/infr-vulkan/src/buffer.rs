@@ -73,6 +73,18 @@ pub struct Extent {
     pub(crate) size: usize,
 }
 
+impl Extent {
+    /// Whether two logical byte ranges share any byte on the device: the same `vk::Buffer`
+    /// handle and intersecting `[sub_offset, sub_offset + size)` ranges.
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        self.size != 0
+            && other.size != 0
+            && self.handle == other.handle
+            && self.sub_offset < other.sub_offset.saturating_add(other.size)
+            && other.sub_offset < self.sub_offset.saturating_add(self.size)
+    }
+}
+
 /// Whether `bytes` may be copied from `src_offset` in `src` to `dst_offset` in `dst`: each range
 /// inside its buffer (see [`check_extent`]), and the two apart, which `vkCmdCopyBuffer` requires.
 pub fn check_copy_ranges(
@@ -162,7 +174,7 @@ pub enum Backing {
     /// memory when its type is [`host_mappable`]. The pointer is read once, at allocation, from the
     /// pool's mapping of the allocation's whole block. A block is unmapped only when it is
     /// destroyed, which happens only after its last allocation is freed, and this buffer owns its
-    /// allocation until `drop` frees it (or a recycler holds it with this pointer), so the pointer
+    /// allocation until `drop` frees it, so the pointer
     /// is valid exactly as long as the buffer, and nothing needs the pool's lock to read it.
     Pooled(ManuallyDrop<Allocation>, Option<*mut u8>),
     /// A dedicated block of the pool's heap in a memory type the backend chose itself
@@ -353,6 +365,12 @@ impl VkBuffer {
         }
     }
 
+    /// Whether this buffer's logical byte range shares any byte with `other`'s on the device:
+    /// the same `vk::Buffer` handle and intersecting `[sub_offset, sub_offset + size)` ranges.
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        self.extent().overlaps(&other.extent())
+    }
+
     /// This buffer as one side of a device copy.
     pub(crate) fn extent(&self) -> Extent {
         Extent {
@@ -490,20 +508,6 @@ impl Drop for VkBuffer {
         if self.shared.poisoned() {
             return;
         }
-        // An `Activations` buffer in a shared block may be kept for the next forward instead (see
-        // `recycle.rs`); then its buffer object and allocation are the cache's, not freed here.
-        if self.act_bytes > 0
-            && self.location == Location::GpuOnly
-            && let Backing::Pooled(alloc, mapped) = &mut self.backing
-            && !alloc.is_dedicated()
-        {
-            // SAFETY: taken once, and this returns without touching `backing` again, as
-            // the `Pooled` arm below takes it once as well.
-            let alloc = unsafe { ManuallyDrop::take(alloc) };
-            let held = recycle::HeldBuf::new(self.buffer, alloc, *mapped, self.mem_size);
-            self.shared.hold_activations(self.size, held);
-            return;
-        }
         // SAFETY: the backend is not poisoned, and each handle here is this buffer's own (a
         // `BdaSub`'s is skipped), taken once. That the GPU is done with them rests on every submit
         // being waited before the buffers it names are dropped: forwards and one-shots wait in the
@@ -631,6 +635,23 @@ pub fn host_mappable(flags: vk::MemoryPropertyFlags) -> bool {
     flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
 }
 
+/// Whether two bound buffers may share device bytes: the same object passed twice, two
+/// `VkBuffer` logical ranges that overlap, or a wrapper whose extent cannot be range-checked
+/// (treated conservatively as aliasing). Used to keep a sharded in-place launch off the aliased
+/// inputs it would race with.
+pub fn buffers_overlap(a: &dyn Buffer, b: &dyn Buffer) -> bool {
+    if crate::pager::buffer_identity(a) == crate::pager::buffer_identity(b) {
+        return true;
+    }
+    match (
+        a.as_any().downcast_ref::<VkBuffer>(),
+        b.as_any().downcast_ref::<VkBuffer>(),
+    ) {
+        (Some(va), Some(vb)) => va.overlaps(vb),
+        _ => true,
+    }
+}
+
 /// Whether `buf` is a Vulkan buffer the host reads through a mapping of device-local memory:
 /// `Some(true)` there, `Some(false)` for any other buffer this backend allocated, `None` for one
 /// it did not. Read from the memory type the buffer was actually placed in, so it holds whatever
@@ -698,5 +719,61 @@ mod transfer_tests {
         assert!(!ok(a, 0, a, 28, 32), "overlapping");
         // Two tensors of one shared block do not overlap.
         assert!(ok(extent(3, 0, 16), 0, extent(3, 256, 16), 0, 16));
+    }
+
+    struct DummyBuffer([u8; 1]);
+
+    impl Buffer for DummyBuffer {
+        fn len_bytes(&self) -> usize {
+            self.0.len()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn extent_overlap_is_same_handle_and_intersecting_ranges() {
+        // `VkBuffer::overlaps` delegates to `Extent::overlaps` through `extent()`, so this covers
+        // the same-object, overlapping-range and disjoint-range cases.
+        assert!(extent(1, 0, 64).overlaps(&extent(1, 0, 64)), "same object");
+        assert!(
+            extent(1, 0, 64).overlaps(&extent(1, 32, 64)),
+            "overlapping sub-ranges"
+        );
+        assert!(
+            !extent(1, 0, 32).overlaps(&extent(1, 32, 32)),
+            "touching ranges are disjoint"
+        );
+        assert!(
+            !extent(1, 0, 32).overlaps(&extent(1, 48, 32)),
+            "disjoint sub-ranges"
+        );
+        assert!(
+            !extent(1, 0, 32).overlaps(&extent(2, 0, 32)),
+            "different handles"
+        );
+        assert!(
+            !extent(1, 0, 0).overlaps(&extent(1, 0, 32)),
+            "an empty range overlaps nothing"
+        );
+        assert!(
+            !extent(1, 32, 0).overlaps(&extent(1, 0, 64)),
+            "an interior empty range overlaps nothing"
+        );
+        assert!(
+            !extent(1, 0, 64).overlaps(&extent(1, 32, 0)),
+            "an interior empty range on the other side overlaps nothing"
+        );
+    }
+
+    #[test]
+    fn buffers_overlap_treats_same_object_and_non_vk_buffers_as_aliasing() {
+        let (a, b) = (DummyBuffer([0]), DummyBuffer([0]));
+        assert!(buffers_overlap(&a, &a), "the same buffer object aliases");
+        assert!(
+            buffers_overlap(&a, &b),
+            "non-VkBuffer wrappers cannot be range-checked and are treated as aliasing"
+        );
     }
 }

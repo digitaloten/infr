@@ -56,6 +56,7 @@ mod matmul_cm;
 mod matmul_experts;
 mod matmul_fma;
 mod matmul_mmq;
+mod mla_indexer;
 mod moe;
 mod norm;
 mod op_tap;
@@ -84,10 +85,10 @@ pub use binding::STORAGE_OFFSET_ALIGN;
 #[cfg(test)]
 pub use checks::ATTN_SPLIT_MAX_HD;
 pub use checks::{
-    ATTN_FLASH_MAX_HD, ATTN_KV_MAX_HD, ATTN_MAX_CHUNKS, ATTN_MROWS_CHUNK, ATTN_MROWS_MAX_HD,
-    ATTN_PARTIAL_MAX_CHUNK, DN_MAX_KD, F32_MO_MAX_TPO_LOG2, GEMV_MROW_M16_ROWS, GEMV_MROW_ROWS,
-    MLA_MAX_KEY_LEN, MLA_MAX_KV_LORA_RANK, MMV_MROW_M4_ROWS, MMV_MROW_M16_ROWS, MMV_MROW_ROWS,
-    QK_NORM_ROPE_MAX_HD, SAMPLE_KMAX, fma_wide_grid_x, kq_fma_grid_x, row_chunks,
+    ATTN_FLASH_HD256_MAX_HD, ATTN_FLASH_MAX_HD, ATTN_KV_MAX_HD, ATTN_MAX_CHUNKS, ATTN_MROWS_CHUNK,
+    ATTN_MROWS_MAX_HD, ATTN_PARTIAL_MAX_CHUNK, DN_MAX_KD, F32_MO_MAX_TPO_LOG2, GEMV_MROW_M16_ROWS,
+    GEMV_MROW_ROWS, MLA_MAX_KEY_LEN, MLA_MAX_KV_LORA_RANK, MMV_MROW_M4_ROWS, MMV_MROW_M16_ROWS,
+    MMV_MROW_ROWS, QK_NORM_ROPE_MAX_HD, SAMPLE_KMAX, fma_wide_grid_x, kq_fma_grid_x, row_chunks,
 };
 use checks::{
     ExpertSlots, assert_mrow_rows, assert_residual_rows, assert_shared_limit, assert_split_limits,
@@ -104,25 +105,27 @@ use stamps::intern_label;
 
 #[cfg(test)]
 use choose::gemm_proj_warp;
+pub use choose::gemm_warp_use_wide_off;
 #[cfg(test)]
 pub use choose::mmv_mrow_order;
 pub use choose::{
     MmvO4, kq_fma_gemv_rows, mmv_mrow_declared, mmv_mrow_fuseq_variant, mmv_mrow_variant,
 };
 use choose::{
-    f32_mo_tpo_log2, gemm_proj_kernel, gemm_warp_tile_choice, gemm_warp_use_wide_off, kq_warp_math,
-    native_id_sg_choice, native_rm_choice, native_sg_choice,
+    f32_mo_tpo_log2, gemm_proj_kernel, gemm_warp_tile_choice, kq_warp_math, native_id_sg_choice,
+    native_rm_choice, native_sg_choice,
 };
 pub use choose_expert::moe_mmq_hi_ok;
 use choose_expert::{moe_mmq_desc, moe_mmq_tile_choice};
+pub use choose_prefill::{
+    FLASH_HD256_BM, flash_bm_checked, flash_fold_plan, flash_hd256_tile_shared_bytes,
+    flash_min_shared_bytes, flash_own_tile_shared_bytes, flash_reg_br, flash_tile_fits,
+    flash_tile_shared_bytes, flash_warp_on, resolve_flash_stage,
+};
 #[cfg(test)]
 pub use choose_prefill::{
     flash_bm, flash_fold_tile_shared_bytes, flash_kernel_name, flash_reg_tile_shared_bytes,
     flash_routed_build,
-};
-pub use choose_prefill::{
-    flash_bm_checked, flash_fold_plan, flash_min_shared_bytes, flash_own_tile_shared_bytes,
-    flash_reg_br, flash_tile_fits, flash_tile_shared_bytes, flash_warp_on, resolve_flash_stage,
 };
 use choose_prefill::{flash_kernel, nonfa_pv_warp, nonfa_qk_warp};
 
@@ -166,6 +169,10 @@ pub const MOE_EXPERT_BN: usize = infr_core::tensor::MOE_EXPERT_GEMM_TILE_N;
 
 /// The chunk `hadamard.comp`'s narrow build (`HAD_S`) holds: the widest block it serves.
 pub const HADAMARD_NARROW_BLOCK: usize = 128;
+/// The block `hadamard_s512` / `hadamard_s512_q8` build serves (one block per workgroup).
+pub const HADAMARD_S512_BLOCK: usize = 512;
+/// The block `hadamard_s1024` / `hadamard_s1024_q8` build serves (one block per workgroup).
+pub const HADAMARD_S1024_BLOCK: usize = 1024;
 /// Ceiling on `n_expert` for the GPU MoE top-k router. It is the host's copy of `moe_topk.comp`'s
 /// `ssel_adj` capacity, which that shader sizes from its own chunked-scan headroom; the selection
 /// scan indexes every expert unconditionally, so a model above this would write and read past the
@@ -201,6 +208,11 @@ pub const SPLITK_REDUCE_WG: usize = 64;
 /// Threads per `moe_ep_band_remap.comp` workgroup, one per packed (token, slot) assignment.
 /// MIRRORS the shader's `local_size_x`; `moe_ep_band_remap_wg_matches_shader` fails on a drift.
 pub const MOE_EP_BAND_REMAP_WG: usize = 64;
+
+/// Threads per `moe_paged_hit.comp` workgroup, the lanes that check the routed expert ids.
+/// MIRRORS the shader's `local_size_x`; `moe_paged_hit_consts_match_host` fails on a drift.
+#[cfg(test)]
+pub const MOE_PAGED_HIT_WG: usize = 64;
 
 /// 32-element blocks `quant_q8.comp` quantizes per workgroup, one subgroup each. MIRRORS the
 /// shader's `QUANT_Q8_BLOCKS_PER_WG`; `quant_q8_blocks_per_wg_matches_shader` fails on a drift.

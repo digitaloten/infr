@@ -462,6 +462,7 @@ fn norm_cases() -> Vec<Case> {
         rows: rows as u32,
         dim: dim as u32,
         eps: 1e-5,
+        scale: 1.0,
     }));
 
     let mut c = Case::new("LayerNorm");
@@ -559,6 +560,8 @@ fn rope_cases() -> Vec<Case> {
             x_stride: 0,
             neox,
             backward,
+            x_off: 0,
+            bias: None,
         }));
     }
     let mut c = Case::new("QkNormRope");
@@ -579,6 +582,8 @@ fn rope_cases() -> Vec<Case> {
         eps: 1e-6,
         freq_factors: None,
         x_stride: 0,
+        x_off: 0,
+        x_head_stride: 0,
     }));
     v
 }
@@ -669,6 +674,9 @@ fn kv_format_cases() -> Vec<Case> {
                 rows: rows as u32,
                 row_stride: w,
                 pos: 0,
+                src_off: 0,
+                src_stride: 0,
+                bias: None,
             })
             .push(Op::WriteKv {
                 src: vs,
@@ -676,6 +684,9 @@ fn kv_format_cases() -> Vec<Case> {
                 rows: rows as u32,
                 row_stride: w,
                 pos: 0,
+                src_off: 0,
+                src_stride: 0,
+                bias: None,
             });
         v.push(c.push(Op::Attention {
             q,
@@ -924,6 +935,9 @@ fn attention_cases() -> Vec<Case> {
             rows: rows as u32,
             row_stride: w as u32,
             pos: pos as u32,
+            src_off: 0,
+            src_stride: 0,
+            bias: None,
         }));
     }
 
@@ -1218,6 +1232,26 @@ fn elementwise_cases() -> Vec<Case> {
             .push(op(t, dst, false)),
     );
 
+    // The permuted transform (`Op::HadamardPerm`): destination head `k * rep + r` reads source
+    // head `r * nk + k`, over three rows of four heads of 4 elements.
+    let mut c = Case::new("HadamardPerm");
+    let (hn, block, hd, nk, rep) = (32usize, 8u32, 4u32, 2u32, 4u32);
+    let x = c.input_f32(vec![rows, hn], 148);
+    let signs = c.weight_f32(vec![hn], 149);
+    let dst = c.output(vec![rows, hn], DType::F32);
+    v.push(c.push(Op::HadamardPerm {
+        x,
+        signs,
+        dst,
+        rows: rows as u32,
+        n: hn as u32,
+        block,
+        inverse: false,
+        hd,
+        nk,
+        rep,
+    }));
+
     let mut c = Case::new("HeadGate MoeSharedExpertAdd");
     let x = c.input_f32(vec![rows, 4 * 16], 77);
     let gate = c.input_f32(vec![rows, 4], 78);
@@ -1236,7 +1270,7 @@ fn elementwise_cases() -> Vec<Case> {
     v.push(c.push(Op::MoeSharedExpertAdd {
         moe,
         shexp: t,
-        gate: sgate,
+        gate: Some(sgate),
         dst,
         rows: rows as u32,
         n: 64,
@@ -1632,6 +1666,7 @@ fn op_name(op: &Op) -> &'static str {
         Op::Scale { .. } => "Scale",
         Op::MulVec { .. } => "MulVec",
         Op::Hadamard { .. } => "Hadamard",
+        Op::HadamardPerm { .. } => "HadamardPerm",
         Op::AttnTemp { .. } => "AttnTemp",
         Op::Softcap { .. } => "Softcap",
         Op::Argmax { .. } => "Argmax",
@@ -1656,7 +1691,7 @@ fn op_name(op: &Op) -> &'static str {
 
 /// The number of `Op` variants [`op_name`] names (keep in step with it: a variant named there
 /// but not counted here fails [`every_op_variant_has_a_case`]).
-const OP_VARIANTS: usize = 45;
+const OP_VARIANTS: usize = 46;
 
 #[test]
 fn every_op_variant_has_a_case() {
@@ -1832,6 +1867,7 @@ const EXPECTED: &[(&str, u64)] = &[
     ("GatedActFused Silu clamp Some(1.5)", 0x50676ff33695f14a),
     ("Add AddBias Scale MulVec Softcap", 0xdf94bc9ec1d50176),
     ("Hadamard", 0x01df3643d8cd9a5c),
+    ("HadamardPerm", 0x94237cbdb73a229d),
     ("HeadGate MoeSharedExpertAdd", 0xe7739c400283a04b),
     ("AttnTemp", 0x0f5b92be7fb74f97),
     ("Argmax ArgmaxProb Sample", 0xd1d986129922ec54),

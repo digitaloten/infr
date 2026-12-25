@@ -506,32 +506,55 @@ mod tests {
             );
             assert_eq!(
                 kernels::native_mmv_mrow_m16_kernel_name(d),
-                kernels::native_mmv_mrow_m16_spv(d).map(|(n, _)| n),
+                kernels::native_mmv_mrow_m16_spv(d, false).map(|(n, _)| n),
                 "native_mmv_mrow_m16 gate vs spv disagree for {d:?}"
             );
             assert_eq!(
                 kernels::native_mrow_kernel_name(d),
-                kernels::native_mrow_spv(d).map(|(n, _)| n),
+                kernels::native_mrow_spv(d, false).map(|(n, _)| n),
                 "native_mrow gate vs spv disagree for {d:?}"
             );
             assert_eq!(
                 kernels::native_gemm_fma_kernel_name(d),
-                kernels::native_gemm_fma_spv(d).map(|(n, _)| n),
+                kernels::native_gemm_fma_spv(d, false).map(|(n, _)| n),
                 "native_gemm_fma gate vs spv disagree for {d:?}"
             );
             for bn in kernels::FMA_WIDE_BN {
                 assert_eq!(
                     kernels::native_gemm_fma_kernel_name(d).is_some(),
-                    kernels::native_gemm_fma_wide_spv(d, bn).is_some(),
+                    kernels::native_gemm_fma_wide_spv(d, bn, false).is_some(),
                     "native_gemm_fma_wide gate vs spv availability disagree for {d:?} bn={bn}"
                 );
             }
-            // The non-coopmat mmq tier gates on `moe_mmq_ok` and loads this table.
-            assert_eq!(
-                infr_core::tensor::moe_mmq_ok(d),
-                kernels::native_gemm_mmq_dense_spv(d).is_some(),
+            // The non-coopmat mmq tier takes `moe_mmq_ok` or any dense build in this table
+            // (Q1_0/PQ1_0/TQ1_0/PTQ1_0 have dense builds without MoE mmq). A MoE-gated dtype
+            // must have a dense build, and the Q1 formats must all have dense and i8cm builds.
+            let dense_mmq = kernels::native_gemm_mmq_dense_spv(d, false).is_some();
+            assert!(
+                !infr_core::tensor::moe_mmq_ok(d) || dense_mmq,
                 "nc_mmq gate vs native_gemm_mmq_dense_spv availability disagree for {d:?}"
             );
+            if matches!(
+                d,
+                infr_core::DType::Q1_0
+                    | infr_core::DType::Pq1_0
+                    | infr_core::DType::Tq1_0
+                    | infr_core::DType::Ptq1_0
+            ) {
+                assert!(dense_mmq, "Q1 format {d:?} must have a dense mmq build");
+                for tile in [crate::kernels::I8cmTile::L, crate::kernels::I8cmTile::M] {
+                    for layout in [
+                        crate::caps::I8cmLayout::Rdna3Interleaved,
+                        crate::caps::I8cmLayout::Gfx12Blocked,
+                    ] {
+                        assert!(
+                            kernels::native_gemm_i8cm_kq_spv(d, tile, layout).is_some(),
+                            "Q1 format {d:?} must have an i8cm build (tile={tile:?}, \
+                             layout={layout:?})"
+                        );
+                    }
+                }
+            }
             // The non-coopmat tier gates the fp32 K-quant GEMM on the dtype alone, then loads a
             // build at whichever tile width it planned.
             for bn in kernels::KQ_FMA_BN {

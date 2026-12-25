@@ -215,6 +215,9 @@ pub struct CpuBackend {
     gated_rmsnorm: bool,
     /// The last refusal an emulated run made ([`Self::emulation_refusal`]).
     emulation_refusal: Mutex<Option<String>>,
+    /// Whether any weight buffer this backend made is host-paged (set by [`Self::paged_weight`]
+    /// and [`Self::paged_experts_weight`]); `pin_op_weights` skips its per-op scan while unset.
+    paged_weights: std::sync::atomic::AtomicBool,
     /// The phase [`Backend::op_phase`] last set, which the emulation's table is keyed by:
     /// `false` prefill, `true` decode.
     decode_phase: std::sync::atomic::AtomicBool,
@@ -300,6 +303,7 @@ impl CpuBackend {
             combined_gu: false,
             gated_rmsnorm: false,
             emulation_refusal: Mutex::default(),
+            paged_weights: std::sync::atomic::AtomicBool::new(false),
             decode_phase: std::sync::atomic::AtomicBool::new(false),
             emulated_forwards: Mutex::default(),
             #[cfg(test)]
@@ -556,6 +560,14 @@ fn copy_error(what: &str) -> infr_core::error::Error {
 
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl Backend for CpuBackend {
+    fn attn_strided(&self) -> bool {
+        true
+    }
+
+    fn rope_kv_bias(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "cpu"
     }

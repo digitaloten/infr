@@ -11,6 +11,8 @@ use infr_core::tensor::TensorDesc;
 mod act_arena;
 #[path = "adapter_tests/attn_choice.rs"]
 mod attn_choice;
+#[path = "adapter_tests/fusion.rs"]
+mod fusion;
 #[path = "adapter_tests/gemm_choice.rs"]
 mod gemm_choice;
 #[path = "adapter_tests/gemm_dispatch.rs"]
@@ -19,12 +21,18 @@ mod gemm_dispatch;
 mod gemv_choice;
 #[path = "adapter_tests/host_parity.rs"]
 mod host_parity;
+#[path = "adapter_tests/kv_write_fusion.rs"]
+mod kv_write_fusion;
 #[path = "adapter_tests/linear_route.rs"]
 mod linear_route;
 #[path = "adapter_tests/moe.rs"]
 mod moe;
+#[path = "adapter_tests/moe_paged_ab.rs"]
+mod moe_paged_ab;
 #[path = "adapter_tests/moe_paged_ep.rs"]
 mod moe_paged_ep;
+#[path = "adapter_tests/moe_paged_handoff.rs"]
+mod moe_paged_handoff;
 #[path = "adapter_tests/op_tap.rs"]
 mod op_tap;
 #[path = "adapter_tests/quant_blocks.rs"]
