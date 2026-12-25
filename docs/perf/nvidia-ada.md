@@ -7,8 +7,8 @@ file, no kernel flags, no tuning of any kind.
 
 **This is the measurements, not the first analysis.**
 [`vulkan-review.md`](vulkan-review.md) already reviewed the NVIDIA path by
-reading the code, and closed with five items marked *"needs measurement (cannot
-settle without profiling)"*. Two of them are about this hardware: the flash
+reading the code, and closed with five items marked _"needs measurement (cannot
+settle without profiling)"_. Two of them are about this hardware: the flash
 bm=32 tile share (its finding #3) and NVIDIA inheriting AMD's decode int8 dtype
 set (its finding #2). The follow-up pass sketched at the end is scoped to answer
 the first one on its own stated terms.
@@ -43,7 +43,7 @@ SDK (`shaderc v2026.3`) compiles all three clean and builds the tree.
 
 **Not tested:** Ubuntu 24.04's own `glslc` package. `apt-cache policy` gives its
 candidate as `2023.8-1build1`, i.e. the same shaderc series as the LunarG build
-that failed, so it is *likely* to fail identically — but it was never installed
+that failed, so it is _likely_ to fail identically — but it was never installed
 and that is an inference, not a measurement.
 
 ## Results
@@ -57,20 +57,20 @@ enough to explain a ~2.7× gap, but each bounds how tightly an individual row
 should be read:**
 
 1. **`infr compare` was not used**, though it exists for exactly this job. It
-   shells out to a *system* `llama-bench`, and this box had none — the only
+   shells out to a _system_ `llama-bench`, and this box had none — the only
    llama.cpp available was an upstream container image. The matched
    `-p/-n/-d/-r` flags were therefore driven by hand against the containerised
    `llama-bench`, which is flag-for-flag equivalent but bypasses `compare`'s own
    bookkeeping.
-2. **No cooldown between runs.** `playbook.md` rule 6 requires *"60s+ between
-   back-to-back"* manual bench runs against thermal drift it puts at 2–8%. This
+2. **No cooldown between runs.** `playbook.md` rule 6 requires _"60s+ between
+   back-to-back"_ manual bench runs against thermal drift it puts at 2–8%. This
    session ran engines back-to-back with no sleep. The measured gap is ~2.7×
    (206.4 vs 559.20 t/s at pp2048), far past that band, so the headline
    survives — but individual rows carry an unquantified thermal term, and the
-   1.09× CUDA-vs-Vulkan margin in observation 3 is *within* it.
+   1.09× CUDA-vs-Vulkan margin in observation 3 is _within_ it.
 3. **Flash attention was left at each engine's default and never pinned.** Both
    llama.cpp builds used here report `-fa, --flash-attn <on|off|auto> (default:
-   auto)`, so the reference rows ran with FA *auto-selected*, not disabled — and
+auto)`, so the reference rows ran with FA _auto-selected_, not disabled — and
    `infr compare` passes `-fa auto` to `llama-bench` for the same reason
    (`crates/infr-cli/src/main.rs:3212`), so the defaults agree. What is **not**
    recorded is what `auto` resolved to on this card; `llama-bench` only prints
@@ -157,8 +157,8 @@ hypothesis with a named test; none has been measured yet.
 `crates/infr-llama/src/seam/mod.rs:799-846`: the default prefill chunk is 1024
 rows, and a dense placement sweep walks a shrink ladder `512 → 256 → 128` when
 the chunk's activation reserve is what tips the model out of VRAM residency. The
-ladder's own doc comment states the floor's cost: *"128 is the floor: below it
-the per-dispatch launch overhead dominates prefill entirely."*
+ladder's own doc comment states the floor's cost: _"128 is the floor: below it
+the per-dispatch launch overhead dominates prefill entirely."_
 
 15.65 GiB of weights on a 20 GiB card is exactly that squeeze, and pp8192
 reported `ubatch 128` — the floor — while pp2048 settled at 512. The trade the
@@ -174,8 +174,8 @@ whether placement stayed resident or flipped to streaming.
 `playbook.md:588-603` records coopmat2 (`VK_NV_cooperative_matrix2`) as a
 measured dead end — **0.964× at 4096 wg, i.e. slower** — and explicitly scopes
 that measurement: it was taken on RDNA4 behind
-`radv_cooperative_matrix2_nv=true`, with a standing note to *"re-run it if a
-future Mesa stabilizes/optimizes coopmat2"*. `coopmat2_test.rs:59-76` documents
+`radv_cooperative_matrix2_nv=true`, with a standing note to _"re-run it if a
+future Mesa stabilizes/optimizes coopmat2"_. `coopmat2_test.rs:59-76` documents
 the same gating.
 
 On Ada, coopmat2 is a native driver path rather than a Mesa emulation, and
@@ -221,11 +221,11 @@ weight-loading or KV-layout problem.
 ⚠ **This does not establish that decode is depth-independent, and there is a
 specific reason to doubt it.** `results.md:500-505` records infr's AMD decode
 falling to **0.65× at d32768**, with `attn_partial` at **59% of decode GPU
-time**, and says outright that the published d4096-topped table *"flatters us at
-exactly the shape a long-lived agent session actually reaches."* The mechanism
+time**, and says outright that the published d4096-topped table _"flatters us at
+exactly the shape a long-lived agent session actually reaches."_ The mechanism
 behind that decay is attention cost growing with KV length — the same kernel
 family observation 5 says NVIDIA runs at half tile size. If depth compounds with
-the tile handicap, this card would be *worse* than AMD at depth, not flat. d8192
+the tile handicap, this card would be _worse_ than AMD at depth, not flat. d8192
 is nowhere near where AMD's decay showed up.
 
 **Why it was not measured further:** at 15.65 GiB resident there is only room
@@ -253,10 +253,10 @@ rows take BM=32 on every device including RADV, deliberately
 every flash dispatch.
 
 That review could not say whether it costs anything, and set an explicit
-decision rule (`vulkan-review.md:167-170`, verbatim): *"Profile pp512 attention
+decision rule (`vulkan-review.md:167-170`, verbatim): _"Profile pp512 attention
 time on an NVIDIA GPU with `INFR_PROF_OPS=1`. If attention is <20% of prefill
 wall time, the tile gap is not the lever. If it's >40% and the bm=32 WG count
-visibly underfills the SM array, a register-O redesign becomes worth scoping."*
+visibly underfills the SM array, a register-O redesign becomes worth scoping."_
 Note it names **pp512** specifically. An RTX 4000 SFF Ada is a far smaller part
 than the RTX 4090 the review reasoned about, so it tests the small-GPU end of
 that argument.
@@ -264,7 +264,7 @@ that argument.
 ⚠ **The underfill half of that rule cannot be evaluated with what infr and the
 usual tools report.** infr's `compute_units` is populated only from
 `VK_AMD_shader_core_properties` (`crates/infr-vulkan/src/lib.rs:2093`) and is
-therefore `0` on any NVIDIA card; `nvidia-smi -q` reports SM *clocks* but no SM
+therefore `0` on any NVIDIA card; `nvidia-smi -q` reports SM _clocks_ but no SM
 count; and `vulkaninfo` does not dump `VK_NV_shader_sm_builtins`, the struct
 that would carry it. Obtaining the number means writing a probe. Until then the
 attention-share half is measurable and the underfill half is not — a `>40%`
@@ -283,14 +283,14 @@ refuses a shape `llama-bench` runs without comment.
 
 ### 7. The submit splitter fired on one row and not the other
 
-The splitter's cap is derived from the *previous* forward's measured
+The splitter's cap is derived from the _previous_ forward's measured
 `elapsed_ns / dispatches` (`crates/infr-core/src/backend.rs:288-297`), so it is
 not an independent knob — chunk height feeds it. The two prefill rows landed in
 different regimes: pp2048 (ubatch 512) reports `submit split/166`, pp8192
 (ubatch 128) reports `submit unlimited`.
 
 ⚠ **The available evidence argues against this being the main driver.** The row
-that *was* split has the **better** ratio (0.37× at pp2048) and the unsplit row
+that _was_ split has the **better** ratio (0.37× at pp2048) and the unsplit row
 the worse (0.34× at pp8192) — the opposite of "splitting is what hurts infr".
 That is n=2 with chunk height confounded into it, so it is weak either way, and
 it is why any follow-up sweep must hold the splitter fixed
@@ -375,7 +375,7 @@ not obtained, the verdict is **not established** — never a pass by default.
 
 Deliberately out of scope for that pass: no kernel edits, no coopmat2 bindings,
 and **no change to `DENSE_UBATCH_LADDER` or any default** — a large ubatch win
-is a *finding*, not a patch, since the ladder exists for RDNA residency reasons
+is a _finding_, not a patch, since the ladder exists for RDNA residency reasons
 that have not been re-measured and infr's tuning to date is AMD-derived.
 
 Two NVIDIA-relevant items from `vulkan-review.md` stay open, recorded here so
@@ -383,7 +383,7 @@ they are not mistaken for settled:
 
 - **Finding #2 / needs-measurement #3** — NVIDIA inherits AMD's decode int8
   dtype set (`{Q4K, Q6K, Q2K, Q4_0, Q5_0, Q5_1, IQ4_NL}`) unmeasured. The pass
-  above measures decode *attribution*, not dtype-set alternatives. It is cheap
+  above measures decode _attribution_, not dtype-set alternatives. It is cheap
   to test later (`INFR_MMV_MW=1` A/B) and is the obvious next candidate if
   decode rather than prefill becomes the target.
 - **Finding #5** — `with_padded_dst`'s per-forward temp allocation is

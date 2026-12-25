@@ -12,9 +12,9 @@
 //! to blame, and one dispatch reads one whole column — `out_f` different rows at once.
 //!
 //! Run: `cargo test -p infr-vulkan --test weight_dequant_parity -- --ignored --nocapture`
+use infr_core::DType;
 use infr_core::backend::{Backend, BufferUsage};
 use infr_core::loader::{TensorInfo, WeightSource};
-use infr_core::DType;
 use infr_gguf::Gguf;
 use infr_vulkan::VulkanBackend;
 use std::path::PathBuf;
@@ -24,29 +24,19 @@ use std::path::PathBuf;
 /// structure; this is the chunk the rows are batched into.
 const COLS_PER_DISPATCH: usize = 128;
 
-/// Locate a GGUF in the HF cache the way `infr-llama`'s model-gated tests do.
-fn find_gguf(repo: &str, file: &str) -> Option<PathBuf> {
-    let hub = std::env::var("HOME").ok()? + "/.cache/huggingface/hub";
-    let base = format!("{hub}/models--{repo}/snapshots");
-    std::fs::read_dir(&base).ok()?.find_map(|e| {
-        let f = e.ok()?.path().join(file);
-        f.exists().then_some(f)
-    })
-}
+/// The model as a skip or failure line names it: the variable to set and how to make the file.
+const DEEPSEEK_V2_LITE: &str = "DeepSeek-V2-Lite-Chat (set INFR_TEST_DEEPSEEK2 to a Q4_K_M GGUF \
+    made with llama.cpp's convert_hf_to_gguf.py and llama-quantize from the safetensors of \
+    deepseek-ai/DeepSeek-V2-Lite-Chat)";
 
 fn deepseek_v2_lite() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("INFR_TEST_DEEPSEEK2") {
-        return Some(PathBuf::from(p));
-    }
-    find_gguf(
-        "JenniSD--DeepSeek-V2-Lite-Chat-Q4_K_M-GGUF",
-        "deepseek-v2-lite-chat-q4_k_m.gguf",
-    )
+    std::env::var_os("INFR_TEST_DEEPSEEK2").map(PathBuf::from)
 }
 
-/// Open the model, or `None` when the GGUF is not in the cache (every test here self-skips).
+/// Open the model, or `None` with a printed `skip:` line when `INFR_TEST_DEEPSEEK2` is unset
+/// (every test here self-skips).
 fn open_model() -> Option<Gguf> {
-    let path = deepseek_v2_lite()?;
+    let path = infr_testkit::required_model(deepseek_v2_lite(), DEEPSEEK_V2_LITE)?;
     Some(Gguf::open(&path).expect("open gguf"))
 }
 
@@ -176,14 +166,13 @@ impl Diff {
 }
 
 #[test]
-#[ignore = "requires a Vulkan GPU and the DeepSeek-V2-Lite GGUF in the HF cache"]
+#[ignore = "requires a Vulkan GPU and INFR_TEST_DEEPSEEK2 (DeepSeek-V2-Lite GGUF)"]
 fn q4k_weight_dequant_matches_host_on_deepseek_v2_lite() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
     let Some(gguf) = open_model() else {
-        eprintln!("skip: DeepSeek-V2-Lite-Chat not in the HF cache");
         return;
     };
     const NAME: &str = "blk.0.attn_kv_a_mqa.weight";
@@ -228,14 +217,13 @@ fn probe_ids(vocab: usize, n: usize) -> Vec<i32> {
 /// family uses, while the CPU backend host-dequantizes that table — so the two must agree
 /// bit-for-bit on every gathered row.
 #[test]
-#[ignore = "requires a Vulkan GPU and the DeepSeek-V2-Lite GGUF in the HF cache"]
+#[ignore = "requires a Vulkan GPU and INFR_TEST_DEEPSEEK2 (DeepSeek-V2-Lite GGUF)"]
 fn embed_gather_matches_host_dequant_on_deepseek_v2_lite() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
     let Some(gguf) = open_model() else {
-        eprintln!("skip: DeepSeek-V2-Lite-Chat not in the HF cache");
         return;
     };
     const NAME: &str = "token_embd.weight";
@@ -277,6 +265,7 @@ fn embed_gather_matches_host_dequant_on_deepseek_v2_lite() {
         ne,
         1.0,
         0,
+        vocab,
     );
     rec.finish().unwrap();
     let mut out = vec![0u8; ids.len() * ne * 4];
@@ -335,14 +324,13 @@ fn rmsnorm_f64(x: &[f32], w: &[f32], dim: usize, eps: f32) -> Vec<f32> {
 /// onto the `-DWIDE` twin (decode) and everything else onto the 256-thread build (prefill), and a
 /// reduction bug could live in either.
 #[test]
-#[ignore = "requires a Vulkan GPU and the DeepSeek-V2-Lite GGUF in the HF cache"]
+#[ignore = "requires a Vulkan GPU and INFR_TEST_DEEPSEEK2 (DeepSeek-V2-Lite GGUF)"]
 fn rmsnorm_matches_f64_reference_on_deepseek_v2_lite_layer0() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
     let Some(gguf) = open_model() else {
-        eprintln!("skip: DeepSeek-V2-Lite-Chat not in the HF cache");
         return;
     };
     let arch = gguf
@@ -415,12 +403,15 @@ fn rmsnorm_matches_f64_reference_on_deepseek_v2_lite_layer0() {
         let (mut max_abs, mut max_rel) = (0f32, 0f32);
         for i in 0..n {
             let abs = (gpu[i] - want[i]).abs();
-            max_abs = max_abs.max(abs);
-            max_rel = max_rel.max(if want[i] == 0.0 {
-                0.0
-            } else {
-                abs / want[i].abs()
-            });
+            max_abs = infr_testkit::nan_max(max_abs, abs);
+            max_rel = infr_testkit::nan_max(
+                max_rel,
+                if want[i] == 0.0 {
+                    0.0
+                } else {
+                    abs / want[i].abs()
+                },
+            );
         }
         let build = if rows == 1 { "WIDE (decode)" } else { "base" };
         println!("rmsnorm {build} rows={rows}: max_abs {max_abs:.3e}, max_rel {max_rel:.3e}");
@@ -445,7 +436,7 @@ fn err_stats(got: &[f32], want: &[f32]) -> (f64, f64) {
         num += (g - w) * (g - w);
         den += w * w;
         if w.abs() > 0.01 * scale {
-            worst = worst.max(((g - w) / w).abs());
+            worst = infr_testkit::nan_max64(worst, ((g - w) / w).abs());
         }
     }
     ((num / den).sqrt(), worst)
@@ -460,14 +451,13 @@ fn err_stats(got: &[f32], want: &[f32]) -> (f64, f64) {
 /// `quant_q8` prepass reduces the ACTIVATIONS to per-32-block int8 before the matmul. The
 /// f32-activation GEMV decodes the same weights and keeps the activations in f32.
 #[test]
-#[ignore = "requires a Vulkan GPU and the DeepSeek-V2-Lite GGUF in the HF cache"]
+#[ignore = "requires a Vulkan GPU and INFR_TEST_DEEPSEEK2 (DeepSeek-V2-Lite GGUF)"]
 fn layer0_kv_a_mqa_error_is_the_int8_activation_prepass() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
     let Some(gguf) = open_model() else {
-        eprintln!("skip: DeepSeek-V2-Lite-Chat not in the HF cache");
         return;
     };
     let arch = gguf

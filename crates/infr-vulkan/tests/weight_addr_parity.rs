@@ -5,11 +5,11 @@
 //!
 //! * RESIDENT-VS-BDA (`run_case`/`run_mmv_case` + `assert_case`, most tests below): for families a
 //!   resident (bound-SSBO) build is STILL compiled for (production dispatches it, or an eager/parity
-//!   caller binds the weight directly — see build.rs's `mechanism_b_resident`, the `-DSTREAMED` dual
-//!   sources), this proves the address-addressed build computes BIT-IDENTICALLY to it. The two
-//!   builds differ only in where `NW(i)` sources its word from — the dequant math and the
-//!   accumulation order in `native_decode.glsl` are the same code — so anything short of bitwise
-//!   equality is a bug, not a tolerance question.
+//!   caller binds the weight directly — see build/main.rs's `mechanism_b_resident`, the
+//!   `-DSTREAMED` dual sources), this proves the address-addressed build computes BIT-IDENTICALLY
+//!   to it. The two builds differ only in where `NW(i)` sources its word from — the dequant math
+//!   and the accumulation order in `native_decode.glsl` are the same code — so anything short of
+//!   bitwise equality is a bug, not a tolerance question.
 //! * OFFSET-INVARIANCE (`run_case_offset_invariant`/`run_mmv_case_offset_invariant` +
 //!   `assert_offset_invariant`): for families whose resident build no longer exists (retired
 //!   alongside the eager/parity-recorder callers that were its sole consumers — the address-
@@ -36,8 +36,8 @@
 //! yields visibly different finite floats.
 //!
 //! Run: `cargo test -p infr-vulkan --test weight_addr_parity -- --ignored --nocapture`
-use infr_core::backend::{Backend, BufferUsage};
 use infr_core::DType;
+use infr_core::backend::{Backend, BufferUsage};
 use infr_vulkan::VulkanBackend;
 
 /// Pseudo-random weight bytes in `0x00..=0x3F` — see the module header for why the range matters.
@@ -66,14 +66,20 @@ fn weight_bytes_for(dtype: DType, elems: usize) -> usize {
 }
 
 /// Byte offset a tensor sits at inside the shared arena for the non-zero-offset leg. Must be a
-/// whole number of blocks (so `w_base`-relative decode still lands on a block boundary) and is
-/// 256-byte aligned to satisfy any natural alignment the pointer reads assume.
+/// whole number of blocks (so `w_base`-relative decode still lands on a block boundary) AND
+/// 256-byte aligned, as production places every sub-tensor (`BDA_WEIGHT_ALIGN`): the shaders
+/// declare `buffer_reference_align = 4`, so a misaligned base is undefined behaviour. The least
+/// common multiple is the smallest offset that is both. (Rounding 8 blocks up to 256 and then
+/// back up to a block multiple put Q6_K, 210-byte blocks, at 1890 — not even 4-aligned. Mesa
+/// happened to read through it; AMD's proprietary compiler does not.)
 fn nonzero_off(dtype: DType) -> usize {
+    const ALIGN: usize = 256;
     let (_, blk_bytes) = infr_gguf::block_layout(dtype);
-    let mut off = blk_bytes * 8;
-    off = off.div_ceil(256) * 256;
-    // Re-round UP to a block multiple; 256-alignment alone can land mid-block for odd block sizes.
-    off.div_ceil(blk_bytes) * blk_bytes
+    let (mut a, mut b) = (blk_bytes, ALIGN);
+    while b != 0 {
+        (a, b) = (b, a % b); // Euclid: `a` ends as gcd(blk_bytes, ALIGN)
+    }
+    blk_bytes / a * ALIGN
 }
 
 struct Case {
@@ -98,7 +104,10 @@ type DispatchStr<'f> = dyn Fn(&infr_vulkan::Recorder, u64, &Buf, &Buf) + 'f;
 
 /// Runs one kernel family through resident + both streamed legs. `dispatch_res` records the
 /// resident dispatch; `dispatch_str` records the streamed one against a given device address.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per input the case varies"
+)]
 fn run_case(
     be: &VulkanBackend,
     name: String,
@@ -194,8 +203,8 @@ fn assert_case(c: &Case) {
 /// The result of an offset-invariance case: the streamed kernel's output bits at arena offset 0
 /// and at a non-zero offset (same weight bytes, different address) — no resident leg. Used for
 /// kernel families whose bound-SSBO resident build no longer exists (retired alongside its sole
-/// eager/parity-recorder caller — see build.rs's `mechanism_b_resident`), so the ONLY thing left
-/// to prove is that the streamed kernel itself doesn't hardcode arena offset 0.
+/// eager/parity-recorder caller — see build/main.rs's `mechanism_b_resident`), so the ONLY thing
+/// left to prove is that the streamed kernel itself doesn't hardcode arena offset 0.
 struct OffsetCase {
     /// Human name for the failure message.
     name: String,
@@ -209,7 +218,6 @@ struct OffsetCase {
 /// weight bytes parked behind a garbage-filled prefix at a non-zero offset — and returns both
 /// output-bit vectors. Mirrors [`run_case`]'s streamed legs exactly (same synth weight/x, same
 /// non-zero-offset construction); it just drops the resident leg `run_case` also captures.
-#[allow(clippy::too_many_arguments)]
 fn run_case_offset_invariant(
     be: &VulkanBackend,
     name: String,
@@ -279,7 +287,7 @@ fn assert_offset_invariant(c: &OffsetCase) {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn mrow_offset_invariant() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -306,7 +314,7 @@ fn mrow_offset_invariant() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn rm_offset_invariant() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -331,7 +339,7 @@ fn rm_offset_invariant() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn sg_offset_invariant() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -355,12 +363,12 @@ fn sg_offset_invariant() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn rm_v2_offset_invariant() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
     let (in_f, out_f) = (256usize, 8usize);
-    // Variant/dtype pairs that have a build (see gemm::native_rm_variant_spv).
+    // Variant/dtype pairs that have a build (see kernels::native_rm_variant_spv).
     for (variant, dtype) in [
         ("sg", DType::Q4K),
         ("sg", DType::Q6K),
@@ -393,7 +401,7 @@ fn rm_v2_offset_invariant() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn w_base_composes_with_arena_offset() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -466,7 +474,7 @@ fn w_base_composes_with_arena_offset() {
     println!("ok: w_base composes with a non-zero arena offset");
 }
 
-// ─── int8 dp4a (MMV) family — slice A2 ─────────────────────────────────────────────────────────
+// ─── int8 dp4a (MMV) family ─────────────────────────────────────────────────────────
 // Same resident-vs-streamed bitwise contract as the dequant GEMVs above, with one extra input
 // stage: the activation is pre-quantized ONCE by quant_q8 (qa/dact/sact) and both legs read the
 // SAME quantized buffers, so any difference is the weight path, never the activation path.
@@ -503,7 +511,10 @@ fn quantize_x(be: &VulkanBackend, rows: usize, in_f: usize) -> QAct {
 }
 
 /// Resident + both streamed legs for an int8-dp4a kernel; returns the three output-bit vectors.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per input the case varies"
+)]
 fn run_mmv_case(
     be: &VulkanBackend,
     name: String,
@@ -563,7 +574,10 @@ fn run_mmv_case(
 /// `linear_mmv`/`linear_mmv_mrow` cases — both are BDA wrappers whose "resident" arm was already
 /// just a `device_addr()` fork onto the SAME streamed kernel (see those fns' doc), making the old
 /// resident-vs-streamed compare vacuous; this asserts the thing that was never actually checked.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per input the case varies"
+)]
 fn run_mmv_case_offset_invariant(
     be: &VulkanBackend,
     name: String,
@@ -606,7 +620,7 @@ fn run_mmv_case_offset_invariant(
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn mmv_offset_invariant() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -643,7 +657,7 @@ fn mmv_offset_invariant() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn mmv_mrow_offset_invariant() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -689,7 +703,7 @@ fn mmv_mrow_offset_invariant() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn mmv_mw_matches_resident() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -719,6 +733,7 @@ fn mmv_mw_matches_resident() {
                         in_f,
                         out_f,
                     )
+                    .unwrap()
                 },
                 &|rec, addr, y| {
                     rec.linear_mmv_mw_at(
@@ -734,6 +749,7 @@ fn mmv_mw_matches_resident() {
                         in_f,
                         out_f,
                     )
+                    .unwrap()
                 },
             );
             assert_case(&c);
@@ -742,9 +758,9 @@ fn mmv_mw_matches_resident() {
     }
 }
 
-// ─── tiled dp4a expert GEMM (MMQ) family — slice A3 ────────────────────────────────────────────
+// ─── tiled dp4a expert GEMM (MMQ) family ────────────────────────────────────────────
 // Dense (non-EXPERT_GRID) parity per dtype. The `_xp*` EXPERT_GRID streamed twins are covered by
-// composition: streamed-xp differs from resident-xp ONLY in the rb() weight source (proven here
+// composition: streamed-xp differs from resident-xp ONLY in the wb_rb() weight source (proven here
 // per dtype) and from streamed-dense ONLY in the EXPERT_GRID row/stride logic (proven by the
 // existing resident `_xp` adapter tests — that logic is the SHARED #else arm of both compiles).
 // The xp streamed dispatch lands with the expert router's `arena: Option<u64>` arm at integration.
@@ -752,7 +768,7 @@ fn mmv_mw_matches_resident() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn mmq_dense_matches_resident() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -776,6 +792,7 @@ fn mmq_dense_matches_resident() {
         DType::Iq2S,
         DType::Iq3S,
         DType::Q2_0,
+        DType::Pq2_0,
     ] {
         let c = run_mmv_case(
             &be,
@@ -829,7 +846,7 @@ fn mmq_dense_matches_resident() {
     }
 }
 
-// ─── id-indexed resident expert family — slice A4 ──────────────────────────────────────────────
+// ─── id-indexed resident expert family ──────────────────────────────────────────────
 // The load-bearing difference from the earlier sections: the STREAMED build REPURPOSES `stride`
 // as the per-expert BYTE stride applied on the 64-bit pointer (`w_addr = arena + u64(ids[slot]) *
 // u64(stride_bytes)`), replacing the resident u32 element-space multiply that wraps past 2^32
@@ -858,7 +875,7 @@ fn synth_bank(dtype: DType, in_f: usize, out_f: usize, n_expert: usize) -> Bank 
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn id_matches_resident() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -940,7 +957,7 @@ fn id_matches_resident() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn idm_matches_resident() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -1026,7 +1043,7 @@ fn idm_matches_resident() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn mmv_id_q4k_matches_resident() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -1100,7 +1117,7 @@ fn mmv_id_q4k_matches_resident() {
     println!("ok: mmv_id_q4k");
 }
 
-// ─── float-weight linear family — slice A4 ─────────────────────────────────────────────────────
+// ─── float-weight linear family ─────────────────────────────────────────────────────
 // These kernels read TYPED weight arrays (float16_t / float / vec4), so their STREAMED arms use
 // typed buffer_references instead of the uint-word NW() seam — parity across each type proves the
 // typed pointer reads decode identically to the bound-SSBO loads.
@@ -1111,7 +1128,7 @@ fn mmv_id_q4k_matches_resident() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn float_linear_offset_invariant() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -1147,7 +1164,7 @@ fn float_linear_offset_invariant() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn f16_noext_and_res_match_resident() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -1162,7 +1179,7 @@ fn f16_noext_and_res_match_resident() {
 
     let c = run_case(
         &be,
-        "linear_f16_noext".to_string(),
+        "native_gemv_f16_anyk_noext".to_string(),
         DType::F16,
         in_f,
         out_f,
@@ -1175,7 +1192,7 @@ fn f16_noext_and_res_match_resident() {
 
     let c = run_case(
         &be,
-        "linear_res (fused residual)".to_string(),
+        "native_gemv_f16_anyk_res (fused residual)".to_string(),
         DType::F16,
         in_f,
         out_f,
@@ -1192,7 +1209,7 @@ fn f16_noext_and_res_match_resident() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn fma_gemm_matches_resident() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -1226,7 +1243,7 @@ fn fma_gemm_matches_resident() {
     }
 }
 
-// ─── token-embedding gather family — slice A5 ──────────────────────────────────────────────────
+// ─── token-embedding gather family ──────────────────────────────────────────────────
 // Op::EmbedGather's signature (table + ids -> dst, gathering NON-CONTIGUOUS rows rather than
 // computing a dot product) doesn't fit run_case's weight/x/y shape, so this is a bespoke runner —
 // same resident-vs-streamed-at-two-offsets double-leg shape as run_case, mirroring the id-family
@@ -1236,7 +1253,7 @@ fn fma_gemm_matches_resident() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn embed_gather_matches_resident() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -1264,7 +1281,8 @@ fn embed_gather_matches_resident() {
             rows,
             ne,
             scale,
-        );
+        )
+        .unwrap();
         rec.finish().unwrap();
         let mut out = vec![0u8; rows * ne * 4];
         be.download(y_buf.as_ref(), &mut out).unwrap();
@@ -1288,6 +1306,7 @@ fn embed_gather_matches_resident() {
             ne,
             scale,
             0, // u32-fitting table → original element-offset gather path (issue #77)
+            n_table_rows,
         );
         rec.finish().unwrap();
         let mut out = vec![0u8; rows * ne * 4];
@@ -1322,6 +1341,7 @@ fn embed_gather_matches_resident() {
             ne,
             scale,
             0, // u32-fitting table → original element-offset gather path (issue #77)
+            n_table_rows,
         );
         rec.finish().unwrap();
         let mut out = vec![0u8; rows * ne * 4];
@@ -1342,8 +1362,125 @@ fn embed_gather_matches_resident() {
     }
 }
 
+/// An id at or past the table, or a negative one, gathers a zero row instead of reading past
+/// the arena, and the in-range rows beside it are untouched. The id is the model's own token id,
+/// so this never fires on a healthy model; it is the contract enforced where the shader reads.
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn embed_gather_zeroes_an_out_of_range_id() {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
+        eprintln!("skip: no Vulkan device");
+        return;
+    };
+    let (n_table_rows, ne) = (16usize, 256usize);
+    let ids: [i32; 4] = [3, 16, -1, 12];
+    let rows = ids.len();
+    let ids_buf = be.alloc(rows * 4, BufferUsage::Activations).unwrap();
+    be.upload(ids_buf.as_ref(), bytemuck::cast_slice(&ids))
+        .unwrap();
+    let dtype = DType::F16;
+    let w_bytes = weight_bytes_for(dtype, n_table_rows * ne);
+    let table = synth_weight_bytes(w_bytes, ne * 13 + n_table_rows);
+    let w_buf = be.alloc(w_bytes, BufferUsage::Weights).unwrap();
+    be.upload(w_buf.as_ref(), &table).unwrap();
+    let y_buf = be.alloc(rows * ne * 4, BufferUsage::Activations).unwrap();
+    // Poison the output first, so a row the kernel skipped cannot pass as zeroed.
+    be.upload(y_buf.as_ref(), &vec![0xFFu8; rows * ne * 4])
+        .unwrap();
+
+    let rec = be.recorder().unwrap();
+    rec.embed_gather(
+        dtype,
+        w_buf.as_ref(),
+        ids_buf.as_ref(),
+        y_buf.as_ref(),
+        rows,
+        ne,
+        1.0,
+    )
+    .unwrap();
+    rec.finish().unwrap();
+    let mut out = vec![0u8; rows * ne * 4];
+    be.download(y_buf.as_ref(), &mut out).unwrap();
+    let y: &[f32] = bytemuck::cast_slice(&out);
+    let row = |r: usize| &y[r * ne..(r + 1) * ne];
+
+    for r in [1, 2] {
+        assert!(
+            row(r).iter().all(|&v| v == 0.0),
+            "id {} must gather a zero row, got {:?}",
+            ids[r],
+            &row(r)[..4]
+        );
+    }
+    for r in [0, 3] {
+        assert!(
+            row(r).iter().all(|v| v.is_finite()) && row(r).iter().any(|&v| v != 0.0),
+            "in-range id {} must still gather its row",
+            ids[r]
+        );
+    }
+}
+
+/// The integer half: `gather_i32` bounds an id by the bound table's own length, so a past-the-end
+/// or negative id yields `0` beside correctly gathered rows.
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn gather_i32_zeroes_an_out_of_range_id() {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
+        eprintln!("skip: no Vulkan device");
+        return;
+    };
+    let ne = 2usize;
+    let table: Vec<i32> = (0..4 * ne as i32).map(|v| v + 100).collect(); // 4 rows
+    let ids: [i32; 4] = [1, 4, -1, 3];
+    let t_buf = be.alloc(table.len() * 4, BufferUsage::Weights).unwrap();
+    be.upload(t_buf.as_ref(), bytemuck::cast_slice(&table))
+        .unwrap();
+    let ids_buf = be.alloc(ids.len() * 4, BufferUsage::Activations).unwrap();
+    be.upload(ids_buf.as_ref(), bytemuck::cast_slice(&ids))
+        .unwrap();
+    let dst = be
+        .alloc(ids.len() * ne * 4, BufferUsage::Activations)
+        .unwrap();
+    be.upload(dst.as_ref(), &vec![0xFFu8; ids.len() * ne * 4])
+        .unwrap();
+
+    let rec = be.recorder().unwrap();
+    rec.gather_i32(
+        t_buf.as_ref(),
+        ids_buf.as_ref(),
+        dst.as_ref(),
+        ids.len(),
+        ne,
+    );
+    rec.finish().unwrap();
+    let mut out = vec![0u8; ids.len() * ne * 4];
+    be.download(dst.as_ref(), &mut out).unwrap();
+    let got: &[i32] = bytemuck::cast_slice(&out);
+    assert_eq!(got, &[102, 103, 0, 0, 0, 0, 106, 107]);
+
+    // The leg above cannot fail on its own: fresh memory past a small buffer reads as zero, so an
+    // unguarded kernel returns the same zeros. A PARTIAL trailing row can: at `ne = 3` the 8-int
+    // table holds 2 whole rows, so id 2 is out of range, yet an unguarded read of it returns the
+    // real values 106 and 107 before running off the end.
+    let ids3: [i32; 1] = [2];
+    let ids3_buf = be.alloc(4, BufferUsage::Activations).unwrap();
+    be.upload(ids3_buf.as_ref(), bytemuck::cast_slice(&ids3))
+        .unwrap();
+    let dst3 = be.alloc(3 * 4, BufferUsage::Activations).unwrap();
+    be.upload(dst3.as_ref(), &[0xFFu8; 12]).unwrap();
+    let rec = be.recorder().unwrap();
+    rec.gather_i32(t_buf.as_ref(), ids3_buf.as_ref(), dst3.as_ref(), 1, 3);
+    rec.finish().unwrap();
+    let mut out3 = [0u8; 12];
+    be.download(dst3.as_ref(), &mut out3).unwrap();
+    let got3: &[i32] = bytemuck::cast_slice(&out3);
+    assert_eq!(got3, &[0, 0, 0], "a partial trailing row is out of range");
+}
+
 // ─── model-specific float-weight kernels — qwen35 conv1d + gemma4 E2B ─────────────────────────
-// Same typed buffer_reference seam as the float-weight linear family (slice A4); these are
+// Same typed buffer_reference seam as the float-weight linear family; these are
 // per-model fused kernels rather than a generic GEMV shape (conv1d_silu needs a bespoke runner
 // for its stateful third input; e2b_gate fits `run_case_offset_invariant`).
 
@@ -1359,7 +1496,7 @@ fn embed_gather_matches_resident() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn conv1d_silu_offset_invariant() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -1508,7 +1645,7 @@ fn conv1d_silu_offset_invariant() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn e2b_gate_offset_invariant() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -1553,18 +1690,22 @@ fn e2b_gate_offset_invariant() {
     println!("ok: {}", c.name);
 }
 
-// ─── coopmat projection GEMM (gemm_proj / gemm_proj_warp) — this slice ────────────────────────
+// ─── coopmat projection GEMM (native_gemm_f16 / native_gemm_warp_f16) ───
 // f16 weight parity: proves the resident/streamed seam for the (sole) production arm.
 
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn gemm_proj_matches_resident() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
-    // n%64==0, k%32==0; m=8 < 768 keeps BOTH legs on the non-warp gemm_proj kernel (matmul_proj /
-    // matmul_proj_at share the same `warp = m>=768 && n%256==0` gate).
+    if !be.capabilities().f16_coopmat() {
+        eprintln!("skip: no 16x16x16 f16 coopmat on this device");
+        return;
+    }
+    // n%64==0, k%32==0; m=8 < 768 keeps BOTH legs on the non-warp native_gemm_f16 kernel
+    // (matmul_proj / matmul_proj_at share the same `warp = m>=768 && n%256==0` gate).
     let (m, k, n) = (8usize, 256usize, 64usize);
     let mpad = m.div_ceil(64) * 64;
 
@@ -1613,7 +1754,7 @@ fn gemm_proj_matches_resident() {
     // the mmq/fma parity cases — C is row-major so the first m*n elements are exactly rows 0..m).
     let real = m * n;
     let c = Case {
-        name: "gemm_proj".to_string(),
+        name: "native_gemm_f16".to_string(),
         resident: resident[..real].to_vec(),
         streamed_at0: streamed_at0[..real].to_vec(),
         streamed_atoff: streamed_atoff[..real].to_vec(),
@@ -1622,9 +1763,9 @@ fn gemm_proj_matches_resident() {
     println!("ok: {}", c.name);
 }
 
-// ─── int8-coopmat Q8_0 prefill GEMM (native_gemm_i8cm_q8_0) — this slice ───────────────────────
-// Measurement kernel, gated behind INFR_I8_COOPMAT=1 + `caps.i8_coopmat()` (16x16x16 int8 WMMA —
-// DETECTION ONLY at the Capabilities level, per its doc). The env toggle alone is a no-op on
+// ─── int8-coopmat Q8_0 prefill GEMM (native_gemm_i8cm_q8_0) ───────────────────────
+// Measurement kernel, gated behind `gemm.i8_coopmat_q8` + `caps.i8_coopmat()` (16x16x16 int8 WMMA —
+// DETECTION ONLY at the Capabilities level, per its doc). The opt-in alone is a no-op on
 // hardware/driver that doesn't detect the config: the adapter never routes here, so dispatching the
 // kernel by hand (as this test does) would just prove nothing on a box without the coopmat shape —
 // self-skip instead of silently passing vacuously.
@@ -1635,7 +1776,7 @@ fn gemm_proj_matches_resident() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn i8cm_matches_resident() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -1722,7 +1863,7 @@ fn i8cm_matches_resident() {
     println!("ok: {}", c.name);
 }
 
-// ─── load-time Q8_0->E4M3 repack (repack_q8_to_f8) — this slice ───────────────────────────────
+// ─── load-time Q8_0->E4M3 repack (repack_q8_to_f8) ───────────────────────────────
 // Not a GEMV/GEMM: the kernel's whole job IS the output, so parity here means the two OUTPUT byte
 // buffers (resident-read repack vs streamed-read repack) must be byte-identical — there is no
 // separate "real answer" to check either against, only that both legs decode the SAME Q8_0 source
@@ -1737,7 +1878,7 @@ fn i8cm_matches_resident() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn repack_matches_resident() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -1799,15 +1940,15 @@ fn repack_matches_resident() {
     println!("ok: repack_q8_to_f8 streamed");
 }
 
-// ─── fused-residual family (this slice): native/mmv/mmv_mrow `-DUSE_RES` streamed twins ───────
+// ─── fused-residual family: native/mmv/mmv_mrow `-DUSE_RES` streamed twins ───────
 // The decode Linear+Add fusion (`linear_add_native` / `linear_add_mmv` / `linear_mmv_mrow` with
 // `Some(residual)`) dispatches resident weights today — the fused-add peephole filters streamed
-// weights OUT before this path is ever reached (adapter.rs). This slice adds the matching
-// `_res_streamed` SPIR-V + Rust plumbing so the resident-BDA endgame (deleting every bound-SSBO
-// weight path) has a residual twin ready when that filter is eventually lifted. Same bitwise
-// contract as the rest of this file (offset 0 AND a non-zero offset with a garbage prefix), with a
-// non-trivial MIXED-SIGN residual buffer so a dropped or zeroed residual add shows up as a visibly
-// wrong answer instead of an accidental pass.
+// weights OUT before this path is ever reached (the adapter's `unfuse_streamed_adds`). The tests
+// here cover the matching `_res_streamed` SPIR-V + Rust plumbing, so the resident-BDA endgame
+// (deleting every bound-SSBO weight path) has a residual twin ready when that filter is eventually
+// lifted. Same bitwise contract as the rest of this file (offset 0 AND a non-zero offset with a
+// garbage prefix), with a non-trivial MIXED-SIGN residual buffer so a dropped or zeroed residual
+// add shows up as a visibly wrong answer instead of an accidental pass.
 
 /// Mixed-sign residual values — deliberately not all-positive/all-zero so a broken (or missing)
 /// residual add can't pass by producing a coincidentally-plausible magnitude.
@@ -1818,13 +1959,13 @@ fn synth_residual(n: usize) -> Vec<f32> {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn linear_add_native_matches_resident() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
     // out_f=2048, in_f%32==0: Q6_K lands on the SG route (`native_sg_choice`) and Q4_K on the
     // default "reg" RM-variant route (`native_rm_v2_streamed_build_spv`'s res arm) — see
-    // recorder.rs's `linear_add_native`/`linear_add_native_at` routing precedence. Both are
+    // the recorder's `linear_add_native`/`linear_add_native_at` routing precedence. Both are
     // exercised here rather than falling through to the plain-GEMV arm.
     let (in_f, out_f) = (256usize, 2048usize);
     let res = synth_residual(out_f);
@@ -1853,7 +1994,7 @@ fn linear_add_native_matches_resident() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn linear_add_mmv_matches_resident() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -1907,7 +2048,7 @@ fn linear_add_mmv_matches_resident() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn linear_mmv_mrow_residual_matches_resident() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -1964,12 +2105,272 @@ fn linear_mmv_mrow_residual_matches_resident() {
     println!("ok: {}", c.name);
 }
 
+/// The resident-BDA route of linear_native (Q4_K, m=1 decode GEMV).
+fn check_resident_bda_linear_native(be: &VulkanBackend) {
+    let dtype = DType::Q4K;
+    let (in_f, out_f) = (256usize, 64usize);
+    let w_bytes = weight_bytes_for(dtype, in_f * out_f);
+    let w = synth_weight_bytes(w_bytes, 401);
+    let x = synth_x(in_f);
+    let x_buf = be.alloc(in_f * 4, BufferUsage::Activations).unwrap();
+    be.upload(x_buf.as_ref(), bytemuck::cast_slice(&x)).unwrap();
+
+    let resident = {
+        let w_buf = be.alloc(w_bytes, BufferUsage::Weights).unwrap();
+        be.upload(w_buf.as_ref(), &w).unwrap();
+        let y_buf = be.alloc(out_f * 4, BufferUsage::Activations).unwrap();
+        let rec = be.recorder().unwrap();
+        rec.linear_native(
+            dtype,
+            w_buf.as_ref(),
+            0,
+            x_buf.as_ref(),
+            y_buf.as_ref(),
+            1,
+            in_f,
+            out_f,
+        );
+        rec.finish().unwrap();
+        let mut out = vec![0u8; out_f * 4];
+        be.download(y_buf.as_ref(), &mut out).unwrap();
+        bits(&out)
+    };
+    assert!(
+        resident.iter().any(|&b| b != 0),
+        "linear_native: resident output is all zeros"
+    );
+
+    let routed = {
+        let w_bda = be.bda_weight_alloc_for_test(w_bytes).unwrap();
+        assert!(
+            w_bda.device_addr().is_some(),
+            "bda_weight_alloc_for_test must report Some(device_addr)"
+        );
+        be.upload(w_bda.as_ref(), &w).unwrap();
+        let y_buf = be.alloc(out_f * 4, BufferUsage::Activations).unwrap();
+        let rec = be.recorder().unwrap();
+        rec.linear_native(
+            dtype,
+            w_bda.as_ref(),
+            0,
+            x_buf.as_ref(),
+            y_buf.as_ref(),
+            1,
+            in_f,
+            out_f,
+        );
+        rec.finish().unwrap();
+        let mut out = vec![0u8; out_f * 4];
+        be.download(y_buf.as_ref(), &mut out).unwrap();
+        bits(&out)
+    };
+    assert_eq!(
+        resident, routed,
+        "linear_native: resident-BDA route diverged from the SSBO reference"
+    );
+    println!("ok: resident-BDA route linear_native dtype={dtype:?}");
+}
+
+/// The resident-BDA route of linear_mmv (Q4_K int8 dp4a decode GEMV).
+fn check_resident_bda_linear_mmv(be: &VulkanBackend) {
+    let dtype = DType::Q4K;
+    let (in_f, out_f) = (256usize, 8usize);
+    let w_bytes = weight_bytes_for(dtype, in_f * out_f);
+    let w = synth_weight_bytes(w_bytes, 402);
+    let q = quantize_x(be, 1, in_f);
+
+    let resident = {
+        let w_buf = be.alloc(w_bytes, BufferUsage::Weights).unwrap();
+        be.upload(w_buf.as_ref(), &w).unwrap();
+        let y_buf = be.alloc(out_f * 4, BufferUsage::Activations).unwrap();
+        let rec = be.recorder().unwrap();
+        rec.linear_mmv(
+            dtype,
+            w_buf.as_ref(),
+            0,
+            q.qa.as_ref(),
+            q.dact.as_ref(),
+            q.sact.as_ref(),
+            y_buf.as_ref(),
+            in_f,
+            out_f,
+        );
+        rec.finish().unwrap();
+        let mut out = vec![0u8; out_f * 4];
+        be.download(y_buf.as_ref(), &mut out).unwrap();
+        bits(&out)
+    };
+    assert!(
+        resident.iter().any(|&b| b != 0),
+        "linear_mmv: resident output is all zeros"
+    );
+
+    let routed = {
+        let w_bda = be.bda_weight_alloc_for_test(w_bytes).unwrap();
+        assert!(w_bda.device_addr().is_some());
+        be.upload(w_bda.as_ref(), &w).unwrap();
+        let y_buf = be.alloc(out_f * 4, BufferUsage::Activations).unwrap();
+        let rec = be.recorder().unwrap();
+        rec.linear_mmv(
+            dtype,
+            w_bda.as_ref(),
+            0,
+            q.qa.as_ref(),
+            q.dact.as_ref(),
+            q.sact.as_ref(),
+            y_buf.as_ref(),
+            in_f,
+            out_f,
+        );
+        rec.finish().unwrap();
+        let mut out = vec![0u8; out_f * 4];
+        be.download(y_buf.as_ref(), &mut out).unwrap();
+        bits(&out)
+    };
+    assert_eq!(
+        resident, routed,
+        "linear_mmv: resident-BDA route diverged from the SSBO reference"
+    );
+    println!("ok: resident-BDA route linear_mmv dtype={dtype:?}");
+}
+
+/// The resident-BDA route of matmul_mmq (Q4_K tiled dp4a prefill GEMM).
+fn check_resident_bda_matmul_mmq(be: &VulkanBackend) {
+    let dtype = DType::Q4K;
+    let (m, k, n) = (8usize, 256usize, 64usize);
+    let w_bytes = weight_bytes_for(dtype, k * n);
+    let w = synth_weight_bytes(w_bytes, 403);
+    let q = quantize_x(be, m, k);
+    let c_rows = m.div_ceil(64) * 64;
+
+    let resident = {
+        let w_buf = be.alloc(w_bytes, BufferUsage::Weights).unwrap();
+        be.upload(w_buf.as_ref(), &w).unwrap();
+        let c_buf = be.alloc(c_rows * n * 4, BufferUsage::Activations).unwrap();
+        let rec = be.recorder().unwrap();
+        rec.matmul_mmq(
+            dtype,
+            q.qa.as_ref(),
+            q.dact.as_ref(),
+            q.sact.as_ref(),
+            w_buf.as_ref(),
+            0,
+            c_buf.as_ref(),
+            m,
+            k,
+            n,
+        );
+        rec.finish().unwrap();
+        let mut out = vec![0u8; c_rows * n * 4];
+        be.download(c_buf.as_ref(), &mut out).unwrap();
+        bits(&out)
+    };
+    assert!(
+        resident.iter().any(|&b| b != 0),
+        "matmul_mmq: resident output is all zeros"
+    );
+
+    let routed = {
+        let w_bda = be.bda_weight_alloc_for_test(w_bytes).unwrap();
+        assert!(w_bda.device_addr().is_some());
+        be.upload(w_bda.as_ref(), &w).unwrap();
+        let c_buf = be.alloc(c_rows * n * 4, BufferUsage::Activations).unwrap();
+        let rec = be.recorder().unwrap();
+        rec.matmul_mmq(
+            dtype,
+            q.qa.as_ref(),
+            q.dact.as_ref(),
+            q.sact.as_ref(),
+            w_bda.as_ref(),
+            0,
+            c_buf.as_ref(),
+            m,
+            k,
+            n,
+        );
+        rec.finish().unwrap();
+        let mut out = vec![0u8; c_rows * n * 4];
+        be.download(c_buf.as_ref(), &mut out).unwrap();
+        bits(&out)
+    };
+    assert_eq!(
+        resident, routed,
+        "matmul_mmq: resident-BDA route diverged from the SSBO reference"
+    );
+    println!("ok: resident-BDA route matmul_mmq dtype={dtype:?}");
+}
+
+/// The resident-BDA route of embed_gather (Q4_K token-embedding gather).
+fn check_resident_bda_embed_gather(be: &VulkanBackend) {
+    let dtype = DType::Q4K;
+    let (n_table_rows, ne, rows) = (16usize, 256usize, 4usize);
+    let scale = 0.5f32;
+    let ids: [i32; 4] = [3, 0, 7, 12];
+    let ids_buf = be.alloc(rows * 4, BufferUsage::Activations).unwrap();
+    be.upload(ids_buf.as_ref(), bytemuck::cast_slice(&ids))
+        .unwrap();
+    let w_bytes = weight_bytes_for(dtype, n_table_rows * ne);
+    let table = synth_weight_bytes(w_bytes, 404);
+
+    let resident = {
+        let w_buf = be.alloc(w_bytes, BufferUsage::Weights).unwrap();
+        be.upload(w_buf.as_ref(), &table).unwrap();
+        let y_buf = be.alloc(rows * ne * 4, BufferUsage::Activations).unwrap();
+        let rec = be.recorder().unwrap();
+        rec.embed_gather(
+            dtype,
+            w_buf.as_ref(),
+            ids_buf.as_ref(),
+            y_buf.as_ref(),
+            rows,
+            ne,
+            scale,
+        )
+        .unwrap();
+        rec.finish().unwrap();
+        let mut out = vec![0u8; rows * ne * 4];
+        be.download(y_buf.as_ref(), &mut out).unwrap();
+        bits(&out)
+    };
+    assert!(
+        resident.iter().any(|&b| b != 0),
+        "embed_gather: resident output is all zeros"
+    );
+
+    let routed = {
+        let w_bda = be.bda_weight_alloc_for_test(w_bytes).unwrap();
+        assert!(w_bda.device_addr().is_some());
+        be.upload(w_bda.as_ref(), &table).unwrap();
+        let y_buf = be.alloc(rows * ne * 4, BufferUsage::Activations).unwrap();
+        let rec = be.recorder().unwrap();
+        rec.embed_gather(
+            dtype,
+            w_bda.as_ref(),
+            ids_buf.as_ref(),
+            y_buf.as_ref(),
+            rows,
+            ne,
+            scale,
+        )
+        .unwrap();
+        rec.finish().unwrap();
+        let mut out = vec![0u8; rows * ne * 4];
+        be.download(y_buf.as_ref(), &mut out).unwrap();
+        bits(&out)
+    };
+    assert_eq!(
+        resident, routed,
+        "embed_gather: resident-BDA route diverged from the SSBO reference"
+    );
+    println!("ok: resident-BDA route embed_gather dtype={dtype:?}");
+}
+
 // ─── resident-BDA routing proof — dense model path integration ────────────────────────────────
 // Every other test in this file drives a `_streamed` twin DIRECTLY with a raw `u64` address —
 // proving the twin's math, not that anything routes to it. This test proves the wiring: it calls
 // the RESIDENT entry point (`linear_native`/`linear_mmv`/`matmul_mmq`/`embed_gather`) with a
 // weight buffer built via `bda_weight_alloc_for_test` (the same "construct the arena alloc
-// directly, not via env" approach `resident_bda_weight_arena_roundtrip` uses in lib.rs's own
+// directly, not via env" approach `resident_bda_weight_arena_roundtrip` uses in the crate's own
 // tests) — a `device_addr()`-reporting sub-tensor, exactly what `INFR_RESIDENT_BDA=1` produces.
 // Each resident fn's internal `if let Some(arena_addr) = w.device_addr() { ... }` fork must catch
 // this and dispatch the `_streamed` kernel; if it forgot, `Self::vkb(w)` would either trip its
@@ -1979,268 +2380,15 @@ fn linear_mmv_mrow_residual_matches_resident() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn resident_bda_linear_route_dispatches() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
 
-    // ── linear_native (Q4_K, m=1 decode GEMV) ─────────────────────────────────────────────
-    {
-        let dtype = DType::Q4K;
-        let (in_f, out_f) = (256usize, 64usize);
-        let w_bytes = weight_bytes_for(dtype, in_f * out_f);
-        let w = synth_weight_bytes(w_bytes, 401);
-        let x = synth_x(in_f);
-        let x_buf = be.alloc(in_f * 4, BufferUsage::Activations).unwrap();
-        be.upload(x_buf.as_ref(), bytemuck::cast_slice(&x)).unwrap();
-
-        let resident = {
-            let w_buf = be.alloc(w_bytes, BufferUsage::Weights).unwrap();
-            be.upload(w_buf.as_ref(), &w).unwrap();
-            let y_buf = be.alloc(out_f * 4, BufferUsage::Activations).unwrap();
-            let rec = be.recorder().unwrap();
-            rec.linear_native(
-                dtype,
-                w_buf.as_ref(),
-                0,
-                x_buf.as_ref(),
-                y_buf.as_ref(),
-                1,
-                in_f,
-                out_f,
-            );
-            rec.finish().unwrap();
-            let mut out = vec![0u8; out_f * 4];
-            be.download(y_buf.as_ref(), &mut out).unwrap();
-            bits(&out)
-        };
-        assert!(
-            resident.iter().any(|&b| b != 0),
-            "linear_native: resident output is all zeros"
-        );
-
-        let routed = {
-            let w_bda = be.bda_weight_alloc_for_test(w_bytes).unwrap();
-            assert!(
-                w_bda.device_addr().is_some(),
-                "bda_weight_alloc_for_test must report Some(device_addr)"
-            );
-            be.upload(w_bda.as_ref(), &w).unwrap();
-            let y_buf = be.alloc(out_f * 4, BufferUsage::Activations).unwrap();
-            let rec = be.recorder().unwrap();
-            rec.linear_native(
-                dtype,
-                w_bda.as_ref(),
-                0,
-                x_buf.as_ref(),
-                y_buf.as_ref(),
-                1,
-                in_f,
-                out_f,
-            );
-            rec.finish().unwrap();
-            let mut out = vec![0u8; out_f * 4];
-            be.download(y_buf.as_ref(), &mut out).unwrap();
-            bits(&out)
-        };
-        assert_eq!(
-            resident, routed,
-            "linear_native: resident-BDA route diverged from the SSBO reference"
-        );
-        println!("ok: resident-BDA route linear_native dtype={dtype:?}");
-    }
-
-    // ── linear_mmv (Q4_K int8 dp4a decode GEMV) ───────────────────────────────────────────────
-    {
-        let dtype = DType::Q4K;
-        let (in_f, out_f) = (256usize, 8usize);
-        let w_bytes = weight_bytes_for(dtype, in_f * out_f);
-        let w = synth_weight_bytes(w_bytes, 402);
-        let q = quantize_x(&be, 1, in_f);
-
-        let resident = {
-            let w_buf = be.alloc(w_bytes, BufferUsage::Weights).unwrap();
-            be.upload(w_buf.as_ref(), &w).unwrap();
-            let y_buf = be.alloc(out_f * 4, BufferUsage::Activations).unwrap();
-            let rec = be.recorder().unwrap();
-            rec.linear_mmv(
-                dtype,
-                w_buf.as_ref(),
-                0,
-                q.qa.as_ref(),
-                q.dact.as_ref(),
-                q.sact.as_ref(),
-                y_buf.as_ref(),
-                in_f,
-                out_f,
-            );
-            rec.finish().unwrap();
-            let mut out = vec![0u8; out_f * 4];
-            be.download(y_buf.as_ref(), &mut out).unwrap();
-            bits(&out)
-        };
-        assert!(
-            resident.iter().any(|&b| b != 0),
-            "linear_mmv: resident output is all zeros"
-        );
-
-        let routed = {
-            let w_bda = be.bda_weight_alloc_for_test(w_bytes).unwrap();
-            assert!(w_bda.device_addr().is_some());
-            be.upload(w_bda.as_ref(), &w).unwrap();
-            let y_buf = be.alloc(out_f * 4, BufferUsage::Activations).unwrap();
-            let rec = be.recorder().unwrap();
-            rec.linear_mmv(
-                dtype,
-                w_bda.as_ref(),
-                0,
-                q.qa.as_ref(),
-                q.dact.as_ref(),
-                q.sact.as_ref(),
-                y_buf.as_ref(),
-                in_f,
-                out_f,
-            );
-            rec.finish().unwrap();
-            let mut out = vec![0u8; out_f * 4];
-            be.download(y_buf.as_ref(), &mut out).unwrap();
-            bits(&out)
-        };
-        assert_eq!(
-            resident, routed,
-            "linear_mmv: resident-BDA route diverged from the SSBO reference"
-        );
-        println!("ok: resident-BDA route linear_mmv dtype={dtype:?}");
-    }
-
-    // ── matmul_mmq (Q4_K tiled dp4a prefill GEMM) ─────────────────────────────────────────────
-    {
-        let dtype = DType::Q4K;
-        let (m, k, n) = (8usize, 256usize, 64usize);
-        let w_bytes = weight_bytes_for(dtype, k * n);
-        let w = synth_weight_bytes(w_bytes, 403);
-        let q = quantize_x(&be, m, k);
-        let c_rows = m.div_ceil(64) * 64;
-
-        let resident = {
-            let w_buf = be.alloc(w_bytes, BufferUsage::Weights).unwrap();
-            be.upload(w_buf.as_ref(), &w).unwrap();
-            let c_buf = be.alloc(c_rows * n * 4, BufferUsage::Activations).unwrap();
-            let rec = be.recorder().unwrap();
-            rec.matmul_mmq(
-                dtype,
-                q.qa.as_ref(),
-                q.dact.as_ref(),
-                q.sact.as_ref(),
-                w_buf.as_ref(),
-                0,
-                c_buf.as_ref(),
-                m,
-                k,
-                n,
-            );
-            rec.finish().unwrap();
-            let mut out = vec![0u8; c_rows * n * 4];
-            be.download(c_buf.as_ref(), &mut out).unwrap();
-            bits(&out)
-        };
-        assert!(
-            resident.iter().any(|&b| b != 0),
-            "matmul_mmq: resident output is all zeros"
-        );
-
-        let routed = {
-            let w_bda = be.bda_weight_alloc_for_test(w_bytes).unwrap();
-            assert!(w_bda.device_addr().is_some());
-            be.upload(w_bda.as_ref(), &w).unwrap();
-            let c_buf = be.alloc(c_rows * n * 4, BufferUsage::Activations).unwrap();
-            let rec = be.recorder().unwrap();
-            rec.matmul_mmq(
-                dtype,
-                q.qa.as_ref(),
-                q.dact.as_ref(),
-                q.sact.as_ref(),
-                w_bda.as_ref(),
-                0,
-                c_buf.as_ref(),
-                m,
-                k,
-                n,
-            );
-            rec.finish().unwrap();
-            let mut out = vec![0u8; c_rows * n * 4];
-            be.download(c_buf.as_ref(), &mut out).unwrap();
-            bits(&out)
-        };
-        assert_eq!(
-            resident, routed,
-            "matmul_mmq: resident-BDA route diverged from the SSBO reference"
-        );
-        println!("ok: resident-BDA route matmul_mmq dtype={dtype:?}");
-    }
-
-    // ── embed_gather (Q4_K token-embedding gather) ────────────────────────────────────────────
-    {
-        let dtype = DType::Q4K;
-        let (n_table_rows, ne, rows) = (16usize, 256usize, 4usize);
-        let scale = 0.5f32;
-        let ids: [i32; 4] = [3, 0, 7, 12];
-        let ids_buf = be.alloc(rows * 4, BufferUsage::Activations).unwrap();
-        be.upload(ids_buf.as_ref(), bytemuck::cast_slice(&ids))
-            .unwrap();
-        let w_bytes = weight_bytes_for(dtype, n_table_rows * ne);
-        let table = synth_weight_bytes(w_bytes, 404);
-
-        let resident = {
-            let w_buf = be.alloc(w_bytes, BufferUsage::Weights).unwrap();
-            be.upload(w_buf.as_ref(), &table).unwrap();
-            let y_buf = be.alloc(rows * ne * 4, BufferUsage::Activations).unwrap();
-            let rec = be.recorder().unwrap();
-            rec.embed_gather(
-                dtype,
-                w_buf.as_ref(),
-                ids_buf.as_ref(),
-                y_buf.as_ref(),
-                rows,
-                ne,
-                scale,
-            );
-            rec.finish().unwrap();
-            let mut out = vec![0u8; rows * ne * 4];
-            be.download(y_buf.as_ref(), &mut out).unwrap();
-            bits(&out)
-        };
-        assert!(
-            resident.iter().any(|&b| b != 0),
-            "embed_gather: resident output is all zeros"
-        );
-
-        let routed = {
-            let w_bda = be.bda_weight_alloc_for_test(w_bytes).unwrap();
-            assert!(w_bda.device_addr().is_some());
-            be.upload(w_bda.as_ref(), &table).unwrap();
-            let y_buf = be.alloc(rows * ne * 4, BufferUsage::Activations).unwrap();
-            let rec = be.recorder().unwrap();
-            rec.embed_gather(
-                dtype,
-                w_bda.as_ref(),
-                ids_buf.as_ref(),
-                y_buf.as_ref(),
-                rows,
-                ne,
-                scale,
-            );
-            rec.finish().unwrap();
-            let mut out = vec![0u8; rows * ne * 4];
-            be.download(y_buf.as_ref(), &mut out).unwrap();
-            bits(&out)
-        };
-        assert_eq!(
-            resident, routed,
-            "embed_gather: resident-BDA route diverged from the SSBO reference"
-        );
-        println!("ok: resident-BDA route embed_gather dtype={dtype:?}");
-    }
+    check_resident_bda_linear_native(&be);
+    check_resident_bda_linear_mmv(&be);
+    check_resident_bda_matmul_mmq(&be);
+    check_resident_bda_embed_gather(&be);
 }
 
 // ─── resident-BDA sub-range descriptor bind ────────────────────────────────────────────────────
@@ -2255,7 +2403,7 @@ fn resident_bda_linear_route_dispatches() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn resident_bda_bound_subrange_bind() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -2333,7 +2481,7 @@ fn resident_bda_bound_subrange_bind() {
     println!("ok: resident-BDA sub-range descriptor bind (rmsnorm gamma at non-zero offset)");
 }
 
-// ─── resident-BDA routing proof — MoE expert-grid path (slice A6b-3) ──────────────────────────
+// ─── resident-BDA routing proof — MoE expert-grid path ──────────────────────────
 // Same intent as `resident_bda_linear_route_dispatches_streamed` above, extended to the MoE
 // expert-grid families: proves `linear_native_id_multi`/`linear_mmv_id_multi_q4k`/
 // `matmul_mmq_experts` fork to their `_streamed` twins when the weight is arena-allocated. Each
@@ -2343,7 +2491,7 @@ fn resident_bda_bound_subrange_bind() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn resident_bda_id_route_dispatches() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -2371,7 +2519,7 @@ fn resident_bda_id_route_dispatches() {
         let w_buf = be.alloc(bank.bytes.len(), BufferUsage::Weights).unwrap();
         be.upload(w_buf.as_ref(), &bank.bytes).unwrap();
 
-        // ── linear_native_id_multi: rows=1 (Q6K → SG route, Q4K → tree) and rows=2 (tree, both) ──
+        // ── linear_native_id_multi: rows=1 and rows=2 (Q6K → SG route, Q4K → tree) ──
         for rows in [1usize, 2usize] {
             // Permuted, distinct, non-zero ids per row (n_used of n_expert experts).
             let ids: Vec<u32> = if rows == 1 {
@@ -2509,14 +2657,14 @@ fn resident_bda_id_route_dispatches() {
 /// One expert-grid tile-selection variant to exercise in
 /// `resident_bda_mmq_experts_route_dispatches_streamed`: `n` picks BN (64 vs the 128-wide twin)
 /// and `rows_param`/`n_used` (equal, so `avg_rows == rows_param` — see `matmul_mmq_experts`'s
-/// `avg_rows` calc) picks BM via the `small_tile` threshold (`MOE_EXPERT_SMALL_TILE_AVG_ROWS`).
+/// `avg_rows` calc) picks BM via the `small_tile` threshold (`moe_mmq.bm32_max_avg_rows`).
 struct MmqVariant {
     label: &'static str,
     n: usize,
     rows_param: usize,
 }
 
-// ─── resident-BDA routing proof — batched MoE expert GEMM (slice A6b-3) ───────────────────────
+// ─── resident-BDA routing proof — batched MoE expert GEMM ───────────────────────
 // `matmul_mmq_experts`'s EXPERT_GRID tile selection picks one of four kernels
 // (`_xp`/`_xp32`/`_xp128`/`_xp32w`); all four get exercised below (n_expert=4, n_used=n_expert so
 // `avg_rows` reads directly as `rows_param`) to prove the resident→streamed fork holds across the
@@ -2527,7 +2675,7 @@ struct MmqVariant {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn resident_bda_mmq_experts_route_dispatches() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -2540,8 +2688,8 @@ fn resident_bda_mmq_experts_route_dispatches() {
     let offsets: [u32; 4] = [0, 3, 5, 9];
     let real_rows: usize = counts.iter().map(|&c| c as usize).sum();
     // Generous padding past the last expert's segment for the EXPERT_GRID kernels' bounded
-    // overread (up to BM-1 rows past a segment end, discarded) — see `Op::MoeFfn`'s `npad` doc in
-    // adapter.rs for the production analogue.
+    // overread (up to BM-1 rows past a segment end, discarded) — see the `npad` comment in
+    // `batched_ffn` (adapter/lower/moe/batched.rs) for the production analogue.
     let row_pad = real_rows + 128;
 
     let counts_buf = be.alloc(n_expert * 4, BufferUsage::Activations).unwrap();

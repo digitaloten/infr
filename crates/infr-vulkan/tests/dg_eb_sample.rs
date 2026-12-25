@@ -1,11 +1,13 @@
-// DiffusionGemma perf slice 3 (docs/diffusion-gemma.md): validates the fused GPU entropy-bound
-// sampler reduction (`dg_eb_sample.comp` / `Backend::eb_sample_reduce`) against a host reference
-// that's a straight port of `diffusion.rs::denoise_block`'s `per_pos` closure — same math, same
+// DiffusionGemma (docs/models/diffusion-gemma.md): validates the fused GPU entropy-bound
+// sampler reduction (`dg_eb_sample.comp`, `Op::EbSample`'s lowering) against a host reference
+// that's a straight port of `infr_core::sampling::eb_sample_row` — same math, same
 // iteration order — so a divergence here means the GPU kernel, not the host sampler, is wrong.
-use infr_core::backend::{Backend, BufferUsage};
+use infr_core::backend::{Backend, Bindings, BufferUsage};
+use infr_core::graph::{Graph, Op};
+use infr_core::tensor::{DType, TensorDesc};
 use infr_vulkan::VulkanBackend;
 
-/// Host reference: EXACTLY `diffusion.rs::denoise_block`'s `per_pos` closure (argmax over
+/// Host reference: `infr_core::sampling::eb_sample_row`'s steps with std's `exp`/`ln` (argmax over
 /// `raw*temp_inv`, softmax entropy, forward-CDF multinomial draw against `u`).
 fn host_reduce(row: &[f32], temp_inv: f32, u: f32) -> (u32, f32, u32) {
     let vocab = row.len();
@@ -44,7 +46,8 @@ fn host_reduce(row: &[f32], temp_inv: f32, u: f32) -> (u32, f32, u32) {
     (amax, h, sampled)
 }
 
-/// Deterministic xorshift-ish LCG for reproducible test logits (no external RNG dep in this crate).
+/// Deterministic LCG for reproducible test logits. Its increment is 1, not the PCG increment of
+/// `rngr::Lcg64`, so it is a different generator and stays local to keep this test's sequence.
 struct Lcg(u64);
 impl Lcg {
     fn next_f32(&mut self) -> f32 {
@@ -111,25 +114,44 @@ fn run_case_with(
         .unwrap();
     be.upload(logits_buf.as_ref(), bytemuck::cast_slice(&logits))
         .unwrap();
-    let u_buf = be.alloc(u.len() * 4, BufferUsage::Activations).unwrap();
-    be.upload(u_buf.as_ref(), bytemuck::cast_slice(&u)).unwrap();
+    // The op's `draws`: one uniform per row, then the temperature divisor.
+    let mut draws = u.clone();
+    draws.push(temp_inv);
+    let draws_buf = be.alloc(draws.len() * 4, BufferUsage::Staging).unwrap();
+    be.upload(draws_buf.as_ref(), bytemuck::cast_slice(&draws))
+        .unwrap();
     let argmax_buf = be.alloc(rows * 4, BufferUsage::Activations).unwrap();
     let entropy_buf = be.alloc(rows * 4, BufferUsage::Activations).unwrap();
     let sampled_buf = be.alloc(rows * 4, BufferUsage::Activations).unwrap();
 
-    let ok = be
-        .eb_sample_reduce(
-            logits_buf.as_ref(),
-            u_buf.as_ref(),
-            rows,
-            vocab,
-            temp_inv,
-            argmax_buf.as_ref(),
-            entropy_buf.as_ref(),
-            sampled_buf.as_ref(),
-        )
-        .unwrap();
-    assert!(ok, "Vulkan backend should implement eb_sample_reduce");
+    let f32d = |shape| TensorDesc::new(shape, DType::F32);
+    let mut g = Graph::new();
+    let x = g.input(f32d(vec![rows, vocab]));
+    let d = g.input(f32d(vec![rows + 1]));
+    let [argmax, entropy, sampled] = [(); 3].map(|()| g.output(f32d(vec![rows])));
+    g.push(Op::EbSample {
+        x,
+        draws: d,
+        dst_argmax: argmax,
+        dst_entropy: entropy,
+        dst_sampled: sampled,
+        rows: rows as u32,
+        n: vocab as u32,
+    });
+    let mut binds = Bindings::new();
+    binds.bind(x, logits_buf.as_ref());
+    binds.bind(d, draws_buf.as_ref());
+    binds.bind(argmax, argmax_buf.as_ref());
+    binds.bind(entropy, entropy_buf.as_ref());
+    binds.bind(sampled, sampled_buf.as_ref());
+    let plan = be.compile(&g).unwrap();
+    be.execute(plan.as_ref(), &binds).unwrap();
+    // The sampler's graph is not a forward: the submit splitter must not learn from it.
+    assert_eq!(
+        be.last_forward_dispatches(),
+        0,
+        "the sample fed the submit splitter"
+    );
 
     let mut argmax_out = vec![0u8; rows * 4];
     be.download(argmax_buf.as_ref(), &mut argmax_out).unwrap();
@@ -163,8 +185,9 @@ fn run_case_with(
 }
 
 #[test]
+#[ignore = "requires a Vulkan GPU"]
 fn dg_eb_sample_matches_host_reference() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -173,7 +196,7 @@ fn dg_eb_sample_matches_host_reference() {
     run_case(&be, 5, 1000, 1.0, 1);
     run_case(&be, 3, 777, 0.5, 2);
     run_case(&be, 8, 2049, 2.0, 3);
-    // Production-scale shape: diffusiongemma's real canvas/vocab (262144) — the case this slice
+    // Production-scale shape: diffusiongemma's real canvas/vocab (262144) — the case the kernel
     // exists for. Peaked logits (see `peaked_logits`'s doc) — this sampler's real operating
     // regime — keep the CDF crossing well-conditioned at this width. Fewer rows to keep it fast.
     run_case_peaked(&be, 4, 262144, 1.3, 4);

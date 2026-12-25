@@ -10,6 +10,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
+#include "wave64.glsl"
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PC {
@@ -30,6 +31,9 @@ layout(push_constant) uniform PC {
 #ifdef KV_BDA
 #include "kv_addr.glsl"
 #endif
+#if defined(ROWS_X) && (defined(USE_PARAMS) || defined(SELF_CHUNK))
+#error "ROWS_X is only valid on static (non-replay) attn_partial builds"
+#endif
 #if defined(KMAINLINE) || defined(VMAINLINE)
 // Lever 1 (kv-decode-perf-levers #1): mainline low-bit KV (q4_0/q4_1/q5_0/q5_1) decode reads the
 // compact GGUF block format INLINE via a dedicated COALESCED, block-amortized decoder (`dqv4` below)
@@ -37,10 +41,10 @@ layout(push_constant) uniform PC {
 // KV-read-bound at long context; the prepass pays a 2× f16-scratch round-trip (write + read) the
 // inline path skips, so reading the ¼-size Q4 (⅜-size Q5) cache directly should win at depth. The
 // v1 attempt reused native_decode `dq()` PER ELEMENT (uncoalesced reads, scale re-decoded every
-// element) and regressed ~2.8×; `dqv4` fixes that the way the Q8 inline `dq8k`/`dq8v` do — scale
-// (and Q4_1/Q5_1 min, Q5 qh plane) decoded ONCE per block, the four codes pulled from ONE u32.
-// The NW/NW2/NW4 read chokepoint points at a MUTABLE `dq_addr` (kv_addr.glsl `kv_word*`), set to
-// k_addr for K reads / v_addr for V reads — the QK dot pass fully precedes the P·V pass, so one
+// element) and regressed ~2.8×; `dqv4` fixes that the way the Q8 inline `attn_dq8k`/`attn_dq8v` do
+// — scale (and Q4_1/Q5_1 min, Q5 qh plane) decoded ONCE per block, the four codes pulled from ONE
+// u32. The NW/NW2/NW4 read chokepoint points at a MUTABLE `dq_addr` (kv_addr.glsl `kv_word*`), set
+// to k_addr for K reads / v_addr for V reads — the QK dot pass fully precedes the P·V pass, so one
 // global base is unambiguous. Same saddr `kv_word` shape dequant_kv_f16.comp's -DKV_BDA build uses.
 // Each vec4 is f16-rounded (`mlround`) to REPRODUCE the prepass's f16 scratch bit-for-bit → the
 // inline output is byte-identical to the dequant→f16 path (kv_addr_parity mainline case). iq4_nl
@@ -62,10 +66,11 @@ vec4 mlround(vec4 v) {
 // The v1 arm called native_decode `dq()` PER ELEMENT — uncoalesced scalar reads + a re-decoded block
 // scale every element → ~2.8x the prepass KV-path cost (a decode regression). These decode a whole
 // vec4 (elements g..g+3, always within ONE 32-elem block and ONE nibble-half since g is a multiple of
-// 4) the way the Q8 inline `dq8k`/`dq8v` do: read the block's f16 scale (and Q4_1/Q5_1 min, Q5's qh
-// plane) ONCE per block, and pull the four 4-bit codes from ONE u32 word (`ru32u`, a single saddr
-// b32/b64) instead of four per-byte reads. Bit-identical to `dq()` (same integers, same product order)
-// and to the prepass after `mlround`. iq4_nl (codebook gather) is NOT inlined — it stays on the prepass.
+// 4) the way the Q8 inline `attn_dq8k`/`attn_dq8v` do: read the block's f16 scale (and Q4_1/Q5_1
+// min, Q5's qh plane) ONCE per block, and pull the four 4-bit codes from ONE u32 word (`ru32u`, a
+// single saddr b32/b64) instead of four per-byte reads. Bit-identical to `dq()` (same integers,
+// same product order) and to the prepass after `mlround`. iq4_nl (codebook gather) is NOT inlined —
+// it stays on the prepass.
 #if defined(FMT_Q4_0)
 // Q4_0 [f16 d][u8 qs[16]] = 18B. y = d*(nib-8). Low half (pos<16) → qs low nibbles, high half → high.
 vec4 dqv4(uint g) {
@@ -120,6 +125,7 @@ vec4 dqv4(uint g) {
 }
 #endif
 #endif
+#include "attn_kv_vec4.glsl"
 layout(binding = 0) readonly buffer QB { f16vec4 q4[]; };    // [rows, nh, hd] as vec4
 // PLANAR Q8_0 KV cache (per-side): codes int8[cap] then scales f16[cap/32] (see store_q8), read as
 // `uint` words — each `f16vec4` load becomes ONE aligned u32 (4 codes) + one scale word shared by the
@@ -137,25 +143,15 @@ vec4 kvec4_ml(uint i4) { return dqv4(i4 << 2u); }
 #ifdef KV_BDA
 // Planar-Q8 K by device address: the code word (`ku[i4]`) and the block scale are single u32 words,
 // so each reads through kv_word (one global_load_b32) off k_addr — the wide KV2/KV4 reads are for the
-// f16 vec4 loads below, not the already-scalar Q8 words. Mirrors attention_kv.comp's -DKV_BDA dq8k.
-vec4 kvec4(uint i4) {
-    int cw = int(kv_word(k_addr, i4));
-    uint bk = i4 >> 3u;
-    float d = unpackHalf2x16(kv_word(k_addr, (pc.cap >> 2u) + (bk >> 1u)))[bk & 1u];
-    return d * vec4(bitfieldExtract(cw, 0, 8), bitfieldExtract(cw, 8, 8),
-                    bitfieldExtract(cw, 16, 8), bitfieldExtract(cw, 24, 8));
-}
-#define KVEC4(i) kvec4(i)
+// f16 vec4 loads below, not the already-scalar Q8 words. Mirrors attn_kv.comp's -DKV_BDA attn_dq8k.
+#define ATTN_KQ8_WORD(w) kv_word(k_addr, (w))
+ATTN_KV_Q8_VEC4(attn_kvec4_q8, ATTN_KQ8_WORD)
+#define KVEC4(i) attn_kvec4_q8(i)
 #else
 layout(binding = 1) readonly buffer KB { uint ku[]; };
-vec4 kvec4(uint i4) {
-    int cw = int(ku[i4]);
-    uint bk = i4 >> 3u;
-    float d = unpackHalf2x16(ku[(pc.cap >> 2u) + (bk >> 1u)])[bk & 1u];
-    return d * vec4(bitfieldExtract(cw, 0, 8), bitfieldExtract(cw, 8, 8),
-                    bitfieldExtract(cw, 16, 8), bitfieldExtract(cw, 24, 8));
-}
-#define KVEC4(i) kvec4(i)
+#define ATTN_KQ8_WORD(w) ku[(w)]
+ATTN_KV_Q8_VEC4(attn_kvec4_q8, ATTN_KQ8_WORD)
+#define KVEC4(i) attn_kvec4_q8(i)
 #endif
 #else
 #ifdef KV_BDA
@@ -163,11 +159,8 @@ vec4 kvec4(uint i4) {
 // global_load_b64 with a saddr scalar base), NOT four kv_half calls (four unfused global_load_b16 —
 // the bandwidth regression this whole slice exists to avoid). Word base = vec4-index << 1; the two
 // words carry f16 lanes {0,1} and {2,3}, unpacked back to the vec4 the bound `vec4(k4[i])` returns.
-vec4 kread4(uint i4) {
-    uvec2 w = KV2(k_addr, i4 << 1u);
-    return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
-}
-#define KVEC4(i) kread4(i)
+ATTN_KV_F16_VEC4(attn_kread4, k_addr)
+#define KVEC4(i) attn_kread4(i)
 #else
 layout(binding = 1) readonly buffer KB { f16vec4 k4[]; };    // cache [kv_len, nkv, hd] as vec4
 #define KVEC4(i) vec4(k4[i])
@@ -180,33 +173,20 @@ vec4 vvec4_ml(uint i4) { return dqv4(i4 << 2u); }
 #define VVEC4(i) vvec4_ml(i)
 #elif defined(VQ8)
 #ifdef KV_BDA
-vec4 vvec4(uint i4) {
-    int cw = int(kv_word(v_addr, i4));
-    uint bk = i4 >> 3u;
-    float d = unpackHalf2x16(kv_word(v_addr, (pc.cap >> 2u) + (bk >> 1u)))[bk & 1u];
-    return d * vec4(bitfieldExtract(cw, 0, 8), bitfieldExtract(cw, 8, 8),
-                    bitfieldExtract(cw, 16, 8), bitfieldExtract(cw, 24, 8));
-}
-#define VVEC4(i) vvec4(i)
+#define ATTN_VQ8_WORD(w) kv_word(v_addr, (w))
+ATTN_KV_Q8_VEC4(attn_vvec4_q8, ATTN_VQ8_WORD)
+#define VVEC4(i) attn_vvec4_q8(i)
 #else
 layout(binding = 2) readonly buffer VB { uint vu[]; };
-vec4 vvec4(uint i4) {
-    int cw = int(vu[i4]);
-    uint bk = i4 >> 3u;
-    float d = unpackHalf2x16(vu[(pc.cap >> 2u) + (bk >> 1u)])[bk & 1u];
-    return d * vec4(bitfieldExtract(cw, 0, 8), bitfieldExtract(cw, 8, 8),
-                    bitfieldExtract(cw, 16, 8), bitfieldExtract(cw, 24, 8));
-}
-#define VVEC4(i) vvec4(i)
+#define ATTN_VQ8_WORD(w) vu[(w)]
+ATTN_KV_Q8_VEC4(attn_vvec4_q8, ATTN_VQ8_WORD)
+#define VVEC4(i) attn_vvec4_q8(i)
 #endif
 #else
 #ifdef KV_BDA
 // f16 V by device address — same KV2 b64 read shape as f16 K above, off v_addr.
-vec4 vread4(uint i4) {
-    uvec2 w = KV2(v_addr, i4 << 1u);
-    return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
-}
-#define VVEC4(i) vread4(i)
+ATTN_KV_F16_VEC4(attn_vread4, v_addr)
+#define VVEC4(i) attn_vread4(i)
 #else
 layout(binding = 2) readonly buffer VB { f16vec4 v4[]; };
 #define VVEC4(i) vec4(v4[i])
@@ -225,7 +205,10 @@ layout(binding = 4) buffer PL { float pl[]; };               // [nh, n_chunks]
 layout(binding = 5) buffer PACC { float pacc[]; };           // [nh, n_chunks, hd]
 #endif
 
-shared float sc[1024];
+// One chunk's scores, indexed by key offset within the chunk: the host caps every chunk it
+// dispatches here at this many keys (`ATTN_PARTIAL_MAX_CHUNK`), raising the chunk count instead.
+#include "shared_limits.glsl"
+shared float sc[ATTN_PARTIAL_MAX_CHUNK];
 shared float red[64];
 shared vec4 vsh[32];   // one subgroup's V partial, summed into the other (full-occupancy V pass)
 
@@ -261,13 +244,24 @@ void main() {
     uint lo = (pc.window > 0u && qpos1 > pc.window) ? qpos1 - pc.window : 0u;
 #else
     uint kv_len = pc.kv_len;
+#ifdef ROWS_X
+    // Row-major small-m grid (rows * g, n_chunks, nkv). Every reader of one (kvh, c)
+    // K/V slice is consecutive in gl_WorkGroupID.x for L2 reuse; pc.rows stays free for
+    // canvas_lo+1 since row = x / g and hh = x % g need only g = nh / nkv.
+    uint hh = gl_WorkGroupID.x % g;
+    uint row = gl_WorkGroupID.x / g;
+    uint c = gl_WorkGroupID.y;
+    uint kvh = gl_WorkGroupID.z;
+    uint h = kvh * g + hh;
+#else
     // Small-m static path: workgroup y picks the query row (1D dispatch → row 0 = old decode);
-    // this row's causal END is its absolute position + 1 (mirrors attention_kv's per-row bound).
+    // this row's causal END is its absolute position + 1 (mirrors attn_kv's per-row bound).
     uint row = gl_WorkGroupID.y;
-    // DiffusionGemma canvas denoise (docs/diffusion-gemma.md): `pc.rows` is otherwise DEAD in this
+#endif
+    // DiffusionGemma canvas denoise (docs/models/diffusion-gemma.md): `pc.rows` is otherwise DEAD in this
     // shader (the dispatch grid already encodes the row via gl_WorkGroupID.y, so nothing here
     // ever needed the row COUNT) — repurposed as `canvas_lo+1` (0 = disabled) by
-    // `attention_kv_split`. When set, EVERY row attends the SAME fixed bidirectional range
+    // `attn_kv_split`. When set, EVERY row attends the SAME fixed bidirectional range
     // `[lo, kv_len)` — `qpos1` becomes `kv_len` (not this row's causal end) and `lo` is the
     // caller's value directly, ignoring the sliding-window formula entirely (the canvas mask
     // isn't a window relative to the query's own position — see `AttnMask::Canvas`'s doc).
@@ -280,14 +274,15 @@ void main() {
     // Record-once replay with a growing kv_len: chunk/n_chunks are baked at record, but ONE baked
     // chunk can't serve every depth (small chunks drown in per-workgroup overhead at deep kv; big
     // chunks under-occupy at shallow kv). Derive the SAME adaptive policy the re-recording path
-    // uses (~32 chunks/head, 64..512, floored by the baked minimum pc.chunk) from the LIVE kv_len.
+    // uses (~32 chunks/head, adaptive part capped at 512, never below the baked pc.chunk) from the
+    // LIVE kv_len.
     // The attn_live prologue dispatches EXACTLY nh·live workgroups (indirect), so the workgroup →
     // (head, chunk) decomposition must use the live count, NOT the baked pc.n_chunks (which is
     // only the pm/pl/pacc scratch stride).
     // Chunk the WINDOW's span, offset by `lo` — every dispatched chunk is fully in-window (the
     // attn_live prologue derives the identical span-based live count).
     uint span = kv_len - lo;
-    uint chunkv = max(pc.chunk, min(max(span / 32u, 64u), 512u));
+    uint chunkv = max(pc.chunk, min(max(span / 32u, 1u), 512u));
     uint live = (span + chunkv - 1u) / chunkv;
     uint hh = gl_WorkGroupID.x % g;
     uint rest = gl_WorkGroupID.x / g;
@@ -297,17 +292,19 @@ void main() {
     uint j0 = lo + c * chunkv;
     uint j1 = min(j0 + chunkv, kv_len);
 #else
+#ifndef ROWS_X
     uint hh = gl_WorkGroupID.x % g;
     uint rest = gl_WorkGroupID.x / g;
     uint c = rest % pc.n_chunks;
     uint kvh = rest / pc.n_chunks;
     uint h = kvh * g + hh;
+#endif
     // SWA chunk-grid base: the STATIC host path chunks only the rows' union window span
     // `[base, kv_len)` (`n_chunks` covers that span, not the full cache — see the adapter's
     // `swa_base`), so this MUST derive the identical base from the same pos/window inputs.
     // Canvas keeps base 0 (its chunk policy spans the full kv_len; `lo` rides the repurposed
     // rows slot instead). The plain-dyn variant (USE_PARAMS without SELF_CHUNK) keeps base 0
-    // too: its chunk grid is baked from the cache CAPACITY at record time and `attention_kv_dyn`
+    // too: its chunk grid is baked from the cache CAPACITY at record time and `attn_kv_dyn`
     // doesn't re-chunk per token (the window-aware replay path is SELF_CHUNK, handled above).
 #ifdef USE_PARAMS
     uint base = 0u;
@@ -325,8 +322,8 @@ void main() {
     // Key/value POSITION j lives at row j % rcap — the ring only ever recycles rows whose
     // positions the sliding-window mask (lo/j0) already excludes, so this mapping is exact. On a
     // full-context cache every processed j < kv_len <= rcap, so RROW is an identity there.
-    uint rcap = (pc.cap > 0u) ? pc.cap / (pc.nkv * hd) : 0u;
-#define RROW(j) ((rcap > 0u) ? ((j) % rcap) : (j))
+#include "attn_ring.glsl"
+    uint rcap = ATTN_RING_CAPACITY(hd);
     // QK via subgroup reduction (one key per subgroup-iteration; vec4 coalesced K reads). Each lane's
     // query vec4(s) are loop-invariant across keys → hold in registers (no q_sh, no barrier).
     uint sg = gl_SubgroupID;            // 0..1
@@ -371,7 +368,7 @@ void main() {
     // hd=256/512 fast QK (gemma4's per-layer dims; hd4==32 keeps its 4-key path above): the
     // compile-time-constant hd4 unrolls the per-key dot (no dynamic qreg index, literal strides)
     // and software-pipelines 2 keys — 4 (hd=256) / 8 (hd=512) independent loads in flight per
-    // lane before the dependent subgroupAdds. -DNO_HD_SPEC (INFR_NO_ATTN_HD=1) compiles these
+    // lane before the dependent subgroupAdds. -DNO_HD_SPEC (INFR_ATTN_HD_SPEC=0) compiles these
     // out for A/B against the general loop below.
     else if (hd4 == 64u) {
         uint kb = pc.nkv * 64u;

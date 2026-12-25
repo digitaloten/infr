@@ -2,15 +2,12 @@
 //!
 //! The Metal backend memoizes work derived from a bound weight buffer's *contents* — the f32
 //! dequant ([`MetalBackend::weight_cache`](crate::MetalBackend)) and the compact factored form
-//! ([`qui_cache`](crate::MetalBackend)). Both used to be keyed on
-//! `MTLBuffer::contents()`, a raw address.
+//! ([`qui_cache`](crate::MetalBackend)).
 //!
 //! **An address is not an identity.** Releasing an `MTLBuffer` returns its pages to Metal's
 //! allocator and a later `newBuffer` hands the same `contents()` pointer back for entirely
 //! different bytes, so an address-keyed entry is served for a weight it was never computed from —
-//! silently wrong weights, no error anywhere. (This backend has already been bitten by exactly that
-//! recycling: see the `Backend::compile` note about the decode-replay tape's
-//! bound-buffer-address fingerprint colliding across the MTP head's per-draft-step recompiles.)
+//! silently wrong weights, no error anywhere.
 //!
 //! So every allocation is stamped with a [`next_buffer_uid`] serial that is process-unique and
 //! never reused, and a cache hit is served only when the stored uid matches the bound buffer's.
@@ -30,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_BUFFER_UID: AtomicU64 = AtomicU64::new(1);
 
 /// Stamp the next allocation identity. See [`BufId::uid`].
-pub(crate) fn next_buffer_uid() -> u64 {
+pub fn next_buffer_uid() -> u64 {
     NEXT_BUFFER_UID.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -38,7 +35,7 @@ pub(crate) fn next_buffer_uid() -> u64 {
 /// `len` — the *slot*, which Metal recycles) plus *which* buffer it actually is (`uid` — the
 /// identity, which nothing recycles).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BufId {
+pub struct BufId {
     /// `MTLBuffer::contents()` of the underlying buffer. Stable for the buffer's lifetime, and
     /// re-handed-out to an unrelated buffer after it.
     pub(crate) addr: usize,
@@ -50,7 +47,7 @@ pub(crate) struct BufId {
 
 /// A `HashMap` from a buffer to state derived from that buffer's bytes, which only ever hands back
 /// state derived from *that* buffer. See the module docs.
-pub(crate) struct IdCache<V> {
+pub struct IdCache<V> {
     map: HashMap<(usize, usize), (u64, V)>,
 }
 

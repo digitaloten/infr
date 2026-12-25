@@ -27,11 +27,11 @@
 //!     leave: a driver REBUILD (or a distro rebuild) can keep `driverVersion` while changing the
 //!     cache UUID, and the reward for guessing wrong is a driver handed binaries it considers
 //!     valid-ish — undefined behavior, i.e. a hung ring, not an error. Cheap to check, so check it.
-//!   - `SHADER_SET_FINGERPRINT` (FNV-1a over every compiled SPIR-V blob — see build.rs): any
-//!     shader change discards the old file WHOLESALE instead of letting entries for retired
+//!   - `SHADER_SET_FINGERPRINT` (FNV-1a over every compiled SPIR-V blob — see build/codegen.rs):
+//!     any shader change discards the old file WHOLESALE instead of letting entries for retired
 //!     pipeline variants accumulate in the blob forever.
 //! - **The API calls**: `vkGetPipelineCacheData` to produce the payload, `vkCreatePipelineCache`
-//!   to consume it (in `lib.rs`), and the device-lost verdict on drop.
+//!   to consume it (in `init/pipeline_cache.rs`), and the device-lost verdict on drop.
 //! - **The DEBOUNCED mid-run saves.** Unique to Vulkan: the driver's cache GROWS during a run as
 //!   new pipelines are created, so the file must be rewritten periodically for a long-lived
 //!   process that never drops cleanly (a `serve` under SIGKILL). Metal's binary archive, by
@@ -71,17 +71,17 @@ fn cache_key(props: &vk::PhysicalDeviceProperties) -> Vec<u8> {
 
 /// Handle for one device's persisted pipeline cache: the shared on-disk cache plus Vulkan's
 /// mid-run save debounce. `None`-able at the call sites (config-disabled or no writable cache dir).
-pub(crate) struct PcachePersist {
+pub struct PcachePersist {
     cache: KernelCache,
     last_save: Mutex<Instant>,
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl PcachePersist {
     /// `~/.cache/infr/vk-pipeline-cache-{vendor:08x}-{device:08x}.bin` (XDG-aware) — keyed per
     /// device so a multi-GPU box never clobbers one GPU's cache with another's.
     ///
-    /// `disk` is `kernels.vulkan.pipeline_cache_disk` off the backend's `Config` (S5a): `false` ⇒
+    /// `disk` is `kernels.vulkan.pipeline_cache_disk` off the backend's `Config`: `false` ⇒
     /// no persistence, which is `None` here. `None` too when there is no XDG/HOME cache dir at all
     /// — Vulkan reports "no persistence available" rather than falling back to a temp dir, since
     /// its blob is re-saved throughout the run. The in-process cache handle is unaffected either
@@ -113,6 +113,7 @@ impl PcachePersist {
         if cache == vk::PipelineCache::null() {
             return;
         }
+        // SAFETY: `device` and `cache` are the backend's live objects.
         let Ok(blob) = (unsafe { device.get_pipeline_cache_data(cache) }) else {
             return;
         };
@@ -120,7 +121,16 @@ impl PcachePersist {
             return;
         }
         let _ = self.cache.store(&blob);
-        *self.last_save.lock().unwrap() = Instant::now();
+        *self
+            .last_save
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+    }
+
+    /// Disarm the `.seeded.*` tripwire without saving (used on init-failure unwind before any GPU
+    /// work ran, so the next launch does not mistake an init error for a GPU hang).
+    pub(crate) fn disarm(&self) {
+        self.cache.disarm();
     }
 
     /// TRIPWIRE step 2 (see [`infr_core::kernel_cache`]): the run is over. `device_lost` is the
@@ -151,7 +161,12 @@ impl PcachePersist {
     /// Is a mid-run save due? Vulkan-only bookkeeping — see the module doc for why Metal has no
     /// equivalent. Split out so a unit test can exercise the debounce without a live device.
     fn save_due(&self) -> bool {
-        self.last_save.lock().unwrap().elapsed().as_secs() >= SAVE_DEBOUNCE_SECS
+        self.last_save
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .elapsed()
+            .as_secs()
+            >= SAVE_DEBOUNCE_SECS
     }
 
     /// Debounced save for mid-run persistence (called after each NEW pipeline lands) — covers

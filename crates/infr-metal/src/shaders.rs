@@ -21,13 +21,39 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// A compiled compute pipeline together with the name of the kernel it was made from.
+///
+/// The dispatch sites take this, never a bare `ComputePipelineState`, so a kernel cannot be
+/// encoded without its name reaching [`MetalBackend::dispatched_kernel_names`]
+/// (`crate::MetalBackend`). Dereferences to the pipeline for the cap reads.
+#[derive(Clone)]
+pub struct Pso {
+    name: &'static str,
+    state: ComputePipelineState,
+}
+
+impl Pso {
+    /// The MSL function name this pipeline was created from.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+impl std::ops::Deref for Pso {
+    type Target = ComputePipelineState;
+
+    fn deref(&self) -> &ComputePipelineState {
+        &self.state
+    }
+}
+
 pub struct Pipelines {
     device: Device,
     library: Library,
     cache: Mutex<HashMap<&'static str, ComputePipelineState>>,
     /// The persisted `MTLBinaryArchive` this backend seeds pipeline creation from, or `None` when
     /// there is no cache this run (`kernels.metal.pipeline_cache = false`, a device without binary
-    /// archive support, no writable cache dir). `None` is the pre-RM behaviour exactly.
+    /// archive support, no writable cache dir). `None` creates every pipeline directly.
     archive: Option<ArchiveCache>,
     /// `prof.stages` (`INFR_PROF_STAGES`): print the compile/cache breakdown on drop.
     prof: bool,
@@ -45,11 +71,11 @@ pub struct Pipelines {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipelineCacheStats {
     /// `newLibraryWithSource:` — the MSL → AIR FRONT end, which is **not** cached and is paid on
-    /// every launch. See [`crate::pcache`] for why.
+    /// every launch. See the `pcache` module's doc for why.
     pub library: Duration,
     /// Wall time inside pipeline creation, summed over every kernel first used this run.
     pub pso: Duration,
-    /// Pipelines the persisted archive already held — the back-end compile this slice saves.
+    /// Pipelines the persisted archive already held — the back-end compile the cache saves.
     pub hits: u64,
     /// Pipelines the archive did not hold: compiled now, and added for the next launch.
     pub misses: u64,
@@ -69,9 +95,6 @@ pub struct PipelineCacheStats {
     pub served: BTreeMap<&'static str, bool>,
 }
 
-unsafe impl Send for Pipelines {}
-unsafe impl Sync for Pipelines {}
-
 /// The complete assembled MSL source — the ONE string the backend compiles. Public so the
 /// kernel-name tripwire test resolves names against exactly what the runtime compiles (a
 /// separately-maintained file list in the test would drift the same way a duplicated source
@@ -80,8 +103,8 @@ pub fn msl_source() -> String {
     // The IQ codebook grids (IQ2/IQ3) are generated from `infr_core::iquant_grids` — the SAME
     // tables the CPU dequant reads, so the native kernels stay bit-exact by construction rather
     // than by hand-transcribing 256..1024-entry tables into MSL. They must land before
-    // `linear.metal` (whose DEC16_IQ2XXS etc reference them): common + norms, then grids, then
-    // the rest in order.
+    // `linear_decode.metal` (whose DEC16_IQ2XXS etc reference them): common + norms, then grids,
+    // then the rest in order.
     let mut s = String::with_capacity(256 * 1024);
     s.push_str(MSL_PARTS[0]);
     s.push_str(MSL_PARTS[1]);
@@ -133,7 +156,7 @@ impl Pipelines {
         let opts = metal::CompileOptions::new();
         // Reference backend: prefer accurate transcendentals (sin/cos/tanh) over fast intrinsics so
         // results stay in tight numeric parity with the CPU interpreter. This is load-bearing for
-        // R1 parity AND is folded into the pipeline cache's key — an archive built with fast-math
+        // parity AND is folded into the pipeline cache's key — an archive built with fast-math
         // on must never be reloaded here.
         opts.set_fast_math_enabled(false);
         let src = msl_source();
@@ -194,9 +217,15 @@ impl Pipelines {
     /// a miss compiles as before and is added to the archive for next time. EVERY archive failure
     /// falls through to the original `newComputePipelineStateWithFunction:` call — the cache can
     /// cost a cold start, never a run.
-    pub fn get(&self, name: &'static str) -> Result<ComputePipelineState> {
-        if let Some(p) = self.cache.lock().unwrap().get(name) {
-            return Ok(p.clone());
+    ///
+    /// Looking a pipeline up is not dispatching it: this records nothing. The dispatch sites in
+    /// the executor record the name when they encode it.
+    pub fn get(&self, name: &'static str) -> Result<Pso> {
+        if let Some(state) = self.cache.lock().unwrap().get(name) {
+            return Ok(Pso {
+                name,
+                state: state.clone(),
+            });
         }
         let func = self
             .library
@@ -207,6 +236,7 @@ impl Pipelines {
             Some(a) => a.pipeline(&self.device, name, &func),
             None => (None, false),
         };
+        let hit = cached.is_some() && hit;
         let pso = match cached {
             Some(p) => p,
             None => self
@@ -225,7 +255,7 @@ impl Pipelines {
             s.served.insert(name, hit);
         }
         self.cache.lock().unwrap().insert(name, pso.clone());
-        Ok(pso)
+        Ok(Pso { name, state: pso })
     }
 }
 
@@ -240,7 +270,10 @@ impl Drop for Pipelines {
         if !self.prof {
             return;
         }
-        let s = self.stats.lock().unwrap();
+        let s = self
+            .stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (added, blob, broken) = match self.archive.as_ref() {
             Some(a) => a.stats(),
             None => (0, 0, false),
@@ -275,15 +308,16 @@ impl Drop for Pipelines {
 /// drifted (the string was restored in a rebase while new kernels landed only in the files),
 /// which silently disabled every kernel that existed only in the non-live copy — the pipeline
 /// cap-checks treat a missing function as "capability absent" and fall back, so nothing errors.
-const MSL_PARTS: [&str; 9] = [
+const MSL_PARTS: [&str; 10] = [
     include_str!("../shaders/common.metal"),
     include_str!("../shaders/elementwise_norms.metal"),
+    include_str!("../shaders/linear_decode.metal"),
     include_str!("../shaders/linear.metal"),
     include_str!("../shaders/moe.metal"),
     include_str!("../shaders/rope_ffn.metal"),
     include_str!("../shaders/attention.metal"),
     include_str!("../shaders/deltanet.metal"),
     include_str!("../shaders/kv_cache.metal"),
-    // Instantiates linear.metal's DEC16_* decode macros — must come after it.
+    // Instantiates linear_decode.metal's DEC16_* decode macros — must come after it.
     include_str!("../shaders/embed_gather.metal"),
 ];

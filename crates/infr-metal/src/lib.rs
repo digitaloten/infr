@@ -7,19 +7,20 @@
 //!
 //! Priorities are *correctness and clarity* first, then not being needlessly slow. Each op's
 //! arithmetic runs in a small Metal compute kernel over f32 `MTLBuffer`s, following `infr-cpu`'s
-//! dataflow closely so it stays in numeric parity (see `tests/parity.rs`).
+//! dataflow closely so it stays in numeric parity (see `tests/parity/`).
 //!
 //! To avoid a CPU↔GPU round-trip per op, graph tensors stay *resident on the device*: a per-forward
 //! executor (`exec::Resident`) tracks whether each tensor's current value is on the host or the
 //! device, encodes consecutive GPU ops into a single command buffer (Metal hazard-tracks the
-//! barriers), and only syncs to the host at a host-side op or the final write-back. Quantized
-//! `Op::Linear` weights are kept in the compact factored form (`dequant_factored`: bit-packed
-//! 4/6/8-bit codes + one i16 `(sc, m)` per 16 elems + one f16 `(d, dmin)` per quant block) and
-//! decoded inline by the `linear_quik*` kernels, so the kernels stay format-agnostic and never blow
-//! a quant weight up to f32. `INFR_PROF_OPS=1` prints a per-op / GPU-wall breakdown on drop;
-//! `=2` isolates per-op GPU wall by flushing after each op (distorts totals); `=3` samples
-//! stage-boundary GPU timestamps per op inside ONE command buffer — true in-context per-op GPU
-//! time (the decode tape is disabled so every token's ops are walked and attributed).
+//! barriers), and only syncs to the host at a host-side op or the final write-back. A quantized
+//! `Op::Linear` weight whose format has a native kernel (`exec`'s `NATIVE_QUANT_KERNELS`) is read
+//! from the bound GGUF blocks as they are; any other is kept in a compact factored form
+//! (`dequant_factored`) that the `linear_quik*` kernels decode inline. Neither blows a quant weight
+//! up to f32. `prof.ops` (`INFR_PROF_OPS`) prints a per-op / GPU-wall breakdown on drop;
+//! `prof.metal_device_time=flush` isolates per-op GPU wall by flushing after each op (distorts
+//! totals), and `=counters` samples stage-boundary GPU timestamps per op inside ONE command
+//! buffer, the in-context per-op GPU time (the decode tape is disabled so every token's ops are
+//! walked and attributed).
 //!
 //! Not bit-for-bit identical to the CPU everywhere: quantized `Op::Linear` reconstructs the exact
 //! `dequant` value but dots in f32, whereas the CPU path quantizes the *activation* to Q8 and uses
@@ -32,23 +33,27 @@ use infr_core::backend::{Backend, Bindings, BufferUsage, Capabilities, GraphPlan
 use infr_core::config::{Config, MetalCfg};
 use infr_core::error::Result;
 use infr_core::graph::Graph;
+use infr_core::tensor::TensorId;
 use metal::{Buffer as MtlBuffer, CommandQueue, Device};
 
 mod exec;
 mod idcache;
 mod pcache;
 mod pcache_blob;
+mod policy;
 mod profile;
+mod route;
 mod shaders;
 
 use idcache::{BufId, IdCache};
-pub use shaders::{msl_source, PipelineCacheStats};
+use policy::BackendId;
+pub use shaders::{PipelineCacheStats, msl_source};
 
 /// Terse local shorthand for the shared backend-error constructor.
 use infr_core::error::backend as be;
 
 /// A device buffer. On Apple Silicon `StorageModeShared` memory is CPU-visible, so `upload`/
-/// `download` are plain `memcpy`s against [`MtlBuffer::contents`].
+/// `download` are plain `memcpy`s against `MtlBuffer::contents`.
 pub struct MetalBuffer {
     raw: MtlBuffer,
     len: usize,
@@ -60,6 +65,8 @@ pub struct MetalBuffer {
     /// [`qui_cache`](MetalBackend::qui_cache)) must therefore compare uids, not pointers — see
     /// [`idcache`].
     uid: u64,
+    /// The backend that allocated it, the only one that takes it (see `MetalBackend::own_buf`).
+    owner: BackendId,
 }
 
 impl MetalBuffer {
@@ -73,11 +80,6 @@ impl MetalBuffer {
         }
     }
 }
-
-// MTLBuffer is documented thread-safe for the create/read/write use here; the raw pointer in the
-// metal-rs wrapper makes it neither Send nor Sync by default.
-unsafe impl Send for MetalBuffer {}
-unsafe impl Sync for MetalBuffer {}
 
 impl infr_core::backend::Buffer for MetalBuffer {
     fn len_bytes(&self) -> usize {
@@ -126,22 +128,26 @@ impl Drop for ProfileSuppression<'_> {
 }
 
 pub struct MetalBackend {
+    /// This backend's identity, stamped on every buffer it allocates.
+    id: BackendId,
+    /// Held by each `Backend` entry point that reads or writes a buffer's contents (`upload`,
+    /// `download`, `execute`, `execute_chain`), from before its first access until the GPU work it
+    /// submitted has been waited for, so no two of them run at once. Taken only there, never
+    /// below them, and before any other lock of this backend.
+    access: std::sync::Mutex<()>,
     device: Device,
     queue: CommandQueue,
     pipelines: shaders::Pipelines,
     /// Dequantized-weight cache: bound weight buffer → device f32 buffer. Weights are bound the
     /// same every step, so a quantized weight is dequantized once and reused.
     ///
-    /// Keyed on the buffer's IDENTITY, not its address (see [`idcache`]): this used to be a
-    /// `HashMap<contents() as usize, _>`, and a released `MTLBuffer`'s `contents()` pointer comes
-    /// straight back out of Metal's allocator for the next allocation — so any backend that saw a
-    /// weight buffer freed and a DIFFERENT weight land on its address was served the first
-    /// weight's dequant. Silently wrong weights, no error anywhere.
+    /// Keyed on the buffer's IDENTITY, not its address (see [`idcache`]): a released
+    /// `MTLBuffer`'s `contents()` pointer comes straight back out of Metal's allocator for the next
+    /// allocation, so an address key would serve one weight's dequant for another, silently.
     weight_cache: std::sync::Mutex<IdCache<std::sync::Arc<MtlBuffer>>>,
-    /// Native-quant weight cache (same keying and lifetime as `weight_cache`): a quantized weight
-    /// kept in its compact factored form — bit-packed 4/6/8-bit codes + i16 (sc, m) per 16 elems +
-    /// f16 (d, dmin) per quant block — that the `linear_quik*` kernels decode inline. ~6-8 bpw vs
-    /// f32's 32, and reconstructs the exact same value.
+    /// Quantized-weight cache (same keying and lifetime as `weight_cache`): what a `Linear` kernel
+    /// binds for a quantized weight (see `exec::QuiWeight`), the bound buffer itself where the
+    /// format has a native kernel and its factored form otherwise.
     qui_cache: std::sync::Mutex<IdCache<std::sync::Arc<exec::QuiWeight>>>,
     /// Active weight-load progress bar (see [`Backend::weight_progress`]): every
     /// `BufferUsage::Weights`/`HostWeights` allocation advances it (the funnel lives in `alloc`,
@@ -169,26 +175,25 @@ pub struct MetalBackend {
     /// single slot, same single-generation lifetime as the weight caches (one backend per
     /// generation, bindings stable across the decode loop).
     pub(crate) replay: std::sync::Mutex<Option<exec::Tape>>,
-    /// Op-scratch buffers reused across ops/executes (keyed by (f32 count, tag) — distinct tags
-    /// for same-size buffers alive in one op). Reuse across layers is safe: the batch's hazard
-    /// tracking orders each layer's writes after the previous layer's reads.
+    /// Which kernels were dispatched, for tests (see [`route`]); off, and one relaxed load per
+    /// dispatch, until a test turns it on.
+    pub(crate) dispatch_log: route::DispatchLog,
+    /// Op-scratch buffers reused across ops/executes: one per tag (distinct tags for buffers alive
+    /// at once in one op), with its capacity in f32s, grown per [`policy::scratch_capacity`] and
+    /// never shrunk. Reuse across layers is safe: the batch's hazard tracking orders each layer's
+    /// writes after the previous layer's reads.
     pub(crate) scratch:
-        std::sync::Mutex<std::collections::HashMap<(usize, u8), std::sync::Arc<metal::Buffer>>>,
+        std::sync::Mutex<std::collections::HashMap<u8, (usize, std::sync::Arc<metal::Buffer>)>>,
     /// The engine configuration this backend reads its knobs from — HANDED IN by the caller
-    /// ([`MetalBackend::new_with`], S6), held for the backend's whole life, and borrowed (never
-    /// cloned) at every read site, including the per-forward exec walk (`docs/config-plan.md`
-    /// R4/R6). The 15 `INFR_METAL_NO_*` kill-switches, `INFR_METAL_LMHEAD_MRV`,
-    /// `INFR_METAL_NODELTA`, `INFR_METAL_NOMOE` and the two profiler keys all come off it.
+    /// ([`MetalBackend::new_with`]), held for the backend's whole life, and borrowed (never
+    /// cloned) at every read site, including the per-forward exec walk. The
+    /// `INFR_METAL_*` kill-switches, `INFR_METAL_LMHEAD_MRV`, `INFR_METAL_DELTANET`,
+    /// `INFR_METAL_MOE` and the two profiler keys all come off it.
     cfg: Arc<Config>,
 }
 
-// MTLDevice / MTLCommandQueue are documented thread-safe; the pipeline states are immutable after
-// creation. The metal-rs wrappers are !Send/!Sync only because they hold raw obj-c pointers.
-unsafe impl Send for MetalBackend {}
-unsafe impl Sync for MetalBackend {}
-
 impl MetalBackend {
-    /// Borrowed engine configuration — a REFERENCE, never a clone (`docs/config-plan.md` R6).
+    /// Borrowed engine configuration — a REFERENCE, never a clone.
     ///
     /// `pub` so `infr-llama`'s seam and this crate's own probes read the knobs off the backend they
     /// already hold instead of growing a second env-sourced config.
@@ -196,7 +201,7 @@ impl MetalBackend {
         &self.cfg
     }
 
-    /// The Metal kernel-tier slice of [`cfg`](Self::cfg) — what `exec.rs` reads per op.
+    /// The Metal kernel-tier slice of [`cfg`](Self::cfg) — what the executor reads per op.
     pub(crate) fn metal(&self) -> &MetalCfg {
         &self.cfg.kernels.metal
     }
@@ -213,15 +218,15 @@ impl MetalBackend {
 
     /// Default constructor for callers with no [`Config`] to hand in — this crate's own GPU
     /// tests/probes and external library users. Resolves `Default` < environment once and forwards
-    /// to [`new_with`](Self::new_with). Fallible for the same reason `VulkanBackend::new` is (S5a):
-    /// the five LOUD keys are `Config`-sourced, so a layer error must not be swallowed.
+    /// to [`new_with`](Self::new_with). Fallible for the same reason `VulkanBackend::new` is:
+    /// the loud-on-error keys are `Config`-sourced, so a layer error must not be swallowed.
     pub fn new() -> Result<Self> {
         let layer = infr_core::config::ConfigLayer::env().map_err(|e| be(e.to_string()))?;
         Self::new_with(Arc::new(Config::load_from_layers(&[layer])))
     }
 
-    /// **The real constructor (S6).** Build a backend reading every knob — the profiler level, the
-    /// 15 kernel kill-switches, the DeltaNet/MoE escape hatches, the lm_head mrv ceiling — from the
+    /// **The real constructor.** Build a backend reading every knob — the profiler level, the
+    /// kernel kill-switches, the DeltaNet/MoE escape hatches, the lm_head mrv ceiling — from the
     /// `cfg` the caller hands in rather than the process environment.
     pub fn new_with(cfg: Arc<Config>) -> Result<Self> {
         let device = Device::system_default().ok_or_else(|| be("no Metal device found"))?;
@@ -244,7 +249,8 @@ impl MetalBackend {
                     .find(|cs| cs.name() == "timestamp");
                 if set.is_none() {
                     tracing::warn!(
-                        "[infr-metal] PROFILE=3: no timestamp counter set — falling back"
+                        "[infr-metal] prof.metal_device_time=counters: no timestamp counter set \
+                         — falling back"
                     );
                 }
                 set
@@ -258,15 +264,15 @@ impl MetalBackend {
         let queue = device.new_command_queue();
         let pipelines = shaders::Pipelines::build(&device, &cfg)?;
         Ok(Self {
+            id: BackendId::fresh(),
+            access: std::sync::Mutex::new(()),
             device,
             queue,
             pipelines,
             weight_cache: std::sync::Mutex::new(IdCache::default()),
             qui_cache: std::sync::Mutex::new(IdCache::default()),
             weight_pb: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            // The one cross-backend knob (`prof.ops` / `INFR_PROF_OPS`). This backend used to
-            // answer only to `INFR_METAL_PROFILE`, so the cross-backend profiling command line
-            // silently did nothing here.
+            // The cross-backend knob, so that one profiling command line works on every backend.
             profiling: cfg.prof.ops,
             flush_per_op: cfg.prof.metal_flush_per_op(),
             counter_set,
@@ -274,6 +280,7 @@ impl MetalBackend {
             ts_base,
             prof: std::sync::Mutex::new(profile::Profile::default()),
             replay: std::sync::Mutex::new(None),
+            dispatch_log: route::DispatchLog::default(),
             scratch: std::sync::Mutex::new(std::collections::HashMap::new()),
             cfg,
         })
@@ -283,6 +290,40 @@ impl MetalBackend {
     /// pipeline warmup and depth materialization do not contaminate measured forwards.
     pub fn suppress_profiling(&self) -> impl Drop + '_ {
         self.profile_gate.suppress()
+    }
+
+    /// Take the lock over the contents of this backend's buffers (see `access`).
+    fn lock_access(&self) -> std::sync::MutexGuard<'_, ()> {
+        // A holder that panicked left no GPU work running, which the SAFETY comments need: every
+        // commit is followed directly by its wait, with nothing between them that can panic. It
+        // may have left buffer contents part-way through a step, for the caller to discard.
+        self.access
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `b` as a buffer of this backend, or an error for one of any other.
+    fn own_buf<'a>(&self, b: &'a dyn infr_core::backend::Buffer) -> Result<&'a MetalBuffer> {
+        let buf = b
+            .as_any()
+            .downcast_ref::<MetalBuffer>()
+            .ok_or_else(|| be("metal backend: the buffer is not a Metal buffer"))?;
+        self.id.check_owns(buf.owner).map_err(be)?;
+        Ok(buf)
+    }
+
+    /// Refuses `bindings` that hold a buffer this backend did not allocate for a tensor of
+    /// `plan`'s graph, before anything reads one.
+    fn check_bindings(&self, plan: &dyn Plan, bindings: &Bindings) -> Result<()> {
+        let Some(p) = plan.as_any().downcast_ref::<GraphPlan>() else {
+            return Ok(());
+        };
+        for i in 0..p.graph.tensors.len() {
+            if let Some(b) = bindings.get(TensorId(i as u32)) {
+                self.own_buf(b)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn profiling_enabled(&self) -> bool {
@@ -301,7 +342,10 @@ impl MetalBackend {
 impl Drop for MetalBackend {
     fn drop(&mut self) {
         if self.profiling {
-            self.prof.lock().unwrap().print_summary();
+            self.prof
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .print_summary();
         }
     }
 }
@@ -325,7 +369,12 @@ impl Backend for MetalBackend {
         struct Scope(std::sync::Arc<std::sync::Mutex<Option<indicatif::ProgressBar>>>);
         impl Drop for Scope {
             fn drop(&mut self) {
-                if let Some(pb) = self.0.lock().unwrap().take() {
+                if let Some(pb) = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
                     pb.finish_and_clear();
                 }
             }
@@ -344,14 +393,20 @@ impl Backend for MetalBackend {
             coopmat_f16: None,
             f8: false,
             coopmat_f8: None,
+            f4_coopmat: false,
             i8: true,
             i8_dot: false,
             coopmat_i8: None,
             bf16: false,
+            bf16_dot: false,
             coopmat_bf16: None,
+            coopmat2: false,
+            coopvec: false,
+            coopvec_f16_f32: false,
             subgroup_min: 0,
             subgroup_max: 0,
             sg_pref: 0, // Vulkan-only shader-pick field; Metal exec arms pick their own kernels
+            subgroup_rotate: false,
             // Apple GPUs ARE integrated in the memory sense (`unified_memory` below says so), but
             // `integrated` here means "submits must stay under a GPU watchdog TDR" — the Vulkan/
             // amdgpu `gfx`-ring reset this guards against. Metal has no equivalent for compute and
@@ -359,9 +414,10 @@ impl Backend for MetalBackend {
             // for, so leave it false and keep Metal's chunk exactly as tuned.
             integrated: false,
             compute_units: 0,
-            buffer_device_address: false, // Metal backend has no Vulkan buffer-device-address path
+            default_ubatch: None,
             // Metal's per-threadgroup memory limit (MTLDevice.maxThreadgroupMemoryLength) — the
-            // analogue of Vulkan's maxComputeSharedMemorySize (typically 32 KB, 64 KB on Apple GPUs).
+            // analogue of Vulkan's maxComputeSharedMemorySize (typically 32 KB, 64 KB on Apple
+            // GPUs).
             max_shared_memory_bytes: self.device.max_threadgroup_memory_length() as u32,
             unified_memory: self.device.has_unified_memory(),
             // Eligible decode graphs are recorded once as a flat dispatch tape and re-encoded
@@ -369,17 +425,17 @@ impl Backend for MetalBackend {
             // positions buffer (see `exec::Tape`). The engine may compile the decode graph once
             // and re-execute it across the whole decode loop.
             decode_replay: true,
-            // The reference backend keeps the separate gate/up FFN form (no GatedActFused
-            // lowering); the runner's combined-gu upload stays Vulkan-only.
-            // One fused [2*nff, ne] gate+up Linear + GatedActFused per FFN — one dispatch and
-            // one contiguous weight stream instead of two.
+            // The runner uploads one [2*nff, ne] gate+up weight read by a single Linear and a
+            // `GatedActFused`, and, where the projections share a dtype, one wide QKV weight:
+            // fewer dispatches over one contiguous weight stream.
             combined_gu: true,
-            // Op::EmbedGather runs on-device (embed_gather.metal, DEC16_* native decode) for
-            // F16/BF16/Q8_0/Q4_0/Q5_0/Q4_K/Q6_K/IQ4_NL/IQ4_XS token_embd tables; the runner
-            // additionally format-gates via the shared embed_gather_supported list (see the
-            // exec arm for the dtypes outside the Metal set, which error loudly).
+            // `Op::EmbedGather` runs on-device (embed_gather.metal, the DEC16_* native decode).
+            // The runner asks for the dtypes in `infr_core::tensor::embed_gather_supported`;
+            // the exec arm refuses one that has no kernel here (`metal_embed_gather_kern`).
             embed_gather: true,
             gpu_sample: true,
+            gpu_sample_full_vocab: false,
+            gpu_penalties: false,
             // argmax_f32 is single-row (whole-buffer scan, no row offset); the MTP verify
             // accept keeps the host-logits path on Metal — see the Op::Argmax exec arm.
             argmax_rows: false,
@@ -395,7 +451,13 @@ impl Backend for MetalBackend {
             // Same write-back set as the CPU reference (`infr_core::exec::writes_back`): a mutated
             // f32 `Input` is copied back into its bound buffer at the end of the call.
             graph_input_inplace: true,
+            // No EXL3 kernel or dense upload is wired for Metal.
+            exl3: infr_core::Exl3Weights::Refused,
         }
+    }
+
+    fn memory(&self) -> Option<&dyn infr_core::backend::DeviceMemory> {
+        None
     }
 
     fn alloc(
@@ -404,22 +466,24 @@ impl Backend for MetalBackend {
         usage: BufferUsage,
     ) -> Result<Box<dyn infr_core::backend::Buffer>> {
         let len = bytes.max(4);
-        let raw = self
-            .device
-            .new_buffer(len as u64, metal::MTLResourceOptions::StorageModeShared);
-        // calloc contract: MTL buffers are not guaranteed zeroed; memset the (host-visible) contents.
+        let raw = new_shared_buffer(&self.device, len)?;
+        // calloc contract: MTL buffers are not guaranteed zeroed; memset the (host-visible)
+        // contents.
+        // SAFETY: `raw` was just allocated `len` bytes long in shared storage, and no one else
+        // holds it.
         unsafe { std::ptr::write_bytes(raw.contents() as *mut u8, 0u8, len) };
         // Advance the weight-load progress bar (if a scope is open) — the single funnel every
         // weight upload passes through (mirrors the Vulkan backend).
-        if matches!(usage, BufferUsage::Weights | BufferUsage::HostWeights) {
-            if let Some(pb) = self.weight_pb.lock().unwrap().as_ref() {
-                pb.inc(bytes as u64);
-            }
+        if matches!(usage, BufferUsage::Weights | BufferUsage::HostWeights)
+            && let Some(pb) = self.weight_pb.lock().unwrap().as_ref()
+        {
+            pb.inc(bytes as u64);
         }
         Ok(Box::new(MetalBuffer {
             raw,
             len,
             uid: idcache::next_buffer_uid(),
+            owner: self.id,
         }))
     }
 
@@ -431,10 +495,9 @@ impl Backend for MetalBackend {
         // Opt-out: skip the zero-fill. Debug builds poison with 0xFF (= NaN as f32) so a misuse
         // (read-before-write) surfaces loudly in tests instead of relying on lucky zeros.
         let len = bytes.max(4);
-        let raw = self
-            .device
-            .new_buffer(len as u64, metal::MTLResourceOptions::StorageModeShared);
+        let raw = new_shared_buffer(&self.device, len)?;
         #[cfg(debug_assertions)]
+        // SAFETY: as in `alloc`: a new shared-storage buffer of `len` bytes.
         unsafe {
             std::ptr::write_bytes(raw.contents() as *mut u8, 0xFFu8, len)
         };
@@ -442,14 +505,19 @@ impl Backend for MetalBackend {
             raw,
             len,
             uid: idcache::next_buffer_uid(),
+            owner: self.id,
         }))
     }
 
     fn upload(&self, dst: &dyn infr_core::backend::Buffer, src: &[u8]) -> Result<()> {
-        let b = metal_buf(dst);
+        let b = self.own_buf(dst)?;
         if src.len() > b.len {
             return Err(be(format!("upload: src {} > buffer {}", src.len(), b.len)));
         }
+        let _access = self.lock_access();
+        // SAFETY: `src` fits the buffer (checked above). No API hands out a slice into a
+        // buffer's memory, so `src` does not overlap it. The buffer is this backend's and the
+        // access lock is held, so nothing else reads or writes it meanwhile.
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), b.raw.contents() as *mut u8, src.len());
         }
@@ -457,7 +525,7 @@ impl Backend for MetalBackend {
     }
 
     fn download(&self, src: &dyn infr_core::backend::Buffer, dst: &mut [u8]) -> Result<()> {
-        let b = metal_buf(src);
+        let b = self.own_buf(src)?;
         if dst.len() > b.len {
             return Err(be(format!(
                 "download: dst {} > buffer {}",
@@ -465,6 +533,10 @@ impl Backend for MetalBackend {
                 b.len
             )));
         }
+        let _access = self.lock_access();
+        // SAFETY: `dst` is no longer than the buffer (checked above), and it cannot be a view
+        // of the buffer's memory, as no API hands one out. The buffer is this backend's and the
+        // access lock is held, so nothing writes it meanwhile.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 b.raw.contents() as *const u8,
@@ -476,12 +548,12 @@ impl Backend for MetalBackend {
     }
 
     fn compile(&self, graph: &Graph) -> Result<Box<dyn Plan>> {
+        infr_core::graph::check_norm_weights_f32(graph)
+            .and_then(|()| infr_core::graph::check_freq_factors(graph))
+            .map_err(|e| be(format!("metal backend: {e}")))?;
         // Invalidate any recorded decode-replay tape: it belongs to the PREVIOUSLY compiled
-        // plan, and the tape only matches on a (op-sequence, bound-buffer-address) fingerprint —
-        // which can COLLIDE across independent compile+execute calls once the allocator reuses a
-        // freed buffer's address, replaying a structurally-stale tape (observed: the MTP head
-        // forward, which recompiles a decode-shaped graph every draft step with fresh IO buffers,
-        // intermittently got a garbage/zeroed replay of an earlier forward). The seam's decode
+        // plan. Its fingerprint hashes allocation uids, so another graph's buffers cannot match it,
+        // and clearing here keeps a tape from outliving its plan. The seam's decode
         // loop — the ONLY intended replay user — compiles its plan ONCE and executes it per
         // token, so its tape survives and still replays; anything that recompiles gets a clean
         // slate and records afresh.
@@ -490,6 +562,8 @@ impl Backend for MetalBackend {
     }
 
     fn execute(&self, plan: &dyn Plan, bindings: &Bindings) -> Result<()> {
+        self.check_bindings(plan, bindings)?;
+        let _access = self.lock_access();
         self.execute_graph(plan, bindings)
     }
 
@@ -499,18 +573,65 @@ impl Backend for MetalBackend {
         bindings: &Bindings,
         n: usize,
     ) -> Result<Option<Vec<u32>>> {
+        self.check_bindings(plan, bindings)?;
+        let _access = self.lock_access();
         self.execute_graph_chain(plan, bindings, n)
+    }
+
+    /// `true` when `execute` either replays the recorded tape for this graph over these bindings
+    /// (`replay_capable`: the graph's shape, the bound buffers, the profiling mode and the
+    /// device's pipeline limits decide it) or walks it statically with every position taken
+    /// from the bound positions buffer (`policy::static_walk_live_positions`).
+    fn decode_replay_ready(&self, plan: &dyn Plan, bindings: &Bindings) -> bool {
+        self.check_bindings(plan, bindings).is_ok() && self.plan_replays(plan, bindings)
     }
 
     fn sync(&self) -> Result<()> {
         Ok(())
     }
+
+    /// The f16 flash prefill kernels read whole KV blocks; a cache padded to their block holds
+    /// every row they read, so the read-fit gate in the attention arm admits them for an ordinary
+    /// prefill (see `policy::KV_ROW_ALIGN`).
+    fn kv_row_align(&self) -> infr_core::KvRowAlign {
+        infr_core::KvRowAlign::always(policy::KV_ROW_ALIGN)
+    }
 }
 
+/// A new shared-storage buffer of `len` bytes, or an error naming the size.
+///
+/// Metal answers a request it cannot meet (longer than the device's maximum buffer length, or out
+/// of memory) with nil rather than an error, and `metal::Buffer` wraps a non-null pointer, so the
+/// nil has to be caught on the raw return before anything wraps or writes through it.
+fn new_shared_buffer(device: &metal::DeviceRef, len: usize) -> Result<MtlBuffer> {
+    use metal::foreign_types::ForeignType;
+    use objc::{msg_send, sel, sel_impl};
+    let max = device.max_buffer_length();
+    if len as u64 > max {
+        return Err(be(format!(
+            "Metal buffer of {len} bytes exceeds this device's maximum buffer length ({max} bytes)"
+        )));
+    }
+    let options = metal::MTLResourceOptions::StorageModeShared.bits();
+    // `new…` returns a +1 object, owned by the `MtlBuffer` that releases it on drop.
+    // SAFETY: the selector is `MTLDevice`'s, with `NSUInteger` length and options.
+    let raw: *mut metal::MTLBuffer =
+        unsafe { msg_send![device, newBufferWithLength: len as u64 options: options] };
+    if raw.is_null() {
+        return Err(be(format!(
+            "Metal could not allocate a {len}-byte buffer (device memory exhausted)"
+        )));
+    }
+    // SAFETY: `raw` is a non-null `MTLBuffer` that this call owns.
+    Ok(unsafe { MtlBuffer::from_ptr(raw) })
+}
+
+/// A bound buffer as the executor reads it; `MetalBackend::check_bindings` has refused any other
+/// kind at the entry point.
 fn metal_buf(b: &dyn infr_core::backend::Buffer) -> &MetalBuffer {
     b.as_any()
         .downcast_ref::<MetalBuffer>()
-        .expect("metal backend: buffer is not a MetalBuffer (mixed backends?)")
+        .expect("metal backend: a bound buffer passed `check_bindings`")
 }
 
 #[cfg(test)]

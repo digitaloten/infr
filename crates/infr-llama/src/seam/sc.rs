@@ -1,34 +1,35 @@
-//! DiffusionGemma self-conditioning: the Phase-A host self-cond MLP + Phase-B in-graph
-//! soft-embedding weight builder, and the canvas-denoise request/plan-cache types. Pure-move
-//! split of `seam.rs` — see `super` for the module overview.
+//! DiffusionGemma self-conditioning: the host self-cond MLP, the in-graph soft-embedding weight
+//! builder, and the canvas-denoise request and plan-cache types.
 use super::runner::DecodeHandles;
 use crate::Config;
-use anyhow::{anyhow, Result as AResult};
-use infr_core::backend::{Backend, Buffer, BufferUsage, Plan};
+use anyhow::{Result as AResult, anyhow};
+use infr_core::backend::{Backend, Bindings, Buffer, BufferUsage, Plan};
+use infr_core::graph::{Graph, Op};
+use infr_core::tensor::{DType, TensorDesc, TensorId};
 
-/// Phase-A perf: one (canvas_len, prompt_len)-shaped DiffusionGemma canvas-denoise graph, compiled
-/// once and replayed across every denoise step that shares the shape (see the `denoise_req` branch
-/// in `generate_dense_backend`). `cc` (canvas length) never changes within a session — it's the
+/// One (canvas_len, prompt_len)-shaped DiffusionGemma canvas-denoise graph, compiled once and
+/// replayed across every denoise step that shares the shape (see the `denoise_req` branch in
+/// `generate_dense_backend`). `cc` (canvas length) never changes within a session — it's the
 /// model's fixed `canvas_length` — and `p` (prompt length) only changes when a block commits and
 /// the next block's prefill grows the prefix. So within one block every step hits this cache: only
 /// the canvas hidden/positions get re-uploaded into the buffers held here, the plan itself replays.
 pub(super) struct DenoiseCache {
     pub(super) cc: usize,
     pub(super) p: usize,
-    /// Phase-B/D perf: whether this plan bakes the in-graph SC subgraph (`gpu_sc: Some(true)` — see
-    /// `build`'s doc). Always `false` on CPU (its graph never varies with SC). A DIFFERENT
+    /// Whether this plan bakes the in-graph SC subgraph (`gpu_sc: Some(true)` — see
+    /// `build_graph`'s doc). Always `false` on CPU (its graph never varies with SC). A DIFFERENT
     /// graph shape from the no-SC plan (extra ops + an extra weight/input), so it's part of the
     /// cache key: step 0 (no SC) and steps 1+ (SC on) hit two separate cached plans instead of one
-    /// runtime-gated plan — see docs/diffusion-gemma.md's Phase-B "two-plan" note.
+    /// runtime-gated plan — see docs/models/diffusion-gemma.md.
     pub(super) sc: bool,
     pub(super) plan: Box<dyn Plan>,
     pub(super) dh: DecodeHandles,
     pub(super) hidden_buf: Box<dyn Buffer>,
     pub(super) pos_buf: Box<dyn Buffer>,
-    /// Perf (Vulkan — docs/diffusion-gemma.md's Phase-B "sc round-trip" elimination): `None` on
-    /// Vulkan, which binds `dh.logits` to `SeamKv::sc_ping` (a session-persistent ping-pong pair)
-    /// instead of a buffer owned by this per-plan cache — see the denoise call site. `Some` on
-    /// Metal/CPU, which keep the original per-plan-owned output buffer.
+    /// `None` on Vulkan (docs/models/diffusion-gemma.md), which binds `dh.logits` to
+    /// `SeamKv::sc_ping` (a session-persistent ping-pong pair) instead of a buffer owned by this
+    /// per-plan cache — see the denoise call site. `Some` on Metal/CPU, which keep the original
+    /// per-plan-owned output buffer.
     pub(super) logits_buf: Option<Box<dyn Buffer>>,
     /// Per-step host-premultiplied previous canvas logits `[cc, vocab]` — `Some` only on the
     /// Metal `sc` path (`plan_sc && !dyn_sc`). Vulkan's `dyn_sc` path reads `SeamKv::sc_ping`
@@ -36,7 +37,99 @@ pub(super) struct DenoiseCache {
     pub(super) sc_logits_buf: Option<Box<dyn Buffer>>,
 }
 
-/// Phase-A perf: DiffusionGemma's self-conditioning gated-MLP weights, dequantized ONCE (see
+/// The one-op graph of [`Op::EbSample`] over `[rows, vocab]` canvas logits, run on each step's
+/// freshly written logits after that step's forward. It depends on the canvas length and the
+/// model's vocabulary only, so a session keeps it (`SeamKv::eb_plan`) across the canvas plan's
+/// rebuilds.
+pub(super) struct EbPlan {
+    plan: Box<dyn Plan>,
+    /// The canvas length the plan was compiled for.
+    pub(super) rows: usize,
+    x: TensorId,
+    draws: TensorId,
+    argmax: TensorId,
+    entropy: TensorId,
+    sampled: TensorId,
+}
+
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+impl EbPlan {
+    pub(super) fn new(be: &dyn Backend, rows: usize, vocab: usize) -> AResult<Self> {
+        let f32d = |shape| TensorDesc::new(shape, DType::F32);
+        let mut g = Graph::new();
+        let x = g.input(f32d(vec![rows, vocab]));
+        let draws = g.input(f32d(vec![rows + 1]));
+        let [argmax, entropy, sampled] = [(); 3].map(|()| g.output(f32d(vec![rows])));
+        g.push(Op::EbSample {
+            x,
+            draws,
+            dst_argmax: argmax,
+            dst_entropy: entropy,
+            dst_sampled: sampled,
+            rows: rows as u32,
+            n: vocab as u32,
+        });
+        Ok(Self {
+            plan: be.compile(&g).map_err(|e| anyhow!("{e}"))?,
+            rows,
+            x,
+            draws,
+            argmax,
+            entropy,
+            sampled,
+        })
+    }
+
+    /// Reduce `logits` with the host-drawn uniforms `u`, one per row, under `temp_inv`.
+    pub(super) fn run(
+        &self,
+        be: &dyn Backend,
+        logits: &dyn Buffer,
+        u: &[f32],
+        temp_inv: f32,
+    ) -> AResult<EbReduced> {
+        let rows = self.rows;
+        if u.len() != rows {
+            return Err(anyhow!(
+                "denoise: u length {} != {rows} (canvas rows)",
+                u.len()
+            ));
+        }
+        let mut draws = u.to_vec();
+        draws.push(temp_inv);
+        let alloc = |bytes, usage| be.alloc(bytes, usage).map_err(|e| anyhow!("{e}"));
+        let draws_buf = alloc(draws.len() * 4, BufferUsage::Staging)?;
+        be.upload(draws_buf.as_ref(), bytemuck::cast_slice(&draws))
+            .map_err(|e| anyhow!("{e}"))?;
+        let argmax_buf = alloc(rows * 4, BufferUsage::Readback)?;
+        let entropy_buf = alloc(rows * 4, BufferUsage::Readback)?;
+        let sampled_buf = alloc(rows * 4, BufferUsage::Readback)?;
+        let mut b = Bindings::new();
+        b.bind(self.x, logits);
+        b.bind(self.draws, draws_buf.as_ref());
+        b.bind(self.argmax, argmax_buf.as_ref());
+        b.bind(self.entropy, entropy_buf.as_ref());
+        b.bind(self.sampled, sampled_buf.as_ref());
+        be.execute(self.plan.as_ref(), &b)
+            .map_err(|e| anyhow!("{e}"))?;
+        let mut argmax = vec![0u32; rows];
+        be.download(argmax_buf.as_ref(), bytemuck::cast_slice_mut(&mut argmax))
+            .map_err(|e| anyhow!("{e}"))?;
+        let mut entropy = vec![0f32; rows];
+        be.download(entropy_buf.as_ref(), bytemuck::cast_slice_mut(&mut entropy))
+            .map_err(|e| anyhow!("{e}"))?;
+        let mut sampled = vec![0u32; rows];
+        be.download(sampled_buf.as_ref(), bytemuck::cast_slice_mut(&mut sampled))
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(EbReduced {
+            argmax,
+            entropy,
+            sampled,
+        })
+    }
+}
+
+/// DiffusionGemma's self-conditioning gated-MLP weights, dequantized ONCE (see
 /// `SeamKv::self_cond_w`) instead of on every `diffusion_self_cond` call.
 pub(super) struct SelfCondWeights {
     pub(super) pre_norm: Vec<f32>,
@@ -47,11 +140,37 @@ pub(super) struct SelfCondWeights {
     /// vocab-tiled loop is L3-BANDWIDTH-bound (each canvas row re-reads the tile from L3 —
     /// FMA alone measured neutral), so halving the element width halves the traffic. Same
     /// precision as the reference, whose `sc_embT` is f16 (its CPU matmul then also converts
-    /// through f16). ~1.5 GB for gemma's 262k vocab, built once per session.
+    /// through f16). Built once per session.
     pub(super) emb16: Vec<u16>,
 }
 
-/// DiffusionGemma self-conditioning block (Phase 2 — see docs/diffusion-gemma.md's "Self-
+/// Size `ping` — the denoise loop's ping-pong canvas-logits pair (`SeamKv::sc_ping`) — for a
+/// `bytes`-byte `[cc, vocab]` output, allocating it on first use and REallocating it when the
+/// canvas length changed: each step binds a buffer as the whole `[cc, vocab]` LM-head output, so a
+/// pair sized for a shorter canvas would be written past its end. `ready` makes whatever goes with
+/// a new pair (zeroed: it holds no previous step's logits) before the pair is stored, so an error
+/// from it, like one from an allocation, leaves `ping` as it was.
+pub(super) fn ensure_sc_ping(
+    be: &dyn Backend,
+    ping: &mut Option<[Box<dyn Buffer>; 2]>,
+    bytes: usize,
+    ready: impl FnOnce(&[Box<dyn Buffer>; 2]) -> AResult<()>,
+) -> AResult<()> {
+    if ping.as_ref().is_some_and(|p| p[0].len_bytes() == bytes) {
+        return Ok(());
+    }
+    let pair = [
+        be.alloc(bytes, BufferUsage::Staging)
+            .map_err(|e| anyhow!("{e}"))?,
+        be.alloc(bytes, BufferUsage::Staging)
+            .map_err(|e| anyhow!("{e}"))?,
+    ];
+    ready(&pair)?;
+    *ping = Some(pair);
+    Ok(())
+}
+
+/// DiffusionGemma self-conditioning block (see docs/models/diffusion-gemma.md's "Self-
 /// conditioning is ON by default" and the reference's `dg_canvas_embed`): given the PREVIOUS
 /// step's raw canvas logits `[cc, vocab]`, returns the additive signal `sc_sig` (`[cc, ne]`) the
 /// caller adds to the scaled canvas embedding before the weightless rms-norm.
@@ -62,16 +181,15 @@ pub(super) struct SelfCondWeights {
 /// directly against the CPU runner's already-dequantized `token_embd` table (a vocab-tiled
 /// threaded GEMM — see the `SC_VT` comment in the body) rather than materializing the
 /// reference's second on-device transposed-embedding
-/// weight (`sc_embT`, ~1.4 GB). CPU keeps this host path (this function). Phase-B moved the
-/// Vulkan denoise path's SC block IN-GRAPH instead (a `sc_embT` device weight + `Op::Softmax` +
-/// `Op::Linear`/`Op::GatedAct` — see the SC subgraph in `build` and `build_sc_embt` below) since
-/// the host matvec here was ~85% of every Vulkan denoise step's wall time (see
-/// `INFR_PROF_STAGES`'s breakdown); Phase-D widened the same in-graph path to Metal (see
-/// `gpu_sc`'s call site below — Metal's Softmax/Linear ops already cover this shape and dtype).
+/// weight (`sc_embT`). CPU keeps this host path (this function). The Vulkan denoise path runs
+/// its SC block IN-GRAPH instead (a `sc_embT` device weight + `Op::Softmax` +
+/// `Op::Linear`/`Op::GatedAct` — see the SC subgraph in `emit_prologue` and `build_sc_embt` below)
+/// since the host matvec here was most of a Vulkan denoise step's wall time, and Metal takes the
+/// same in-graph path (see `ScMode` in `runner/denoise.rs`: Metal's Softmax/Linear ops already
+/// cover this shape and dtype).
 ///
-/// Phase-A perf: `scw` is the ONE-TIME dequant of the four self-cond tensors (see
-/// `SeamKv::self_cond_w`) — this used to re-dequantize all four on EVERY call.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+/// `scw` is the ONE-TIME dequant of the self-cond tensors (see `SeamKv::self_cond_w`).
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub(super) fn diffusion_self_cond(
     scw: &SelfCondWeights,
     c: &Config,
@@ -98,10 +216,13 @@ pub(super) fn diffusion_self_cond(
             let mx = logits_row
                 .iter()
                 .fold(f32::NEG_INFINITY, |m, &v| m.max(v * temp_inv));
-            let mut denom = 0f32;
             for (p, &v) in pr.iter_mut().zip(logits_row) {
-                *p = (v * temp_inv - mx).exp();
-                denom += *p;
+                *p = v * temp_inv - mx;
+            }
+            infr_core::math::exp_slice(pr);
+            let mut denom = 0f32;
+            for &p in pr.iter() {
+                denom += p;
             }
             for p in pr.iter_mut() {
                 *p /= denom;
@@ -110,11 +231,10 @@ pub(super) fn diffusion_self_cond(
     // soft = (probs @ token_embd) — a [ne] weighted sum over ALL vocab rows per canvas row
     // (token_embd is row-major [vocab, ne], already fully dequantized in host memory).
     //
-    // TILED over vocab: the naive per-row loop streams the whole [vocab, ne] f32 table (~2 GB for
-    // gemma's 262k vocab) once per canvas row — cc=256 rows ≈ 540 GB of DRAM traffic, which alone
-    // was ~47% of every denoise step. Instead each `SC_VT`-row embedding tile (SC_VT·ne·4 B ≈
-    // 16 MB — L3-resident) is consumed by ALL cc rows while hot, so the table streams from DRAM
-    // ONCE per step. The accumulation uses FMA (`mul_add`): once the tiling made this loop
+    // TILED over vocab: the naive per-row loop streams the whole [vocab, ne] f32 table once per
+    // canvas row, so the DRAM traffic grows with the canvas. Instead each `SC_VT`-row embedding
+    // tile (L3-resident) is consumed by ALL cc rows while hot, so the table streams from DRAM ONCE
+    // per step. The accumulation uses FMA (`mul_add`): once the tiling made this loop
     // compute-bound, the unfused mul+add pair was the ceiling — the reference (llama.cpp) runs
     // this very matmul as f16 weights with FMA accumulation, so f32+FMA is strictly MORE precise
     // than upstream. Per-(row, e) accumulation order over v is still fixed (ascending).
@@ -171,8 +291,8 @@ pub(super) fn diffusion_self_cond(
             let normed = &normed_all[row * ne..(row + 1) * ne];
             let gd: f32 = grow.iter().zip(normed).map(|(&w, &x)| w * x).sum();
             let ud: f32 = urow.iter().zip(normed).map(|(&w, &x)| w * x).sum();
-            // gelu_pytorch_tanh, matching `infr_cpu::act_fn(Activation::Gelu, ..)` exactly.
-            let gelu = 0.5 * gd * (1.0 + (0.797_884_6 * (gd + 0.044715 * gd * gd * gd)).tanh());
+            // gelu_pytorch_tanh, the CPU backend's gated GELU exactly.
+            let gelu = infr_core::math::gelu_tanh(gd);
             *a = gelu * ud;
         }
     });
@@ -199,7 +319,7 @@ pub(super) fn diffusion_self_cond(
     Ok(sig)
 }
 
-/// Phase-B perf: build the in-graph SC soft-embedding weight ONCE (see `SeamKv::sc_embt`) —
+/// Build the in-graph SC soft-embedding weight ONCE (see `SeamKv::sc_embt`) —
 /// `token_embd` (already dequantized to f32 host-side, row-major `[vocab, ne]`) TRANSPOSED to f16
 /// `[ne, vocab]` row-major (row `e` holds embedding dim `e` across every vocab token), matching
 /// `Op::Linear`'s `weight: [out_f, in_f]` convention exactly like the reference's `sc_embT` /
@@ -207,7 +327,7 @@ pub(super) fn diffusion_self_cond(
 /// dtype on the host, while this runner already has it in f32 (`token_embd`), so this is a plain
 /// transpose+cast. Threaded over embedding rows (each row's inner loop reads `token_embd` with a
 /// `ne`-element stride — cache-unfriendly, but this runs ONCE per session).
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub(super) fn build_sc_embt(
     be: &dyn Backend,
     token_embd: &[f32],
@@ -230,16 +350,16 @@ pub(super) fn build_sc_embt(
     Ok(std::sync::Arc::from(buf))
 }
 
-/// Phase-2 DiffusionGemma canvas-denoise request (see docs/diffusion-gemma.md): short-circuits
+/// DiffusionGemma canvas-denoise request (see docs/models/diffusion-gemma.md): short-circuits
 /// `generate_dense_backend` into ONE forward over the `canvas_tokens.len()` canvas rows, reusing
 /// the session's already-prefilled prompt KV (rows `0..P`, `P = state.cached.len()` — the prior
 /// causal prefill call's materialized prompt). Mirrors the `verify` early-return below (same
 /// short-circuit style) but for the bidirectional canvas mask + decoder scalars + self-cond.
-pub(crate) struct DenoiseReq<'a> {
+pub struct DenoiseReq<'a> {
     pub canvas_tokens: &'a [u32],
     /// Previous step's raw (pre-softmax, post-softcap) canvas logits `[C * vocab]`, for self-
     /// conditioning. `None` = SC off (`sc_use = 0`, matching the reference's step-0 gate).
-    /// Perf slice 3 (Vulkan `dyn_sc`): the VALUES are only ever read when `!dyn_sc` (the length
+    /// On Vulkan (`dyn_sc`) the VALUES are only ever read when `!dyn_sc` (the length
     /// check below is scoped accordingly) — on the Vulkan ping path this is `Some` purely as a
     /// presence marker (see `EbReduced`'s doc), so it may be a placeholder slice of any length.
     pub sc_logits: Option<&'a [f32]>,
@@ -250,30 +370,27 @@ pub(crate) struct DenoiseReq<'a> {
     /// GPU reducer ran this call (`reduced` comes back `Some`), in which case this is left empty
     /// (no full download — see `u`'s doc).
     pub out_logits: &'a mut Vec<f32>,
-    /// Perf slice 3 (docs/diffusion-gemma.md): `Some` when the caller wants THIS step's raw logits
-    /// reduced on-GPU into {argmax, entropy, sampled} instead of downloaded whole (see
-    /// `Backend::eb_sample_reduce`) — `Some(u)` where `u` is `canvas_tokens.len()` host-drawn
-    /// uniform `[0,1)` floats (the seeded CDF-inversion draw, `Rng::next_f32_01` per canvas row).
-    /// `None` (CPU/Metal sessions) always takes the ordinary full-logits path. Even when `Some`,
-    /// the backend may not support the reducer (falls back to full logits) — check `reduced`.
+    /// `Some` when the caller wants THIS step's raw logits
+    /// reduced on the backend into {argmax, entropy, sampled} instead of downloaded whole (see
+    /// [`Op::EbSample`]) — `Some(u)` where `u` is `canvas_tokens.len()` host-drawn uniform
+    /// `[0,1)` floats (the seeded CDF-inversion draw, `Rng::next_f32_01` per canvas row). `None`
+    /// takes the ordinary full-logits path, as the CPU and Metal sessions do.
     pub u: Option<&'a [f32]>,
     /// This step's sampler temperature divisor (`softmax(raw * sample_temp_inv)`, i.e.
     /// `denoise_block`'s local `temp_inv` — NOT `Self::temp_inv`, which is the PREVIOUS step's
     /// self-conditioning divisor). Only meaningful when `u` is `Some`.
     pub sample_temp_inv: f32,
-    /// Filled `Some` iff the GPU reducer actually ran this call (`u.is_some()` AND the backend
-    /// supports it) — see `u`'s doc. `None` on entry; still `None` on return means the caller
-    /// must read the (fully populated) `out_logits` instead.
+    /// Filled `Some` iff the reducer ran this call, which is when `u` is `Some`. `None` on entry;
+    /// still `None` on return means the caller must read the (fully populated) `out_logits`
+    /// instead.
     pub reduced: &'a mut Option<EbReduced>,
 }
 
-/// Perf slice 3 (docs/diffusion-gemma.md, `Backend::eb_sample_reduce`): one denoise step's sampler
-/// state reduced entirely on-GPU, one entry per canvas row — the `argmax`/`entropy`/`sampled`
-/// triple `diffusion.rs::denoise_block`'s host `per_pos` closure used to compute from the FULL
-/// downloaded `[C, vocab]` logits. Mirrors that closure's math exactly (NOT bit-identical — see
-/// `Backend::eb_sample_reduce`'s doc); `sampled[pos]` is only ever consumed by the caller for
-/// positions this step's entropy bound actually ACCEPTS (see `denoise_block`'s accept loop) — the
-/// renoise path never reads GPU data.
+/// One denoise step's sampler state reduced on the backend, one entry per canvas row — the
+/// `argmax`/`entropy`/`sampled` triple `diffusion.rs::denoise_block`'s host reduction computes from
+/// the FULL downloaded `[C, vocab]` logits. The same math; a GPU's bits differ (see the op's doc).
+/// `sampled[pos]` is only ever consumed by the caller for positions this step's entropy bound
+/// actually ACCEPTS (see `denoise_block`'s accept loop) — the renoise path never reads it.
 // `pub` (not `pub(crate)`): both types below flow through `DiffusionSession::denoise`'s return
 // type, and that trait is `pub` (`crate::diffusion`) — a private type in a public trait's
 // signature is a hard compile error, not just a lint.
@@ -284,9 +401,78 @@ pub struct EbReduced {
 }
 
 /// A [`crate::diffusion::DiffusionSession::denoise`] call's outcome — either the ordinary full
-/// `[C, vocab]` raw logits (CPU/Metal always; Vulkan when the GPU reducer wasn't requested or
-/// wasn't available) or this step's sampler state already reduced on-GPU (Vulkan perf slice 3).
+/// `[C, vocab]` raw logits (CPU/Metal always; Vulkan when the reducer wasn't requested) or this
+/// step's sampler state already reduced on the GPU (Vulkan).
 pub enum DenoiseOutcome {
     Logits(Vec<f32>),
     Reduced(EbReduced),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EbPlan, ensure_sc_ping};
+    use infr_core::backend::Buffer;
+
+    /// The pair follows the canvas: allocated on first use, kept while the size holds, and
+    /// regrown when a longer canvas arrives (each buffer is bound as the whole `[cc, vocab]`
+    /// output, so the old pair would be written past its end). A regrow whose `ready` fails keeps
+    /// the old pair.
+    #[test]
+    fn sc_ping_follows_the_canvas_size() {
+        let be = infr_cpu::CpuBackend::new();
+        let mut ping: Option<[Box<dyn Buffer>; 2]> = None;
+        let (short, long) = (4 * 16 * 4, 8 * 16 * 4);
+        let len = |p: &Option<[Box<dyn Buffer>; 2]>| {
+            let p = p.as_ref().expect("allocated");
+            (p[0].len_bytes(), p[1].len_bytes())
+        };
+        // Whether `ready` ran, which it does for a new pair only.
+        let ensure = |ping: &mut _, bytes| {
+            let mut made = false;
+            ensure_sc_ping(&be, ping, bytes, |_| {
+                made = true;
+                Ok(())
+            })
+            .unwrap();
+            made
+        };
+        assert!(ensure(&mut ping, short));
+        assert_eq!(len(&ping), (short, short));
+        assert!(!ensure(&mut ping, short), "same size: kept");
+        assert!(ensure(&mut ping, long), "longer canvas: regrown");
+        assert_eq!(len(&ping), (long, long));
+        ensure_sc_ping(&be, &mut ping, 2 * long, |_| {
+            Err(anyhow::anyhow!("not ready"))
+        })
+        .expect_err("the failed `ready`");
+        assert_eq!(len(&ping), (long, long), "the old pair stays");
+    }
+
+    /// The plan hands the op its draws and temperature and reads its three results back: each row
+    /// is the reference's row function on that row, and a second step reuses the plan.
+    #[test]
+    fn eb_plan_reduces_each_row_of_the_bound_logits() {
+        use infr_core::backend::{Backend, BufferUsage};
+        let be = infr_cpu::CpuBackend::new();
+        let (rows, vocab) = (2usize, 5usize);
+        let logits: [f32; 10] = [0.0, 2.0, 1.0, 0.5, -1.0, 3.0, 0.0, 3.0, 1.0, 2.0];
+        let lb = be.alloc(rows * vocab * 4, BufferUsage::Readback).unwrap();
+        be.upload(lb.as_ref(), bytemuck::cast_slice(&logits))
+            .unwrap();
+        let plan = EbPlan::new(&be, rows, vocab).unwrap();
+        let mut scratch = vec![0f32; vocab];
+        for (u, temp_inv) in [([0.1f32, 0.9], 1.0f32), ([0.7, 0.3], 2.5)] {
+            let got = plan.run(&be, lb.as_ref(), &u, temp_inv).unwrap();
+            for r in 0..rows {
+                let row = &logits[r * vocab..(r + 1) * vocab];
+                let want = infr_core::sampling::eb_sample_row(row, temp_inv, u[r], &mut scratch);
+                assert_eq!(
+                    (got.argmax[r], got.entropy[r], got.sampled[r]),
+                    want,
+                    "row {r} at temp_inv {temp_inv}"
+                );
+            }
+        }
+        assert!(plan.run(&be, lb.as_ref(), &[0.5], 1.0).is_err());
+    }
 }

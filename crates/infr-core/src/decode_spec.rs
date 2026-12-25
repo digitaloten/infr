@@ -48,10 +48,10 @@ impl ScaleEnc {
     /// Bytes this encoding occupies starting at its slot offset.
     pub fn width(self) -> usize {
         match self {
-            ScaleEnc::F16 => 2,
-            ScaleEnc::E8M0 => 1,
-            ScaleEnc::Ue4m3 { n } => n,
-            ScaleEnc::Iq1mSplitF16 => 8,
+            Self::F16 => 2,
+            Self::E8M0 => 1,
+            Self::Ue4m3 { n } => n,
+            Self::Iq1mSplitF16 => 8,
         }
     }
 }
@@ -97,6 +97,7 @@ const NO_SCALE: &[ScaleSlot] = &[];
 const D_AT_0: &[ScaleSlot] = &[d_f16(0)];
 const D_AT_0_MIN_AT_2: &[ScaleSlot] = &[d_f16(0), min_f16(2)];
 const D_AT_80_MIN_AT_82: &[ScaleSlot] = &[d_f16(80), min_f16(82)];
+const D_AT_26: &[ScaleSlot] = &[d_f16(26)];
 const D_AT_52: &[ScaleSlot] = &[d_f16(52)];
 const D_AT_64: &[ScaleSlot] = &[d_f16(64)];
 const D_AT_108: &[ScaleSlot] = &[d_f16(108)];
@@ -212,11 +213,27 @@ impl BlockSpec {
 }
 
 /// Nearest E8M0 byte for a positive `v`: the exponent `e` such that `2^(e-127)` is closest to `v`
-/// in log space, clamped to the finite band. (MXFP4's shared exponent.)
+/// in log space, clamped to the finite band. (MXFP4's shared exponent.) `|v|` below the least
+/// normal binary32 (zero, subnormals, NaN) counts as that least normal, `2^-126`.
+///
+/// Exact, from the bits: `|v| = m * 2^E` with `m` in `[1, 2)`, and `log2|v| = E + log2 m` is
+/// nearer `E + 1` than `E` exactly when `m > sqrt 2` (never equal: `sqrt 2` is irrational), that
+/// is when the fraction bits are at least those of the least binary32 above `sqrt 2`. The
+/// biased exponent field is `E + 127` already. This differs from the `log2(v).round()` it
+/// replaced just below `sqrt 2 * 2^E` for large `|E|`, where the rounded `log2` has too few
+/// fraction bits left to place `E + 0.5` and rounded some of those values up. Only test block
+/// synthesis ([`BlockSpec::write_scales`], called from `infr-testkit`) uses it; no inference
+/// path encodes an E8M0 scale.
 fn e8m0_from_f32(v: f32) -> u8 {
-    let e = (v.abs().max(f32::MIN_POSITIVE).log2().round() as i32) + 127;
-    e.clamp(1, 254) as u8
+    let bits = v.abs().max(f32::MIN_POSITIVE).to_bits();
+    let biased = (bits >> 23) as i32;
+    let up = ((bits & 0x7f_ffff) >= SQRT2_ABOVE_FRAC) as i32;
+    (biased + up).clamp(1, 254) as u8
 }
+
+/// The fraction bits of the least binary32 above `sqrt 2` (`0x3fb504f4`, 1.41421366):
+/// `0x3fb504f3` is the greatest below it.
+const SQRT2_ABOVE_FRAC: u32 = 0x35_04f4;
 
 /// Nearest UE4M3 byte for a positive `v` (unsigned 4-bit exponent, 3-bit mantissa, bias 7 — the
 /// NVFP4 sub-block scale). Value = `2^(e-7) · (1 + mant/8)` for `e > 0`.
@@ -274,7 +291,11 @@ pub const WEIGHT_QUANTS: &[DType] = &[
     DType::Iq4Xs,
     DType::Tq1_0,
     DType::Tq2_0,
+    DType::Ptq1_0,
     DType::Q2_0,
+    DType::Pq2_0,
+    DType::Q1_0,
+    DType::Pq1_0,
     DType::Mxfp4,
     DType::Nvfp4,
 ];
@@ -349,13 +370,23 @@ pub const fn block_spec(dtype: DType) -> BlockSpec {
         DType::Iq4Nl => spec!(32, 18, D_AT_0, "iq4_nl"),
         // block_iq4_xs: [half d][u16 scales_h][u8 scales_l[4]][u8 qs[128]]
         DType::Iq4Xs => spec!(256, 136, D_AT_0, "iq4_xs"),
-        // ── ternary quants (QK_K=256 for TQ*, 64 for Q2_0); TQ* carry `d` at the block TAIL ──
+        // ── ternary quants (QK_K=256 for TQ*, 128 for PTQ1_0 and PQ2_0, 64 for Q2_0); the TQ1_0
+        // codec and TQ2_0 carry `d` at the block TAIL ──
         // block_tq1_0: [u8 qs[48]][u8 qh[4]][half d]
         DType::Tq1_0 => spec!(256, 54, D_AT_52, "tq1_0"),
         // block_tq2_0: [u8 qs[64]][half d]
         DType::Tq2_0 => spec!(256, 66, D_AT_64, "tq2_0"),
+        // block_ptq1_0 (Prism ML, 1.75 bpw): [u8 qs[24]][u8 qh[2]][half d], QK_PTQ1_0=128 —
+        // TQ1_0's codec
+        DType::Ptq1_0 => spec!(128, 28, D_AT_26, "ptq1_0"),
         // block_q2_0 (Bonsai ternary, 2.25 bpw): [half d][u8 qs[16]], QK2_0=64
         DType::Q2_0 => spec!(64, 18, D_AT_0, "q2_0"),
+        // block_pq2_0 (Prism ML, 2.125 bpw): [half d][u8 qs[32]], QK_PQ2_0=128 — Q2_0's codec
+        DType::Pq2_0 => spec!(128, 34, D_AT_0, "pq2_0"),
+        // ── 1-bit sign quants: block_q1_0 [half d][u8 qs[16]], QK1_0=128 (upstream llama.cpp);
+        // block_pq1_0 (Prism ML) [half d][u8 qs[8]], QK_PQ1_0=64 — Q1_0's codec ──
+        DType::Q1_0 => spec!(128, 18, D_AT_0, "q1_0"),
+        DType::Pq1_0 => spec!(64, 10, D_AT_0, "pq1_0"),
         // ── fp4 quants (non-f16 scale encodings) ──
         // block_mxfp4: [u8 e (E8M0)][u8 qs[16]], QK_MXFP4=32
         DType::Mxfp4 => spec!(32, 17, MXFP4_E8M0_D, "mxfp4"),
@@ -365,6 +396,12 @@ pub const fn block_spec(dtype: DType) -> BlockSpec {
         // after all codes), which the per-block model cannot express — hence no scale slot. See
         // `DType::I2S` and `infr_gguf`'s `tensor_nbytes` special case.
         DType::I2S => spec!(4, 1, NO_SCALE, "i2_s"),
+        // ── EXL3 trellis tiles: not a per-row block format, so the geometry is the documented
+        // sentinel `(0, 0)` and every row-wise entry point refuses the dtype by name (see
+        // `DType::Exl3`). Integer arithmetic on it (a block count, a byte size) panics on the
+        // zero; float arithmetic would give NaN instead, which is why `Exl3` is in none of the
+        // lists that feed the float paths (`NATIVE_DENSE_DTYPES`, `WEIGHT_QUANTS`, ...).
+        DType::Exl3 => spec!(0, 0, NO_SCALE, "exl3"),
         // ── TurboQuant KV-cache formats (128-elem blocks, `norm` f16 at the head) ──
         DType::Turbo2 => spec!(128, 34, D_AT_0, "turbo2"),
         DType::Turbo3 => spec!(128, 50, D_AT_0, "turbo3"),
@@ -384,6 +421,47 @@ pub const fn block_layout(dtype: DType) -> (usize, usize) {
 mod tests {
     use super::*;
 
+    /// `e8m0_from_f32` against an exact reference: `|v| = m 2^E` rounds up to `E + 1` exactly
+    /// when `m^2 > 2`, which binary64 decides without rounding (`m` has 24 bits). Every E8M0
+    /// value the format holds round-trips from its own power of two; around every boundary
+    /// `sqrt(2) 2^E` the two binary32 neighbours land on either side; and every fraction at one
+    /// exponent agrees with the reference.
+    #[test]
+    fn e8m0_from_f32_is_the_nearest_exponent_in_log_space() {
+        let reference = |v: f32| -> u8 {
+            let a = v.abs().max(f32::MIN_POSITIVE);
+            let biased = (a.to_bits() >> 23) as i32;
+            let m = f32::from_bits((a.to_bits() & 0x7f_ffff) | 0x3f80_0000) as f64;
+            ((biased + (m * m > 2.0) as i32).clamp(1, 254)) as u8
+        };
+        // Every finite E8M0 code (1..=254) from its own power of two, both signs.
+        for e in 1..=254u32 {
+            let v = f32::from_bits(e << 23);
+            assert_eq!(e8m0_from_f32(v), e as u8, "2^{}", e as i32 - 127);
+            assert_eq!(e8m0_from_f32(-v), e as u8, "-2^{}", e as i32 - 127);
+        }
+        // The boundary at every exponent: below sqrt(2) 2^E stays at E, above goes to E + 1.
+        for biased in 1..=254u32 {
+            let below = f32::from_bits((biased << 23) | 0x35_04f3);
+            let above = f32::from_bits((biased << 23) | 0x35_04f4);
+            assert_eq!(e8m0_from_f32(below), biased as u8);
+            assert_eq!(e8m0_from_f32(above), (biased + 1).min(254) as u8);
+            assert_eq!(e8m0_from_f32(below), reference(below));
+            assert_eq!(e8m0_from_f32(above), reference(above));
+        }
+        // Every fraction at one exponent.
+        for frac in 0..1u32 << 23 {
+            let v = f32::from_bits((127 << 23) | frac);
+            assert_eq!(e8m0_from_f32(v), reference(v), "{v}");
+        }
+        // Below the normal range, the ends and non-numbers.
+        assert_eq!(e8m0_from_f32(0.0), 1);
+        assert_eq!(e8m0_from_f32(f32::from_bits(1)), 1);
+        assert_eq!(e8m0_from_f32(f32::NAN), 1);
+        assert_eq!(e8m0_from_f32(f32::MAX), 254);
+        assert_eq!(e8m0_from_f32(f32::INFINITY), 254);
+    }
+
     /// The roster and the predicate must not drift: a new quant added to `DType::is_quant` without
     /// a `WEIGHT_QUANTS` entry would silently miss every harness sweep.
     #[test]
@@ -396,7 +474,7 @@ mod tests {
         }
         assert_eq!(
             WEIGHT_QUANTS.len(),
-            24,
+            28,
             "WEIGHT_QUANTS changed size — update the harness sweeps and this count deliberately"
         );
         // No duplicates.
@@ -480,7 +558,11 @@ mod tests {
                 2 + QK_K / 64 + (QK_K - 4 * QK_K / 64) / 5,
             ),
             (DType::Tq2_0, QK_K, 2 + QK_K / 4),
+            (DType::Ptq1_0, 128, 2 + 128 / 64 + (128 - 4 * 128 / 64) / 5),
             (DType::Q2_0, 64, 2 + 64 / 4),
+            (DType::Pq2_0, 128, 2 + 128 / 4),
+            (DType::Q1_0, 128, 2 + 128 / 8),
+            (DType::Pq1_0, 64, 2 + 64 / 8),
             (DType::Mxfp4, 32, 1 + 32 / 2),
             (DType::Nvfp4, 64, 4 + 64 / 2),
             (DType::Turbo2, 128, 2 + 32),

@@ -1,33 +1,34 @@
-//! PROBE (docs/backlog.md B7, slice 2) — decode attention pass 1 at a PARAMETERIZED subgroup
-//! reduction width.
+//! PROBE (docs/backlog/decode-at-depth-workgroup-width.md) — decode attention pass 1 at a
+//! PARAMETERIZED subgroup reduction width.
 //!
 //! `attn_partial.comp`'s hd==128 QK loop has all 32 lanes of a wave cooperate on ONE key's 128-dim
 //! dot, reduced by a full `subgroupAdd`: reduction width 32, exactly one key in flight per wave.
-//! Slice 1's LDS K-tile probe was the opposite extreme (width 1, a whole dot per thread, no
-//! cross-lane op) and lost 2.7x. llama.cpp runs this shape (hsk=hsv=128, n_rows=1, f16 KV) on RDNA3
-//! at width 8 — `get_fa_tuning_params_scalar`'s `d_split = min(min(subgroup_size, 8), D_lsb/4)`.
-//! `attn_partial_dsplit.comp` makes the width a build-time constant so the middle ground neither
-//! previous experiment tried can be measured. Nothing in production dispatches it; this file is its
-//! only caller.
+//! The LDS K-tile probe (`attn_ktile_probe.rs`) was the opposite extreme (width 1, a whole dot per
+//! thread, no cross-lane op) and lost 2.7x. llama.cpp runs this shape (hsk=hsv=128, n_rows=1, f16
+//! KV) on RDNA3 at width 8 — `get_fa_tuning_params_scalar`'s `d_split = min(min(subgroup_size, 8),
+//! D_lsb/4)`. `attn_partial_dsplit.comp` makes the width a build-time constant so the middle ground
+//! neither previous experiment tried can be measured. Nothing in production dispatches it; this
+//! file is its only caller.
 //!
 //! Two tests:
-//!  * `dsplit_matches_split_reference` — combined output vs the shipped `attention_kv_split_at` at
+//!  * `dsplit_matches_split_reference` — combined output vs the shipped `attn_kv_split_at` at
 //!    several shapes, for EVERY width. Width 32 reproduces the shipped summation order exactly;
 //!    the narrower widths reassociate the 128-dim dot, so this is a tight RELATIVE tolerance. The
 //!    reference is first asserted finite and mostly non-zero so the compare cannot pass vacuously.
-//!  * `dsplit_bench` (`--ignored`) — per-dispatch us for the reference and every width at the B7
-//!    target shape (nh=32, nkv=4, hd=128, chunk=512) and kv_len 8192 / 32768. The reference is
-//!    measured IN THIS HARNESS, alternated around every probe leg, rather than trusting B7's table.
+//!  * Ignored timing uses the same shape roster as parity. Integrated devices select small
+//!    MHA/GQA cases before allocation; discrete devices retain the long-context cases.
+//!    Timings include record/submit/wait and stop when the bounded helper declines more work.
 //!
-//! Run: `cargo test --release -p infr-vulkan --test attn_dsplit_probe -- --ignored --nocapture`
+//! Run: `cargo test --release -p infr-vulkan --test attn_dsplit_probe -- --include-ignored --nocapture --test-threads=1`
 //! (the cargo wrapper swallows test stdout — run `target/release/deps/attn_dsplit_probe-*`
 //! directly).
+mod bench_support;
+
 use infr_core::backend::{Backend, Buffer, BufferUsage};
 use infr_vulkan::{Recorder, VulkanBackend};
 
 /// `(reduction width, workgroup threads, label)` — every build of `attn_partial_dsplit.comp`.
-/// Width 32 + wg 64 is the shipped configuration expressed through the parameterization, and is
-/// the self-check that the parameterization is faithful (it must match the reference's timing).
+/// Width 32 preserves the reference reduction order, not a production chunk-policy assertion.
 const CFGS: &[(u32, u32, &str)] = &[
     (1, 64, "w=1  wg=64  (32 keys/wave, no cross-lane op)"),
     (2, 64, "w=2  wg=64  (16 keys/wave)"),
@@ -43,24 +44,18 @@ const CFGS: &[(u32, u32, &str)] = &[
     (32, 128, "w=32 wg=128"),
 ];
 
-struct Rng(u64);
-impl Rng {
-    fn next_f32(&mut self) -> f32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        ((self.0 >> 40) as f32 / 16_777_216.0) * 2.0 - 1.0
-    }
-}
-
 /// `n` f16 elements drawn from [-1, 1). SIGNED: a non-negative K/Q makes every score large and
 /// positive, which lets one key dominate the softmax and hides disagreement in the rest — the sign
 /// is what keeps this comparison discriminating.
 fn f16_data(n: usize, seed: u64) -> Vec<u8> {
-    let mut r = Rng(seed | 1);
+    let mut r = rngr::XorShift64::new(seed | 1);
     let mut out = Vec::with_capacity(n * 2);
     for _ in 0..n {
-        out.extend_from_slice(&half::f16::from_f32(r.next_f32()).to_bits().to_le_bytes());
+        out.extend_from_slice(
+            &half::f16::from_f32(r.next_f32() * 2.0 - 1.0)
+                .to_bits()
+                .to_le_bytes(),
+        );
     }
     out
 }
@@ -74,133 +69,37 @@ struct Shape {
 
 const HD: usize = 128;
 
-/// Allocates one case's buffers and returns `(reference_o, dsplit_o[cfg])`.
-fn run_case(be: &VulkanBackend, s: &Shape) -> (Vec<f32>, Vec<Vec<f32>>) {
-    let Shape {
-        kv_len,
-        nh,
-        nkv,
-        chunk,
-    } = *s;
-    let n_chunks = kv_len.div_ceil(chunk);
-    let pos = kv_len - 1; // rows == 1: the decode query is position kv_len-1
-    let cache_elems = kv_len * nkv * HD;
-
-    let qb = be.alloc(nh * HD * 2, BufferUsage::Activations).unwrap();
-    be.upload(qb.as_ref(), &f16_data(nh * HD, 101)).unwrap();
-    let kb = be.alloc(cache_elems * 2, BufferUsage::KvCache).unwrap();
-    let vb = be.alloc(cache_elems * 2, BufferUsage::KvCache).unwrap();
-    be.upload(kb.as_ref(), &f16_data(cache_elems, 11)).unwrap();
-    be.upload(vb.as_ref(), &f16_data(cache_elems, 23)).unwrap();
-    let ka = kb.device_addr().expect("KvCache K device address");
-    let va = vb.device_addr().expect("KvCache V device address");
-
-    let pm = be
-        .alloc(nh * n_chunks * 4, BufferUsage::Activations)
-        .unwrap();
-    let pl = be
-        .alloc(nh * n_chunks * 4, BufferUsage::Activations)
-        .unwrap();
-    let pacc = be
-        .alloc(nh * n_chunks * HD * 4, BufferUsage::Activations)
-        .unwrap();
-    let o_bytes = nh * HD * 4;
-
-    let read = |b: &dyn Buffer| -> Vec<f32> {
-        let mut out = vec![0u8; o_bytes];
-        be.download(b, &mut out).unwrap();
-        bytemuck::cast_slice::<u8, f32>(&out).to_vec()
-    };
-
-    let o_ref = be.alloc(o_bytes, BufferUsage::Activations).unwrap();
-    let rec = be.recorder().unwrap();
-    reference(
-        &rec,
-        qb.as_ref(),
-        kb.as_ref(),
-        vb.as_ref(),
-        ka,
-        va,
-        o_ref.as_ref(),
-        pm.as_ref(),
-        pl.as_ref(),
-        pacc.as_ref(),
-        pos,
-        kv_len,
-        nh,
-        nkv,
-        chunk,
-        n_chunks,
-    );
-    rec.finish().unwrap();
-    let want = read(o_ref.as_ref());
-
-    let mut got = Vec::new();
-    for &(width, wg, _) in CFGS {
-        let o = be.alloc(o_bytes, BufferUsage::Activations).unwrap();
-        let rec = be.recorder().unwrap();
-        rec.attention_kv_split_dsplit_at(
-            qb.as_ref(),
-            kb.as_ref(),
-            vb.as_ref(),
-            ka,
-            va,
-            o.as_ref(),
-            pm.as_ref(),
-            pl.as_ref(),
-            pacc.as_ref(),
-            pos,
-            kv_len,
-            nh,
-            nkv,
-            HD,
-            chunk,
-            n_chunks,
-            0.0,
-            width,
-            wg,
-        );
-        rec.finish().unwrap();
-        got.push(read(o.as_ref()));
+fn shapes(integrated: bool) -> Vec<Shape> {
+    if integrated {
+        return vec![
+            Shape {
+                kv_len: 40,
+                nh: 4,
+                nkv: 1,
+                chunk: 32,
+            },
+            Shape {
+                kv_len: 129,
+                nh: 4,
+                nkv: 1,
+                chunk: 128,
+            },
+            Shape {
+                kv_len: 257,
+                nh: 4,
+                nkv: 1,
+                chunk: 256,
+            },
+            Shape {
+                kv_len: 512,
+                nh: 2,
+                nkv: 2,
+                chunk: 128,
+            },
+        ];
     }
-    (want, got)
-}
-
-/// The shipped split-K decode path (`attn_partial_bda` + `attn_combine`), f16 K/V by device
-/// address, full causal, no window/canvas/Q8/ring — the exact configuration the probe targets.
-#[allow(clippy::too_many_arguments)]
-fn reference(
-    rec: &Recorder,
-    q: &dyn Buffer,
-    kc: &dyn Buffer,
-    vc: &dyn Buffer,
-    ka: u64,
-    va: u64,
-    o: &dyn Buffer,
-    pm: &dyn Buffer,
-    pl: &dyn Buffer,
-    pacc: &dyn Buffer,
-    pos: usize,
-    kv_len: usize,
-    nh: usize,
-    nkv: usize,
-    chunk: usize,
-    n_chunks: usize,
-) {
-    rec.attention_kv_split_at(
-        q, kc, vc, ka, va, o, pm, pl, pacc, 1, pos, kv_len, nh, nkv, HD, chunk, n_chunks, 0.0, 0,
-        None, false, false, 0, false, None,
-    );
-}
-
-#[test]
-fn dsplit_matches_split_reference() {
-    let Ok(be) = VulkanBackend::new() else {
-        eprintln!("skip: no Vulkan device");
-        return;
-    };
-    let cases = [
-        // The B7 decode shape, scaled down: GQA g=8, several full chunks.
+    vec![
+        // The decode shape, scaled down: GQA g=8, several full chunks.
         Shape {
             kv_len: 2048,
             nh: 32,
@@ -256,7 +155,141 @@ fn dsplit_matches_split_reference() {
             nkv: 4,
             chunk: 512,
         },
-    ];
+    ]
+}
+
+/// Allocates one case's buffers and returns `(reference_o, dsplit_o[cfg])`.
+fn run_case(be: &VulkanBackend, s: &Shape) -> (Vec<f32>, Vec<Vec<f32>>) {
+    let Shape {
+        kv_len,
+        nh,
+        nkv,
+        chunk,
+    } = *s;
+    let n_chunks = kv_len.div_ceil(chunk);
+    let pos = kv_len - 1; // rows == 1: the decode query is position kv_len-1
+    let cache_elems = kv_len * nkv * HD;
+    // Settle `device.llc_bytes` before recording: a ladder-valued `decode_gqa_heads` reads it,
+    // and a sweep must not run with the recording open.
+    let _ = be.llc();
+
+    let qb = be.alloc(nh * HD * 2, BufferUsage::Activations).unwrap();
+    be.upload(qb.as_ref(), &f16_data(nh * HD, 101)).unwrap();
+    let kb = be.alloc(cache_elems * 2, BufferUsage::KvCache).unwrap();
+    let vb = be.alloc(cache_elems * 2, BufferUsage::KvCache).unwrap();
+    be.upload(kb.as_ref(), &f16_data(cache_elems, 11)).unwrap();
+    be.upload(vb.as_ref(), &f16_data(cache_elems, 23)).unwrap();
+    let ka = kb.device_addr().expect("KvCache K device address");
+    let va = vb.device_addr().expect("KvCache V device address");
+
+    let pm = be
+        .alloc(nh * n_chunks * 4, BufferUsage::Activations)
+        .unwrap();
+    let pl = be
+        .alloc(nh * n_chunks * 4, BufferUsage::Activations)
+        .unwrap();
+    let pacc = be
+        .alloc(nh * n_chunks * HD * 4, BufferUsage::Activations)
+        .unwrap();
+    let o_bytes = nh * HD * 4;
+
+    let read = |b: &dyn Buffer| -> Vec<f32> {
+        let mut out = vec![0u8; o_bytes];
+        be.download(b, &mut out).unwrap();
+        bytemuck::cast_slice::<u8, f32>(&out).to_vec()
+    };
+
+    let o_ref = be.alloc(o_bytes, BufferUsage::Activations).unwrap();
+    let rec = be.recorder().unwrap();
+    reference(
+        &rec,
+        qb.as_ref(),
+        kb.as_ref(),
+        vb.as_ref(),
+        ka,
+        va,
+        o_ref.as_ref(),
+        pm.as_ref(),
+        pl.as_ref(),
+        pacc.as_ref(),
+        pos,
+        kv_len,
+        nh,
+        nkv,
+        chunk,
+        n_chunks,
+    );
+    rec.finish().unwrap();
+    let want = read(o_ref.as_ref());
+
+    let mut got = Vec::new();
+    for &(width, wg, _) in CFGS {
+        let o = be.alloc(o_bytes, BufferUsage::Activations).unwrap();
+        let rec = be.recorder().unwrap();
+        rec.attn_kv_split_dsplit_at(
+            qb.as_ref(),
+            kb.as_ref(),
+            vb.as_ref(),
+            ka,
+            va,
+            o.as_ref(),
+            pm.as_ref(),
+            pl.as_ref(),
+            pacc.as_ref(),
+            pos,
+            kv_len,
+            nh,
+            nkv,
+            HD,
+            chunk,
+            n_chunks,
+            0.0,
+            width,
+            wg,
+        );
+        rec.finish().unwrap();
+        got.push(read(o.as_ref()));
+    }
+    (want, got)
+}
+
+/// The shipped split-K decode path (`attn_partial_bda` + `attn_combine`), f16 K/V by device
+/// address, full causal, no window/canvas/Q8/ring — the exact configuration the probe targets.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the buffers and shape of the reference dispatch it records"
+)]
+fn reference(
+    rec: &Recorder,
+    q: &dyn Buffer,
+    kc: &dyn Buffer,
+    vc: &dyn Buffer,
+    ka: u64,
+    va: u64,
+    o: &dyn Buffer,
+    pm: &dyn Buffer,
+    pl: &dyn Buffer,
+    pacc: &dyn Buffer,
+    pos: usize,
+    kv_len: usize,
+    nh: usize,
+    nkv: usize,
+    chunk: usize,
+    n_chunks: usize,
+) {
+    rec.attn_kv_split_at(
+        q, kc, vc, ka, va, o, pm, pl, pacc, 1, pos, kv_len, nh, nkv, HD, chunk, n_chunks, 0.0, 0,
+        None, false, false, 0, false, None,
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn dsplit_matches_split_reference() {
+    let Some(be) = bench_support::optional_backend() else {
+        return;
+    };
+    let cases = shapes(be.capabilities().integrated);
     let mut worst = 0f32;
     let mut worst_w32 = 0f32;
     for s in &cases {
@@ -302,7 +335,7 @@ fn dsplit_matches_split_reference() {
         }
     }
     eprintln!(
-        "attn_partial_dsplit == attention_kv_split_at across {} shapes x {} configs; \
+        "attn_partial_dsplit == attn_kv_split_at across {} shapes x {} configs; \
          worst rel {worst:.3e} (width 32, the shipped summation order: {worst_w32:.3e})",
         cases.len(),
         CFGS.len()
@@ -312,16 +345,17 @@ fn dsplit_matches_split_reference() {
 #[test]
 #[ignore = "requires a Vulkan GPU (perf micro-bench); run alone, nothing else on the GPU"]
 fn dsplit_bench() {
-    let be = VulkanBackend::new().unwrap();
-    let (nh, nkv) = (32usize, 4usize);
-    let reps = 200usize;
-    let rounds = 5usize;
-
-    // (kv_len, chunk). B7's shape is chunk=512 at both depths, but the SHIPPED policy
-    // (`adaptive_chunk`, ~32 chunks/head clamped to 64..512) picks 256 at kv_len 8192 and 512 at
-    // 32768 — so 8192 is measured BOTH ways: at 512 the reference runs only 512 workgroups on 96
-    // CUs, which is not a configuration production ever dispatches.
-    for (kv_len, chunk) in [(8192usize, 512usize), (8192, 256), (32768, 512)] {
+    let be = bench_support::backend();
+    let integrated = be.capabilities().integrated;
+    let reps = if integrated { 3 } else { 200 };
+    for Shape {
+        kv_len,
+        nh,
+        nkv,
+        chunk,
+    } in shapes(integrated)
+    {
+        println!("kv_len={kv_len} nh={nh} nkv={nkv} hd={HD} chunk={chunk}");
         let n_chunks = kv_len.div_ceil(chunk);
         let pos = kv_len - 1;
         let cache_elems = kv_len * nkv * HD;
@@ -344,18 +378,6 @@ fn dsplit_bench() {
             .unwrap();
         let o = be.alloc(nh * HD * 4, BufferUsage::Activations).unwrap();
 
-        let time = |f: &dyn Fn(&Recorder)| -> f64 {
-            let rec = be.recorder().unwrap(); // warmup: pipeline compile out of the timed region
-            f(&rec);
-            rec.finish().unwrap();
-            let t0 = std::time::Instant::now();
-            let rec = be.recorder().unwrap();
-            for _ in 0..reps {
-                f(&rec);
-            }
-            rec.finish().unwrap();
-            t0.elapsed().as_secs_f64() * 1e6 / reps as f64
-        };
         let run_ref = |rec: &Recorder| {
             reference(
                 rec,
@@ -377,18 +399,20 @@ fn dsplit_bench() {
             );
         };
 
-        // Alternate the reference around every probe leg (perf-ab-methodology: order matters), and
-        // take the MEDIAN of `rounds` sweeps — a single sweep on this GPU carries several percent.
-        let mut ref_us: Vec<f64> = Vec::new();
-        let mut cfg_us: Vec<Vec<f64>> = vec![Vec::new(); CFGS.len()];
-        // Warm-up sweep, DISCARDED: `time()`'s own single-dispatch warmup gets the pipeline
-        // compiled but not the clocks up, and the first few measured sweeps otherwise land 20-40%
-        // high — which showed up as a reference spread far wider than any effect being measured.
-        for _ in 0..2 {
-            time(&run_ref);
-            for &(width, wg, _) in CFGS {
-                time(&|rec: &Recorder| {
-                    rec.attention_kv_split_dsplit_at(
+        let rounds = if integrated { 1 } else { 5 };
+        let warmups = if integrated { 0 } else { 2 };
+        let mut samples = vec![Vec::<f64>::new(); CFGS.len()];
+        let mut ratios = samples.clone();
+        for sweep in 0..warmups + rounds {
+            let reference_timing =
+                bench_support::time(&be, "reference before", reps, run_ref).unwrap();
+            let Some(mut r) = reference_timing.mean_us() else {
+                println!("timing unavailable: {:?}", reference_timing.outcome);
+                return;
+            };
+            for (i, &(width, wg, name)) in CFGS.iter().enumerate() {
+                let timing = bench_support::time(&be, name, reps, |rec| {
+                    rec.attn_kv_split_dsplit_at(
                         qb.as_ref(),
                         kb.as_ref(),
                         vb.as_ref(),
@@ -409,67 +433,36 @@ fn dsplit_bench() {
                         width,
                         wg,
                     );
-                });
+                })
+                .unwrap();
+                let Some(m) = timing.mean_us() else {
+                    println!("{name}: timing unavailable: {:?}", timing.outcome);
+                    return;
+                };
+                let after = bench_support::time(&be, "reference after", reps, run_ref).unwrap();
+                let Some(next_r) = after.mean_us() else {
+                    println!("timing unavailable: {:?}", after.outcome);
+                    return;
+                };
+                if sweep >= warmups {
+                    samples[i].push(m);
+                    ratios[i].push((r + next_r) / (2.0 * m));
+                }
+                r = next_r;
             }
         }
-        for _ in 0..rounds {
-            ref_us.push(time(&run_ref));
-            for (i, &(width, wg, _)) in CFGS.iter().enumerate() {
-                cfg_us[i].push(time(&|rec: &Recorder| {
-                    rec.attention_kv_split_dsplit_at(
-                        qb.as_ref(),
-                        kb.as_ref(),
-                        vb.as_ref(),
-                        ka,
-                        va,
-                        o.as_ref(),
-                        pm.as_ref(),
-                        pl.as_ref(),
-                        pacc.as_ref(),
-                        pos,
-                        kv_len,
-                        nh,
-                        nkv,
-                        HD,
-                        chunk,
-                        n_chunks,
-                        0.0,
-                        width,
-                        wg,
-                    );
-                }));
-                ref_us.push(time(&run_ref));
-            }
-        }
-        let med = |v: &mut Vec<f64>| -> f64 {
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            v[v.len() / 2]
-        };
-        let spread = |v: &[f64]| -> f64 {
-            let (lo, hi) = v
-                .iter()
-                .fold((f64::MAX, 0f64), |(l, h), &x| (l.min(x), h.max(x)));
-            (hi - lo) / lo * 100.0
-        };
-        let rspread = spread(&ref_us);
-        let r = med(&mut ref_us);
-        println!(
-            "\n=== kv_len={kv_len}  nh={nh} nkv={nkv} hd={HD} chunk={chunk} n_chunks={n_chunks} \
-             ({} workgroups)  reps={reps} rounds={rounds} ===",
-            nh * n_chunks
-        );
-        println!(
-            "  {:52} {:>9}  {:>7}  {:>7}",
-            "leg (pass1 + attn_combine)", "us/disp", "vs ref", "spread"
-        );
-        println!(
-            "  {:52} {r:9.1}  {:>7}  {rspread:6.1}%",
-            "attention_kv_split_at (SHIPPED reference)", "1.00x"
-        );
-        for (i, (_, _, name)) in CFGS.iter().enumerate() {
-            let sp = spread(&cfg_us[i]);
-            let m = med(&mut cfg_us[i]);
-            println!("  {name:52} {m:9.1}  {:6.2}x  {sp:6.1}%", r / m);
+        for (i, &(_, _, name)) in CFGS.iter().enumerate() {
+            samples[i].sort_by(f64::total_cmp);
+            ratios[i].sort_by(f64::total_cmp);
+            println!(
+                "{name}: median {:.1} us/op (spread {:.1}..{:.1}), paired vs reference median {:.2}x (spread {:.2}..{:.2})",
+                samples[i][rounds / 2],
+                samples[i][0],
+                samples[i][rounds - 1],
+                ratios[i][rounds / 2],
+                ratios[i][0],
+                ratios[i][rounds - 1]
+            );
         }
     }
 }

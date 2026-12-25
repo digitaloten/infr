@@ -1,29 +1,62 @@
 [package]
 name = "infr-cli"
+description = "Pure-Rust LLM inference engine with an OpenAI-compatible server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+readme = "../../README.md"
 repository.workspace = true
+authors.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "infr"
 path = "src/main.rs"
 
+[package.metadata.kryptic]
+# Read by the packaging actions in `.github/workflows/ci.yml` (`aur-bin`, `brew-tap`,
+# `scoop-bucket`): `infr --completions <shell>` and `infr --man-dir <dir>` are installed.
+completions = true
+man = "dir"
+
+[package.metadata.kryptic.aur]
+# infr loads libvulkan at run time, so the loader is a runtime dependency only.
+depends = ["glibc", "gcc-libs", "vulkan-icd-loader"]
+optdepends = ["vulkan-driver: a Vulkan driver for your GPU (mesa, nvidia-utils, ...)"]
+
+[package.metadata.kryptic.scoop]
+notes = "Enable PowerShell completions: add 'infr --completions powershell | Out-String | Invoke-Expression' to your $PROFILE."
+
+[features]
+# Host instrumentation: turns the build-time profiler on in every crate that has it
+# (`docs/perf/playbook.md`). Off by default: a normal build has no profiling code.
+profile = ["infr-core/profile", "infr-vulkan/profile", "infr-llama/profile"]
+
 [dependencies]
 infr-core.workspace = true
+infr-plat.workspace = true
 infr-prof-rt.workspace = true
 infr-vulkan.workspace = true
 infr-hub.workspace = true
-infr-engine.workspace = true
+infr-chat.workspace = true
 infr-server.workspace = true
-infr-llama = { path = "../infr-llama" }
+infr-llama.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 clap_complete_nushell.workspace = true
 clap_mangen.workspace = true
 anyhow.workspace = true
+rayon.workspace = true
 serde_json.workspace = true
-libc.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+infr-hub = { workspace = true, features = ["test-support"] }
+infr-plat = { workspace = true, features = ["test-support"] }
+infr-testkit.workspace = true

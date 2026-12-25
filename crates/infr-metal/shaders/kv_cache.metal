@@ -29,8 +29,8 @@ kernel void writekv_dyn_f16(device const float* src   [[buffer(0)]],
     cache[(uint)posb[0] * p.row_stride + gid] = (half)src[gid];
 }
 
-// ---- Q8_0 KV cache (INFR_KV_Q8): 34-byte blocks of 32 codes — half the f16 footprint and
-// bandwidth. Quantization matches the CPU reference bit-for-bit: d = amax/127 stored as f16,
+// ---- Q8_0 KV cache (kv.type_k/v = q8_0): 34-byte blocks of 32 codes — half the f16 footprint
+// and bandwidth. Quantization matches the CPU reference bit-for-bit: d = amax/127 stored as f16,
 // q = rint(x/d) (ties to even, matching Rust's round_ties_even). Rows are 32-aligned (the
 // runner gates on it), so a written row never straddles a block.
 inline float q8_at(device const uchar* c, ulong e) {
@@ -428,8 +428,13 @@ kernel void attnflash2_q8kv_t(device const half*  q   [[buffer(0)]],
             ulong eb = ((ulong)rc * p.n_kv + kvh) * hd + dsub;
             device const uchar* blk = v + (eb >> 5) * 34ul;
             float d = (float)*(device const half*)blk;
+            // A key no query row of this tile can read (past its newest key, or below its window
+            // floor) carries P = 0, and 0 x non-finite is non-finite: stage a zero for it so a
+            // non-finite V there (an inf/NaN block scale here) cannot turn a live row non-finite.
+            // Live keys stage byte-identically to before.
+            bool live = (ic + rr) >= lo_min && (ic + rr) <= abs_max;
             for (uint i = 0; i < 32u; i++)
-                kvt[rr * hd + dsub + i] = (half)(d * (float)(char)blk[2u + i]);
+                kvt[rr * hd + dsub + i] = live ? (half)(d * (float)(char)blk[2u + i]) : 0.0h;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         {
@@ -525,9 +530,8 @@ kernel void writekv_q4_0(device const float* src [[buffer(0)]],
                          uint gid [[thread_position_in_grid]]) {
     if (gid >= p.n / 32u) return;
     device const float* s = src + gid * 32u;
-    float vmax = -1e30f, vmin = 1e30f;
-    for (uint j = 0; j < 32u; j++) { vmax = max(vmax, s[j]); vmin = min(vmin, s[j]); }
-    float mx = (fabs(vmax) >= fabs(vmin)) ? vmax : vmin;
+    float amax = 0.0f, mx = 0.0f;
+    for (uint j = 0; j < 32u; j++) { float a = fabs(s[j]); if (a > amax) { amax = a; mx = s[j]; } }
     float d = mx / -8.0f;
     float id = d != 0.0f ? 1.0f / d : 0.0f;
     uint bo = (p.base / 32u + gid) * 18u;
@@ -587,9 +591,8 @@ kernel void writekv_q5_0(device const float* src [[buffer(0)]],
                          uint gid [[thread_position_in_grid]]) {
     if (gid >= p.n / 32u) return;
     device const float* s = src + gid * 32u;
-    float vmax = -1e30f, vmin = 1e30f;
-    for (uint j = 0; j < 32u; j++) { vmax = max(vmax, s[j]); vmin = min(vmin, s[j]); }
-    float mx = (fabs(vmax) >= fabs(vmin)) ? vmax : vmin;
+    float amax = 0.0f, mx = 0.0f;
+    for (uint j = 0; j < 32u; j++) { float a = fabs(s[j]); if (a > amax) { amax = a; mx = s[j]; } }
     float d = mx / -16.0f;
     float id = d != 0.0f ? 1.0f / d : 0.0f;
     uint bo = (p.base / 32u + gid) * 22u;
@@ -727,9 +730,8 @@ kernel void writekv_dyn_q4_0(device const float* src   [[buffer(0)]],
                              uint gid [[thread_position_in_grid]]) {
     if (gid >= p.n / 32u) return;
     device const float* s = src + gid * 32u;
-    float vmax = -1e30f, vmin = 1e30f;
-    for (uint j = 0; j < 32u; j++) { vmax = max(vmax, s[j]); vmin = min(vmin, s[j]); }
-    float mx = (fabs(vmax) >= fabs(vmin)) ? vmax : vmin;
+    float amax = 0.0f, mx = 0.0f;
+    for (uint j = 0; j < 32u; j++) { float a = fabs(s[j]); if (a > amax) { amax = a; mx = s[j]; } }
     float d = mx / -8.0f;
     float id = d != 0.0f ? 1.0f / d : 0.0f;
     ulong base_blk = (ulong)(uint)posb[0] * (p.row_stride >> 5);

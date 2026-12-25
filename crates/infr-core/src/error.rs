@@ -6,8 +6,16 @@ use thiserror::Error;
 pub enum Error {
     #[error("backend: {0}")]
     Backend(String),
-    #[error("loader: {0}")]
-    Loader(String),
+    /// A model file breaks its own format, or the files of one model disagree: a length or a range
+    /// that does not hold, bad magic, invalid JSON, a missing or duplicate key.
+    #[error("{0}")]
+    Malformed(String),
+    /// A model file changed while it was in use.
+    #[error("{0}")]
+    Changed(String),
+    /// A lookup by a name the model has no tensor under.
+    #[error("{0}")]
+    NoTensor(String),
     #[error("model: {0}")]
     Model(String),
     #[error("unsupported: {0}")]
@@ -18,27 +26,51 @@ pub enum Error {
     /// `process::exit`) so the device is destroyed properly.
     #[error("aborted: shutdown requested")]
     Aborted,
-    #[error("io: {0}")]
+    /// Shown as the [`std::io::Error`] itself, whose text says what failed, and with its source,
+    /// so that a chain reads each once.
+    #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Other(String),
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl Error {
-    /// Construct a backend error from anything Display — the constructor each backend used to
-    /// reinvent (Vulkan's local `fn be`).
+    /// Construct a backend error from anything Display: the one constructor every backend uses.
     pub fn backend(msg: impl std::fmt::Display) -> Self {
-        Error::Backend(msg.to_string())
+        Self::Backend(msg.to_string())
     }
 }
 
-/// Free-function form of [`Error::backend`] — the terse `be(msg)` shorthand every backend crate
-/// used to re-declare locally (metal, vulkan). Import it under the short name instead of
+/// Free-function form of [`Error::backend`], for the terse `be(msg)` shorthand of the backend
+/// crates. Import it under the short name instead of
 /// defining a wrapper: `use infr_core::error::backend as be;`. Same error variant, same text.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn backend(msg: impl std::fmt::Display) -> Error {
     Error::backend(msg)
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+pub mod tests {
+    use super::Error;
+
+    /// `e` and each source under it, joined as a caller that prints the chain joins them.
+    pub fn chain(e: &(dyn std::error::Error + 'static)) -> String {
+        std::iter::successors(Some(e), |e| e.source())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": ")
+    }
+
+    /// A caller that prints the whole chain reads what the system said once.
+    #[test]
+    fn the_chain_of_an_io_error_says_it_once() {
+        let os = std::fs::File::open("").expect_err("no file has an empty name");
+        let said = os.to_string();
+        let err = Error::from(os);
+        assert_eq!(err.to_string(), said);
+        assert_eq!(chain(&err), said);
+    }
+}

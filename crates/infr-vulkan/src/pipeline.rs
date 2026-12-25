@@ -20,7 +20,8 @@
 //!   pinned to that device.
 //! * **KV** (`alloc(KvCache)`) is placed per-layer by the strictly-ordered `(k,v)`-pair alloc
 //!   counter — the runner allocs `kbufs[l]` then `vbufs[l]` for `l = 0..n_layer`, so alloc pair `l`
-//!   is layer `l`.
+//!   is layer `l`. Across several devices a KV allocation past the last layer (a second KV set)
+//!   is refused.
 //! * **IO** — the host-embedded `hidden` residual, `positions`, the rope table, the weightless
 //!   ones-vectors (`Staging`/`Weights`/`Activations`) — is REPLICATED to every device (each device
 //!   reads its own copy). The residual is the one replicated buffer the ops WRITE, so it is the
@@ -45,15 +46,15 @@
 //! crosses via a value-preserving copy.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use infr_core::backend::{Backend, Bindings, Buffer, BufferUsage, Capabilities, Plan};
 use infr_core::error::Result;
 use infr_core::graph::Graph;
-use infr_core::tensor::TensorId;
+use infr_core::tensor::{DType, TensorId};
 
-use crate::{be, P2pHandleType, VulkanBackend};
+use crate::{P2pHandleType, VulkanBackend, be};
 
 /// A buffer owned by a [`PipelineBackend`]: either resident on ONE device (weights, KV, logits) or
 /// REPLICATED across every device (the residual, positions, rope table, ones-vectors). The inner
@@ -70,7 +71,7 @@ pub struct PipelineBuffer {
 impl PipelineBuffer {
     /// A single-device buffer (weights/KV/logits).
     pub fn single(device: usize, buf: Box<dyn Buffer>) -> Box<dyn Buffer> {
-        Box::new(PipelineBuffer {
+        Box::new(Self {
             device: Some(device),
             bufs: vec![buf],
         })
@@ -150,9 +151,10 @@ fn last_writer_devices(op_writes: &[(Vec<TensorId>, usize)]) -> HashMap<TensorId
 enum Handoff {
     /// Host-less P2P: `export` is a device-local exportable buffer on the PRODUCER; `imported`
     /// aliases it on the CONSUMER. Each step copies producer-replica → export, then imported →
-    /// consumer-replica (a real PCIe read), byte-for-byte.
+    /// consumer-replica (a real PCIe read), byte-for-byte. Boxed: an export holds a whole
+    /// `VkBuffer`, far larger than the host variant.
     P2p {
-        export: crate::P2pExport,
+        export: Box<crate::P2pExport>,
         imported: Box<dyn Buffer>,
     },
     /// Host-bounce fallback: producer→host RAM→consumer.
@@ -177,7 +179,7 @@ struct Prepared {
     segments: Vec<Segment>,
 }
 
-/// A [`PipelineBackend`] plan: the graph, plus the lazily-built [`Prepared`] partition.
+/// A [`PipelineBackend`] plan: the graph, plus the lazily-built `Prepared` partition.
 pub struct PipelinePlan {
     graph: Graph,
     prepared: Mutex<Option<Prepared>>,
@@ -202,6 +204,27 @@ pub struct PipelineBackend {
     use_p2p: bool,
 }
 
+/// Validate [`PipelineBackend::new`]'s device count and layer-to-device map. Pure (no GPU) so
+/// every error case — including an empty `layer_device` that would otherwise panic OOB in
+/// [`PipelineBackend::layer_device`] — is unit-tested on CPU.
+fn validate_pipeline_layout(n_backends: usize, layer_device: &[usize]) -> Result<()> {
+    if n_backends == 0 {
+        return Err(be("pipeline: needs at least one device"));
+    }
+    if layer_device.is_empty() {
+        return Err(be("pipeline: layer_device must not be empty"));
+    }
+    if layer_device.iter().any(|&d| d >= n_backends) {
+        return Err(be("pipeline: layer_device index out of range"));
+    }
+    if layer_device.windows(2).any(|w| w[1] < w[0]) {
+        return Err(be(
+            "pipeline: layer_device must be non-decreasing (forward pipeline)",
+        ));
+    }
+    Ok(())
+}
+
 impl PipelineBackend {
     /// Build a pipeline over `backends` with a per-layer device assignment `layer_device` (one
     /// entry per model layer, values indexing `backends`, non-decreasing). `use_p2p` requests the
@@ -211,17 +234,7 @@ impl PipelineBackend {
         layer_device: Vec<usize>,
         use_p2p: bool,
     ) -> Result<Self> {
-        if backends.is_empty() {
-            return Err(be("pipeline: needs at least one device"));
-        }
-        if layer_device.iter().any(|&d| d >= backends.len()) {
-            return Err(be("pipeline: layer_device index out of range"));
-        }
-        if layer_device.windows(2).any(|w| w[1] < w[0]) {
-            return Err(be(
-                "pipeline: layer_device must be non-decreasing (forward pipeline)",
-            ));
-        }
+        validate_pipeline_layout(backends.len(), &layer_device)?;
         Ok(Self {
             backends,
             layer_device,
@@ -269,6 +282,25 @@ impl PipelineBackend {
         0
     }
 
+    /// The device of the next `KvCache` allocation, placed by layer order: the runner allocs
+    /// `kbufs[l]` then `vbufs[l]` for `l = 0..n_layer`, so the pair index IS the layer. An
+    /// allocation has no other way to say which layer it is for, so in a multi-device world a
+    /// second KV set (a slot fork, an MTP checkpoint, a resize) cannot be placed and is refused
+    /// here, instead of landing on the last device and failing later as a cross-device operand.
+    /// A one-device world has only one place to put it.
+    fn next_kv_device(&self) -> Result<usize> {
+        let pair = self.kv_alloc_pairs.fetch_add(1, Ordering::SeqCst) / 2;
+        if pair >= self.layer_device.len() && self.backends.len() > 1 {
+            return Err(be(format!(
+                "INFR_PIPELINE places KV by layer allocation order and has placed all {} layers' \
+                 caches; a further KV cache (a slot fork, an MTP checkpoint or a resized cache) \
+                 has no layer to follow and is not supported under INFR_PIPELINE",
+                self.layer_device.len()
+            )));
+        }
+        Ok(self.layer_device(pair))
+    }
+
     /// The real backend for device `d` — the binder allocs/uploads a per-layer weight through it.
     pub fn backend(&self, d: usize) -> &VulkanBackend {
         &self.backends[d]
@@ -307,20 +339,20 @@ impl PipelineBackend {
             let (reads, writes) = op.io();
             let mut pinned: Option<usize> = None;
             for t in reads.iter().chain(writes.iter()) {
-                if let Some(buf) = bindings.get(*t) {
-                    if let Some(d) = as_pipe(buf)?.single_device() {
-                        match pinned {
-                            None => pinned = Some(d),
-                            Some(p) if p != d => {
-                                return Err(be(format!(
-                                    "pipeline: op {} ({}) reads operands on two devices ({p} and \
+                if let Some(buf) = bindings.get(*t)
+                    && let Some(d) = as_pipe(buf)?.single_device()
+                {
+                    match pinned {
+                        None => pinned = Some(d),
+                        Some(p) if p != d => {
+                            return Err(be(format!(
+                                "pipeline: op {} ({}) reads operands on two devices ({p} and \
                                      {d}) — a weight/KV tensor is misplaced for a layer split",
-                                    i,
-                                    op.kind()
-                                )));
-                            }
-                            _ => {}
+                                i,
+                                op.kind()
+                            )));
                         }
+                        _ => {}
                     }
                 }
             }
@@ -335,6 +367,10 @@ impl PipelineBackend {
                  forward layer-split (an op on a later device feeds one on an earlier device)",
             ));
         }
+        let ends: Vec<usize> = (1..=n_ops)
+            .filter(|&i| i == n_ops || op_dev[i] != op_dev[i - 1])
+            .collect();
+        crate::multi::refuse_scratch_across_cuts(graph, &ends, "INFR_PIPELINE")?;
 
         // ── contiguous segments ──────────────────────────────────────────────────────────────
         let mut segments: Vec<Segment> = Vec::new();
@@ -345,20 +381,9 @@ impl PipelineBackend {
             while end < n_ops && op_dev[end] == d {
                 end += 1;
             }
-            // Sub-graph for this segment: the SAME tensor decls (so TensorIds match the bindings),
-            // this segment's ops, and only the outputs it actually writes.
-            let mut sub = graph.clone();
-            sub.ops = graph.ops[start..end].to_vec();
-            let written: std::collections::HashSet<TensorId> =
-                sub.ops.iter().flat_map(|op| op.io().1).collect();
-            sub.outputs = graph
-                .outputs
-                .iter()
-                .copied()
-                .filter(|t| written.contains(t))
-                .collect();
-            // The static per-execute path (no record-once replay) — pipeline forces it via caps.
-            sub.no_decode_replay = true;
+            // Sub-graph for this segment, on the static per-execute path (no record-once replay)
+            // — pipeline forces it via caps.
+            let sub = crate::multi::segment(graph, start..end);
             let plan = self.backends[d].compile(&sub)?;
 
             // ── cut tensors into this segment ────────────────────────────────────────────────
@@ -428,7 +453,12 @@ impl PipelineBackend {
             // cross-device import) is not fatal — fall back to host-bounce.
             match self.backends[producer].p2p_export(bytes, P2pHandleType::DmaBuf) {
                 Ok(export) => match self.backends[consumer].p2p_import(&export) {
-                    Ok(imported) => return Ok(Handoff::P2p { export, imported }),
+                    Ok(imported) => {
+                        return Ok(Handoff::P2p {
+                            export: Box::new(export),
+                            imported,
+                        });
+                    }
                     Err(e) => tracing::warn!(
                         "pipeline: P2P import Vulkan{producer}→Vulkan{consumer} rejected \
                          ({e}); using host-bounce handoff"
@@ -488,14 +518,17 @@ impl Backend for PipelineBackend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        // Device 0's caps, with the GPU-resident fast paths turned OFF so the runner takes the
-        // classic host-embed + host-sample + static per-token execute path — the one the pipeline
-        // supports (keeps `hidden` a bound Input, every step a plain `execute`). This is the sole
-        // lever that keeps `generate_dense_backend` unmodified.
-        let mut c = self.backends[0].capabilities();
+        // The devices' most conservative caps (see `crate::multi::conservative_capabilities`), with
+        // the GPU-resident fast paths turned OFF so the runner takes the classic host-embed +
+        // host-sample + static per-token execute path — the one the pipeline supports (keeps
+        // `hidden` a bound Input, every step a plain `execute`). This is the sole lever that keeps
+        // `generate_dense_backend` unmodified.
+        let mut c = crate::multi::conservative_capabilities(&self.backends);
         c.decode_replay = false;
         c.embed_gather = false;
         c.gpu_sample = false;
+        c.gpu_sample_full_vocab = false;
+        c.gpu_penalties = false;
         c.argmax_rows = false;
         c.argmax_prob = false;
         // The residual stream crosses devices between stages, so the caller's buffer is not what
@@ -504,13 +537,24 @@ impl Backend for PipelineBackend {
         c
     }
 
+    fn memory(&self) -> Option<&dyn infr_core::backend::DeviceMemory> {
+        None
+    }
+
+    /// One rank with `moe.int8_experts` off keeps the small-batch expert path, whose chunk caps
+    /// the world's (the same conservative rule as the merged `i8_dot`).
+    fn moe_experts_int8(&self) -> Option<bool> {
+        Some(
+            self.backends
+                .iter()
+                .all(|b| b.moe_experts_int8().unwrap_or(true)),
+        )
+    }
+
     fn alloc(&self, bytes: usize, usage: BufferUsage) -> Result<Box<dyn Buffer>> {
         match usage {
             BufferUsage::KvCache => {
-                // Placement by layer order: the runner allocs kbufs[l] then vbufs[l] for
-                // l = 0..n_layer, so the pair index IS the layer.
-                let pair = self.kv_alloc_pairs.fetch_add(1, Ordering::SeqCst) / 2;
-                let d = self.layer_device(pair);
+                let d = self.next_kv_device()?;
                 Ok(PipelineBuffer::single(
                     d,
                     self.backends[d].alloc(bytes, usage)?,
@@ -532,8 +576,7 @@ impl Backend for PipelineBackend {
     fn alloc_uninit(&self, bytes: usize, usage: BufferUsage) -> Result<Box<dyn Buffer>> {
         match usage {
             BufferUsage::KvCache => {
-                let pair = self.kv_alloc_pairs.fetch_add(1, Ordering::SeqCst) / 2;
-                let d = self.layer_device(pair);
+                let d = self.next_kv_device()?;
                 Ok(PipelineBuffer::single(
                     d,
                     self.backends[d].alloc_uninit(bytes, usage)?,
@@ -588,6 +631,37 @@ impl Backend for PipelineBackend {
             }
             _ => Err(be(
                 "pipeline: copy_buffer across devices is not supported (cross-device KV copy)",
+            )),
+        }
+    }
+
+    /// [`copy_buffer`](Backend::copy_buffer)'s device routing, seeding through each device's own
+    /// [`VulkanBackend::copy_kv_prefix`] so the planar Q8_0 layout is handled where it lives.
+    fn copy_kv_prefix(
+        &self,
+        src: &dyn Buffer,
+        dst: &dyn Buffer,
+        dtype: DType,
+        elems: usize,
+        cap: usize,
+    ) -> Result<()> {
+        let (s, d) = (as_pipe(src)?, as_pipe(dst)?);
+        match (s.single_device(), d.single_device()) {
+            (Some(sd), Some(dd)) if sd == dd => self.backends[sd].copy_kv_prefix(
+                s.bufs[0].as_ref(),
+                d.bufs[0].as_ref(),
+                dtype,
+                elems,
+                cap,
+            ),
+            (None, None) => {
+                for (i, b) in self.backends.iter().enumerate() {
+                    b.copy_kv_prefix(s.on(i)?, d.on(i)?, dtype, elems, cap)?;
+                }
+                Ok(())
+            }
+            _ => Err(be(
+                "pipeline: copy_kv_prefix across devices is not supported (cross-device KV copy)",
             )),
         }
     }
@@ -685,5 +759,63 @@ mod tests {
         ];
         let m = last_writer_devices(&op_writes);
         assert_eq!(m.get(&t(1)), Some(&0));
+    }
+
+    /// KV is placed by allocation order, one `(k, v)` pair per layer. Across two devices an
+    /// allocation past the last layer (a slot fork, an MTP checkpoint) has no layer to follow and is
+    /// refused rather than parked on the last device; in a one-device world it lands on that device
+    /// as before.
+    #[test]
+    #[ignore = "requires a Vulkan GPU (two for the multi-device leg)"]
+    fn kv_past_the_last_layer_is_refused_across_devices() {
+        let Some(devs) = crate::test_gpus() else {
+            return;
+        };
+        let n_layer = 2;
+        let fill = |pb: &PipelineBackend| {
+            for _ in 0..2 * n_layer {
+                pb.alloc(256, BufferUsage::KvCache)
+                    .expect("one (k, v) pair per layer is placed");
+            }
+            pb.alloc_uninit(256, BufferUsage::KvCache)
+        };
+        let one = PipelineBackend::new(
+            vec![VulkanBackend::new().expect("vulkan")],
+            PipelineBackend::balanced_layer_map(n_layer, 1),
+            false,
+        )
+        .expect("1-device pipeline");
+        fill(&one).expect("a one-device world places a second KV set on its only device");
+
+        if devs.len() < 2 {
+            eprintln!("skip: the multi-device leg needs >=2 Vulkan devices");
+            return;
+        }
+        let two = PipelineBackend::new(
+            devs.iter()
+                .take(2)
+                .map(|d| VulkanBackend::new_on(d.index).expect("open device"))
+                .collect(),
+            PipelineBackend::balanced_layer_map(n_layer, 2),
+            false,
+        )
+        .expect("2-device pipeline");
+        let err = fill(&two)
+            .err()
+            .expect("a second KV set must be refused across devices")
+            .to_string();
+        assert!(err.contains("INFR_PIPELINE places KV by layer"), "{err}");
+    }
+
+    #[test]
+    fn pipeline_layout_rejects_empty_backends_empty_layer_device_oob_and_decreasing() {
+        assert!(PipelineBackend::new(vec![], vec![0], false).is_err());
+        assert!(validate_pipeline_layout(0, &[0]).is_err());
+        let err = validate_pipeline_layout(2, &[])
+            .expect_err("empty layer_device must fail rather than panic OOB later");
+        assert!(err.to_string().contains("layer_device"), "{err}");
+        assert!(validate_pipeline_layout(2, &[0, 2]).is_err());
+        assert!(validate_pipeline_layout(2, &[1, 0]).is_err());
+        assert!(validate_pipeline_layout(2, &[0, 0, 1, 1]).is_ok());
     }
 }

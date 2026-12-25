@@ -1,21 +1,39 @@
 [package]
 name = "infr-cpu"
+description = "CPU reference backend for the infr LLM inference engine"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+authors.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Host instrumentation: turns every `#[cfg_attr(feature = "profile", infr_prof::instrument)]` live
+# (`docs/perf/playbook.md`). Off by default: a normal build has no profiling code.
+profile = ["dep:infr-prof", "infr-core/profile", "infr-gguf/profile"]
 
 [dependencies]
-infr-prof.workspace = true
+infr-prof = { workspace = true, optional = true }
 infr-prof-rt.workspace = true
 infr-core.workspace = true
 infr-gguf.workspace = true
 bytemuck.workspace = true
 half.workspace = true
 rayon.workspace = true
-anyhow.workspace = true
 tracing.workspace = true
+infr-plat.workspace = true
 
 [dev-dependencies]
 # The shared backend decode-parity harness (`tests/decode_parity.rs`).
 infr-testkit.workspace = true
+rngr.workspace = true
+
+[package.metadata.cargo-machete]
+# `infr_prof::instrument` (the `profile` feature) expands to `::infr_prof_rt::...`
+# paths, which cargo-machete cannot see in the source.
+ignored = ["infr-prof-rt"]

@@ -2,14 +2,14 @@
 //! [`super::generate_mtp_spec_core`] loop that differ only in which [`infr_core::backend::Backend`]
 //! + weight-bind closure they construct, and which [`super::MtpHeadSession`] constructor they use.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use infr_core::backend::{Backend, BufferUsage};
 
 use super::{
-    generate_mtp_spec_core, BindWeightFn, MtpHeadSession, MtpHeadWeights, MtpTiming, DEFAULT_N_MAX,
+    BindWeightFn, MtpBudget, MtpHeadSession, MtpHeadWeights, MtpTiming, generate_mtp_spec_core,
 };
 
-/// The MTP self-speculative generation loop (issue #33, Phase 3 — see `docs/mtp.md`'s driver
+/// The MTP self-speculative generation loop (issue #33 — see `docs/models/mtp.md`'s "The driver"
 /// section and `crate::seam::model::SeamModel::generate_metal_spec`, whose two-model draft/verify/
 /// commit shape this mirrors for a SINGLE self-speculating trunk on the Vulkan production
 /// backend). **Greedy only** (temp 0) — the commit/accept invariant below only holds at temp 0;
@@ -18,18 +18,18 @@ use super::{
 /// No cross-turn KV reuse: every call builds a FRESH trunk session + [`MtpHeadSession`] and
 /// re-prefills the WHOLE (rendered, multi-turn-inclusive) prompt from scratch. `DenseSeamChat`'s
 /// non-MTP path keeps a persistent per-conversation `DenseVulkanSession`; MTP's
-/// win is DECODE throughput (the thing `docs/mtp.md`'s 2.0x oracle number measures), not prefill
+/// win is DECODE throughput (the thing `docs/models/mtp.md`'s 2.0x oracle number measures), not prefill
 /// reuse, so trading a little prefill cost for a MUCH simpler (and correct) session lifetime is
-/// the pragmatic call this phase makes — a real persistent MTP session hits a self-referential-
+/// the pragmatic call — a real persistent MTP session hits a self-referential-
 /// struct problem ([`MtpHeadSession`] borrows the backend + embedding table it's built from) that
 /// isn't worth solving until multi-turn MTP throughput is actually the bottleneck being chased.
 ///
 /// ## Round structure (ported from `speculative.cpp`'s `common_speculative_impl_draft_mtp` driver
 /// loop around the target decode, adapted to infr's own VERIFY primitive)
 /// 1. **Prime** (once): a single batched VERIFY forward over the WHOLE prompt captures `h` for
-///    EVERY prompt row in one shot (no chunked-prefill h gap for the prompt sizes this phase
-///    validates — a genuinely huge prompt would need the lazy-priming fallback `docs/mtp.md`
-///    sanctions instead: "MTP attention over a partial-history KV degrades gracefully"). `catch_up`
+///    EVERY prompt row in one shot (no chunked-prefill h gap for the prompt sizes validated —
+///    a genuinely huge prompt would need the lazy-priming fallback `docs/models/mtp.md` sanctions
+///    instead: MTP attention over a partial-history KV degrades gracefully). `catch_up`
 ///    primes the head over the whole prompt — mirrors `mtp_head_forward_finite`'s `prime_head` test
 ///    helper exactly (`shifted_h[0]` zero, `pending_h` = the last row).
 /// 2. **Cycle**: `draft` up to `n_max` tokens off `(id_last, pending_h)`; one batched VERIFY over
@@ -48,48 +48,62 @@ use super::{
 /// after it), spliced in as a virtual row so the SAME accept/catch-up code handles cycle 1
 /// identically to every later cycle.
 ///
-/// ## KV-overwrite / no-rewind semantics this relies on (see `seam.rs`)
+/// ## KV-overwrite / no-rewind semantics this relies on (see `seam/runner/verify.rs`)
 /// The trunk session's VERIFY branch always extends `cached` by the WHOLE fed suffix, accepted or
 /// not (`cached.extend_from_slice(&prompt[start..])`) — a rejected draft's rows simply get
 /// OVERWRITTEN by the next cycle's differing suffix, exactly like the macOS dense/attention spec
 /// driver (`SeamModel::generate_metal_spec`'s own doc: "Rollback is the session prefix-diff:
 /// rejected rows just get overwritten by the next round's suffix prefill"). qwen35's gated-
 /// DeltaNet layers can't rewind that way (an append-only recurrent summary, not a per-position
-/// cache — `docs/qwen35.md`): the SAME `generate_dense_backend` prefix-diff logic that reuses
-/// dense KV rows falls back to a FULL reprefill from position 0 whenever a cycle's committed
-/// stream doesn't EXACTLY extend the trunk's cached tokens (`seam.rs`'s `start`
-/// computation, the `c.qwen35` branch) — i.e. every partial/zero-accept cycle pays a full
-/// re-prefill of the WHOLE conversation so far. This is an EXISTING limitation of qwen35's KV
-/// reuse (predates MTP; it would bite ANY qwen35 speculative scheme, draft-model or MTP), not
-/// something this phase introduces — see `INFR_PROF_STAGES=1`'s per-cycle report for its measured
-/// cost, and the accompanying report for whether it's the dominant cost. The head's OWN KV has no
-/// such issue: `MtpHeadSession`'s attention layer is an ordinary per-position cache (`docs/mtp.md`),
-/// so `catch_up` only ever (re)writes the newly-committed rows, never the whole history.
+/// cache — `docs/models/qwen35.md`), so the loop checkpoints the recurrent state instead
+/// (`spec.mtp_ckpt`, on by default; `INFR_MTP_CKPT=0` turns it off). `mtp_snapshot_delta` copies
+/// the DeltaNet state at each clean committed boundary (after the prime and after every
+/// fully-accepted cycle), and `mtp_restore_delta` rolls back to it after a partial-accept cycle, so
+/// the next verify re-prefills only the committed suffix since that boundary. The boundary only
+/// advances on a full accept, so that suffix could grow without limit at a low accept rate;
+/// the re-prime pass (`spec.mtp_reprime`, off with `INFR_MTP_REPRIME=0`) bounds it by
+/// re-prefilling the suffix
+/// as its own pass once the next verify would exceed `MTP_REPRIME_MAX_M` rows. Only with the
+/// checkpoint off does the `c.has_unrewindable_state()` branch of
+/// `generate_dense_backend_bound`'s prefix-diff
+/// (`start` computation) fall back to a FULL reprefill from position 0 whenever a cycle's committed
+/// stream doesn't EXACTLY extend the trunk's cached tokens. Either way the committed tokens are
+/// identical. See `INFR_PROF_STAGES=1`'s per-cycle report for the measured cost. The head's OWN
+/// KV has no such issue: `MtpHeadSession`'s attention layer is an ordinary per-position cache
+/// (`docs/models/mtp.md`), so `catch_up` only ever (re)writes the newly-committed rows, never the
+/// whole history.
 ///
 /// ## Perf instrumentation (`INFR_PROF_STAGES=1`)
 /// Prints one line per cycle (`drafted`/`accepted` counts, `draft`/`verify`/`catchup` wall time,
-/// and the `build`/`exec` split `MtpHeadSession` accumulates internally — Phase 2's doc already
+/// and the `build`/`exec` split `MtpHeadSession` accumulates internally — `MtpHeadSession::forward`'s doc
 /// flags the head graph as rebuilding + recompiling from scratch every `forward` call, since
 /// `Op::Attention::kv_len`/`Op::WriteKv::pos` are baked into the graph rather than bound inputs;
-/// this is the number that quantifies that cost) plus a final aggregate-`alpha` summary. Phase 4
-/// (issue #33, perf-bottleneck visibility) plumbs the SAME per-cycle sums out programmatically as
+/// this is the number that quantifies that cost) plus a final aggregate-`alpha` summary. The SAME
+/// per-cycle sums also come out programmatically (issue #33, perf-bottleneck visibility) as
 /// [`MtpTiming`] — see [`generate_mtp_spec_vulkan_timed`] — rather than adding a second stderr
 /// scraper: this function is now a thin wrapper that drops the timing half of that return, so
 /// `run`/`serve` (which only want [`crate::GenStats`]) and `bench`/`compare` (which want both)
 /// share one implementation.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+///
+/// `req` (on every driver here) carries the request's abort/cancel latch (polled before prime,
+/// between speculative phases/cycles, and after each emitted token so a client disconnect or
+/// stop-sequence hit stops promptly instead of running to `max_new`) and its tail-flush preference
+/// ([`RequestCtx::with_tail_flush`](crate::sampling::RequestCtx::with_tail_flush)).
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn generate_mtp_spec_vulkan(
     model: &crate::SeamModel,
     head: &MtpHeadWeights,
     prompt: &str,
     max_new: usize,
+    req: Option<&crate::sampling::RequestCtx>,
     on_piece: impl FnMut(&str),
 ) -> Result<crate::GenStats> {
-    generate_mtp_spec_vulkan_timed(model, head, prompt, max_new, on_piece).map(|(stats, _)| stats)
+    generate_mtp_spec_vulkan_timed(model, head, prompt, max_new, req, on_piece)
+        .map(|(stats, _)| stats)
 }
 
 /// [`generate_mtp_spec_vulkan`] plus the [`MtpTiming`] breakdown `INFR_PROF_STAGES=1`'s per-cycle
-/// `eprintln!`s already compute — this is that same accounting, returned instead of only printed,
+/// `tracing` lines already compute — this is that same accounting, returned instead of only printed,
 /// so `infr bench`'s `mtp` segment and `infr compare`'s MTP DECODE section can report the
 /// draft/verify/catchup phase split and alpha without scraping stderr.
 ///
@@ -100,17 +114,21 @@ pub fn generate_mtp_spec_vulkan(
 /// the backend itself — otherwise every call re-pays a full VkDevice + allocator + pipeline-cache
 /// init (issue: an `INFR_MTP=1` chat run used to construct TWO full Vulkan backends — one for
 /// `warmup()`, one for the first real turn — for exactly this reason).
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn generate_mtp_spec_vulkan_timed(
     model: &crate::SeamModel,
     head: &MtpHeadWeights,
     prompt: &str,
     max_new: usize,
+    req: Option<&crate::sampling::RequestCtx>,
     on_piece: impl FnMut(&str),
 ) -> Result<(crate::GenStats, MtpTiming)> {
+    if crate::sampling::abort_requested(req) {
+        return Ok((crate::GenStats::default(), MtpTiming::default()));
+    }
     let vk = infr_vulkan::VulkanBackend::new_with(model.cfg().clone())
         .map_err(|e| anyhow!("vulkan init: {e}"))?;
-    generate_mtp_spec_vulkan_timed_on(&vk, model, head, prompt, max_new, on_piece)
+    generate_mtp_spec_vulkan_timed_on(&vk, model, head, prompt, max_new, req, on_piece)
 }
 
 /// [`generate_mtp_spec_vulkan_timed`] over a CALLER-supplied Vulkan backend, so a persistent
@@ -119,27 +137,25 @@ pub fn generate_mtp_spec_vulkan_timed(
 /// SESSION (KV cache state) by design — see this module's doc on "no cross-turn KV reuse" — that
 /// is an ordinary-sized allocation, not a VkDevice re-init, so sharing the backend loses nothing
 /// while dropping the redundant device construction.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn generate_mtp_spec_vulkan_timed_on(
     vk: &infr_vulkan::VulkanBackend,
     model: &crate::SeamModel,
     head: &MtpHeadWeights,
     prompt: &str,
     max_new: usize,
+    req: Option<&crate::sampling::RequestCtx>,
     on_piece: impl FnMut(&str),
 ) -> Result<(crate::GenStats, MtpTiming)> {
+    if crate::sampling::abort_requested(req) {
+        return Ok((crate::GenStats::default(), MtpTiming::default()));
+    }
+    // One placement scope over the trunk's whole draft-verify-catchup loop: every verify call
+    // reuses the session the first one sized against these pins.
+    let _scope = crate::seam::enter_backend_scope(vk);
     let cfg = model.config();
-    let max_ctx = model.encode(prompt)?.len() + max_new + DEFAULT_N_MAX + 8;
-    let bind: &BindWeightFn = &|_name, tb, dt, _n| {
-        let bytes = tb.materialize();
-        let padded = infr_vulkan::linear::pad_to_u32_align(&bytes);
-        let buf = vk
-            .alloc(padded.len(), BufferUsage::Weights)
-            .map_err(|e| anyhow!("{e}"))?;
-        vk.upload(buf.as_ref(), &padded)
-            .map_err(|e| anyhow!("{e}"))?;
-        Ok((buf, dt))
-    };
+    let budget = MtpBudget::of(model, model.encode(prompt)?.len(), max_new);
+    let bind = crate::seam::vulkan_upload_bind(vk, model.gguf(), cfg);
     let mut head_sess = MtpHeadSession::new_vulkan(
         vk,
         model.gguf(),
@@ -147,16 +163,16 @@ pub fn generate_mtp_spec_vulkan_timed_on(
         model.engine_cfg(),
         head,
         model.token_embd()?,
-        max_ctx,
+        budget.max_ctx,
     )?;
     generate_mtp_spec_core(
         vk,
-        bind,
+        &*bind,
         model,
         &mut head_sess,
-        max_ctx,
+        budget,
         prompt,
-        max_new,
+        req,
         on_piece,
     )
 }
@@ -164,16 +180,20 @@ pub fn generate_mtp_spec_vulkan_timed_on(
 /// Metal twin of [`generate_mtp_spec_vulkan_timed`] — the SAME draft-verify-catchup driver over
 /// the Apple-GPU trunk + head (raw native-dtype weight upload, `MtpHeadSession::new_metal`).
 #[cfg(target_os = "macos")]
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn generate_mtp_spec_metal_timed(
     model: &crate::SeamModel,
     head: &MtpHeadWeights,
     prompt: &str,
     max_new: usize,
+    req: Option<&crate::sampling::RequestCtx>,
     on_piece: impl FnMut(&str),
 ) -> Result<(crate::GenStats, MtpTiming)> {
+    if crate::sampling::abort_requested(req) {
+        return Ok((crate::GenStats::default(), MtpTiming::default()));
+    }
     let cfg = model.config();
-    let max_ctx = model.encode(prompt)?.len() + max_new + DEFAULT_N_MAX + 8;
+    let budget = MtpBudget::of(model, model.encode(prompt)?.len(), max_new);
     let mtl = infr_metal::MetalBackend::new_with(model.cfg().clone())
         .map_err(|e| anyhow!("metal init: {e}"))?;
     let bind: &BindWeightFn = &|_name, tb, dt, _n| {
@@ -191,16 +211,16 @@ pub fn generate_mtp_spec_metal_timed(
         model.engine_cfg(),
         head,
         model.token_embd()?,
-        max_ctx,
+        budget.max_ctx,
     )?;
     generate_mtp_spec_core(
         &mtl,
         bind,
         model,
         &mut head_sess,
-        max_ctx,
+        budget,
         prompt,
-        max_new,
+        req,
         on_piece,
     )
 }
@@ -208,16 +228,20 @@ pub fn generate_mtp_spec_metal_timed(
 /// CPU MTP driver — the exact-f32 reference (no GPU). Same draft-verify-catchup loop; used to
 /// establish the acceptance-rate oracle (a backend whose head numerics differ from the trunk's
 /// shows up as a lower alpha here vs on a GPU backend).
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn generate_mtp_spec_cpu_timed(
     model: &crate::SeamModel,
     head: &MtpHeadWeights,
     prompt: &str,
     max_new: usize,
+    req: Option<&crate::sampling::RequestCtx>,
     on_piece: impl FnMut(&str),
 ) -> Result<(crate::GenStats, MtpTiming)> {
+    if crate::sampling::abort_requested(req) {
+        return Ok((crate::GenStats::default(), MtpTiming::default()));
+    }
     let cfg = model.config();
-    let max_ctx = model.encode(prompt)?.len() + max_new + DEFAULT_N_MAX + 8;
+    let budget = MtpBudget::of(model, model.encode(prompt)?.len(), max_new);
     let cpu = infr_cpu::CpuBackend::new_with(model.engine_cfg().clone());
     let bind: &BindWeightFn = &|_name, tb, dt, _n| match tb {
         crate::seam::WBytes::Mmap(tb) => Ok((cpu.map_weight(tb), dt)),
@@ -237,29 +261,31 @@ pub fn generate_mtp_spec_cpu_timed(
         model.engine_cfg(),
         head,
         model.token_embd()?,
-        max_ctx,
+        budget.max_ctx,
     )?;
     generate_mtp_spec_core(
         &cpu,
         bind,
         model,
         &mut head_sess,
-        max_ctx,
+        budget,
         prompt,
-        max_new,
+        req,
         on_piece,
     )
 }
 
 /// Non-timed Metal MTP driver (drops the [`MtpTiming`]) — the `ChatModel::generate` entry.
 #[cfg(target_os = "macos")]
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn generate_mtp_spec_metal(
     model: &crate::SeamModel,
     head: &MtpHeadWeights,
     prompt: &str,
     max_new: usize,
+    req: Option<&crate::sampling::RequestCtx>,
     on_piece: impl FnMut(&str),
 ) -> Result<crate::GenStats> {
-    generate_mtp_spec_metal_timed(model, head, prompt, max_new, on_piece).map(|(stats, _)| stats)
+    generate_mtp_spec_metal_timed(model, head, prompt, max_new, req, on_piece)
+        .map(|(stats, _)| stats)
 }

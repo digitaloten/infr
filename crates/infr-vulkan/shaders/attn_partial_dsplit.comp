@@ -1,15 +1,17 @@
 #version 460
-// PROBE (B7 slice 2) — `attn_partial.comp`'s hd==128 QK loop with a PARAMETERIZED reduction width.
-// Nothing in production dispatches this; the only caller is tests/attn_dsplit_probe.rs.
+// PROBE (docs/backlog/decode-at-depth-workgroup-width.md slice 2) — `attn_partial.comp`'s hd==128
+// QK loop with a PARAMETERIZED reduction width. Nothing in production dispatches this; the only
+// caller is tests/attn_dsplit_probe.rs.
 //
 // WHY: the shipped kernel gives all 32 lanes of a wave ONE key and reduces that key's 128-dim dot
 // with a full `subgroupAdd` — 5 reduction steps, exactly ONE key in flight per wave. Call that
-// reduction width `d_split = 32`. The declined LDS-K-tile probe (B7 slice 1) was the opposite
-// extreme, `d_split = 1` (one whole dot per thread, no cross-lane op at all), and lost 2.7x.
-// llama.cpp runs this exact shape (hsk=hsv=128, n_rows=1, f16 KV) on RDNA3 at `d_split = 8` —
-// `get_fa_tuning_params_scalar` computes `min(min(subgroup_size, 8), D_lsb/4)` — i.e. 8 lanes
-// cooperate on one key and FOUR keys are in flight per wave. This shader makes that width a
-// build-time constant so {1,2,4,8,16,32} can be swept against the shipped kernel.
+// reduction width `d_split = 32`. The declined LDS-K-tile probe
+// (docs/backlog/decode-at-depth-workgroup-width.md slice 1) was the opposite extreme, `d_split =
+// 1` (one whole dot per thread, no cross-lane op at all), and lost 2.7x. llama.cpp runs this exact
+// shape (hsk=hsv=128, n_rows=1, f16 KV) on RDNA3 at `d_split = 8` — `get_fa_tuning_params_scalar`
+// computes `min(min(subgroup_size, 8), D_lsb/4)` — i.e. 8 lanes cooperate on one key and FOUR keys
+// are in flight per wave. This shader makes that width a build-time constant so {1,2,4,8,16,32}
+// can be swept against the shipped kernel.
 //
 // EVERYTHING ELSE IS THE SHIPPED KERNEL: same workgroup→(head, chunk) grid, same chunk policy, same
 // pm/pl/pacc layout (so pass 2 is the same `attn_combine` dispatch byte for byte), same P·V pass
@@ -49,6 +51,7 @@
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
+#include "wave64.glsl"
 
 #ifndef DSW
 #define DSW 32 // reduction width: lanes cooperating on ONE key's 128-dim dot (1,2,4,8,16,32)
@@ -91,15 +94,10 @@ shared float red[DWG];    // workgroup max / sum tree
 shared vec4 vsh[DWG];     // P·V partials, [DWG/32 key groups][32 dim-vec4s]
 
 // f16 K/V vec4 by device address: one f16vec4 (8 B) = two adjacent u32 words = ONE KV2 b64 read
-// with a saddr scalar base (identical to attn_partial.comp's kread4/vread4).
-vec4 kread4(uint i4) {
-    uvec2 w = KV2(k_addr, i4 << 1u);
-    return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
-}
-vec4 vread4(uint i4) {
-    uvec2 w = KV2(v_addr, i4 << 1u);
-    return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
-}
+// with a saddr scalar base (the readers of attn_partial.comp's KV_BDA build).
+#include "attn_kv_vec4.glsl"
+ATTN_KV_F16_VEC4(attn_kread4, k_addr)
+ATTN_KV_F16_VEC4(attn_vread4, v_addr)
 
 void main() {
     uint t = gl_LocalInvocationIndex;
@@ -146,7 +144,7 @@ void main() {
         }
         [[unroll]] for (uint u = 0u; u < uint(PIPE); u++) {
             [[unroll]] for (uint i = 0u; i < uint(NQ); i++) {
-                a[u * uint(NQ) + i] = kread4(rb[u] + i * uint(DSW));
+                a[u * uint(NQ) + i] = attn_kread4(rb[u] + i * uint(DSW));
             }
         }
         [[unroll]] for (uint u = 0u; u < uint(PIPE); u++) {
@@ -166,10 +164,10 @@ void main() {
         uint rb = (j + kl * uint(NSG)) * kb + kh;
         float part = 0.0;
         [[unroll]] for (uint b = 0u; b < uint(NQ); b += 4u) {
-            vec4 a0 = kread4(rb + (b + 0u) * uint(DSW));
-            vec4 a1 = kread4(rb + (b + 1u) * uint(DSW));
-            vec4 a2 = kread4(rb + (b + 2u) * uint(DSW));
-            vec4 a3 = kread4(rb + (b + 3u) * uint(DSW));
+            vec4 a0 = attn_kread4(rb + (b + 0u) * uint(DSW));
+            vec4 a1 = attn_kread4(rb + (b + 1u) * uint(DSW));
+            vec4 a2 = attn_kread4(rb + (b + 2u) * uint(DSW));
+            vec4 a3 = attn_kread4(rb + (b + 3u) * uint(DSW));
             part += dot(qreg[b], a0) + dot(qreg[b + 1u], a1)
                   + dot(qreg[b + 2u], a2) + dot(qreg[b + 3u], a3);
         }
@@ -187,7 +185,7 @@ void main() {
         uint rb = (ok ? key : j0) * kb + kh;
         float part = 0.0;
         [[unroll]] for (uint i = 0u; i < uint(NQ); i++) {
-            part += dot(qreg[i], kread4(rb + i * uint(DSW)));
+            part += dot(qreg[i], attn_kread4(rb + i * uint(DSW)));
         }
         float d = subgroupClusteredAdd(part, uint(DSW)) * scale;
         if (ok) {
@@ -228,13 +226,13 @@ void main() {
     vec4 acc = vec4(0.0);
     uint jv = j0 + grp;
     for (; jv + uint(NSG) < j1; jv += 2u * uint(NSG)) {
-        vec4 b0 = vread4(jv * kb + kvh * 32u + dim);
-        vec4 b1 = vread4((jv + uint(NSG)) * kb + kvh * 32u + dim);
+        vec4 b0 = attn_vread4(jv * kb + kvh * 32u + dim);
+        vec4 b1 = attn_vread4((jv + uint(NSG)) * kb + kvh * 32u + dim);
         acc += sc[jv - j0] * b0;
         acc += sc[jv + uint(NSG) - j0] * b1;
     }
     for (; jv < j1; jv += uint(NSG)) {
-        acc += sc[jv - j0] * vread4(jv * kb + kvh * 32u + dim);
+        acc += sc[jv - j0] * attn_vread4(jv * kb + kvh * 32u + dim);
     }
     if (grp > 0u) { vsh[t] = acc; }
     barrier();

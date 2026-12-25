@@ -10,14 +10,14 @@
 // kernel self-computes Σx over exactly the 16 elements it needs, directly from the ALREADY-
 // STAGED packed int8 activation codes in `As[]` (the same values the dp4a dot below reads) —
 // no extra buffer, no extra global read, just 16 sign-extending adds per row per sub-block. This
-// is why Q2_K binds NO `sact` at all (`gate_needs_sact`/`down_needs_sact` in adapter.rs
+// is why Q2_K binds NO `sact` at all (`gate_needs_sact`/`down_needs_sact` in `run_bucketed_experts`
 // deliberately exclude it) despite being min-carrying — a case with no precedent in
 // Q4_K/Q5_K/Q5_1 (whose sub-block width always matches the activation's 32-block exactly). Scale
 // granularity otherwise mirrors native_gemm_mmq_q6k's BLK=16 sub-block loop (blk32 = sub>>1
 // indexes dact only). Block (84 bytes): [uint8 scales[16]][uint8 qs[64]][half d][half dmin]. qs
 // bit-packing: for sub-block index si (0..15) and local position l (0..15), the 2-bit code lives
 // at byte = qs_base + 32*(si/8) + 16*(si%2) + l, shift = 2*((si%8)>>1) — ground-truthed against
-// infr-gguf's dequant.rs Q2_K CPU reference (and llama.cpp's dequantize_row_q2_K); verified
+// infr-gguf's dequant/affine.rs Q2_K CPU reference (and llama.cpp's dequantize_row_q2_K); verified
 // bit-exact against the CPU reference decoder via a single-expert isolation test. Requires n%64,
 // k%16.
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
@@ -50,7 +50,7 @@ layout(push_constant) uniform PC {
 } pc;
 #elif defined(STREAMED)
 // -DSTREAMED (resident-BDA): the stacked weight tensor lives in a resident BDA arena at the 64-bit
-// base passed as arena_lo/arena_hi — same rb() pointer read as PAGED but with NO LUT and NO slot
+// base passed as arena_lo/arena_hi — same wb_rb() pointer read as PAGED but with NO LUT and NO slot
 // stride (the base already points at THIS tensor). Under EXPERT_GRID, pc.m is the per-expert
 // BYTE stride applied on the pointer; pc.w_base keeps only the small within-bank element offset.
 // Additive: non-STREAMED builds are byte-identical.
@@ -73,7 +73,7 @@ layout(binding = 2) readonly buffer WB { uint nw[]; };          // stacked Q2_K 
 // multiply, so no arena size overflows it — the u32 element-space multiply this replaces wrapped
 // past ~100 Scout-sized slots). pc.w_base is repurposed as the layer's GLOBAL id base (global id =
 // layer_base + local expert id) and pc.arena_lo/hi + pc.slot_bytes carry the arena address; pc.m is
-// unused. The slot base is resolved once in main and read at the single rb() chokepoint below.
+// unused. The slot base is resolved once in main and read at the single wb_rb() chokepoint below.
 layout(binding = 3) readonly buffer LUT { uint lut[]; };
 layout(binding = 4) readonly buffer CNT { uint counts[]; };
 layout(binding = 5) readonly buffer OFF { uint offsets[]; };
@@ -98,16 +98,17 @@ shared float Bmm[BN];
 
 #if defined(PAGED) || defined(STREAMED)
 // Arena read via 64-bit device address (see native_weight_addr.glsl): `w_addr` (set in main) is
-// this expert's slot byte base; rb() reads a byte through it. The LUT stores the SLOT INDEX,
+// this expert's slot byte base; wb_rb() reads a byte through it. The LUT stores the SLOT INDEX,
 // scaled onto the arena base with a 64-bit multiply (replaces the u32 word-base SSBO read).
 #include "native_weight_addr.glsl"
-uint rb(uint byte) { return (arena_word(byte >> 2) >> ((byte & 3u) * 8u)) & 0xFFu; }
+#define NW(i) arena_word(i)
 #else
-uint rb(uint byte) { return (nw[byte >> 2] >> ((byte & 3u) * 8u)) & 0xFFu; }
+#define NW(i) nw[i]
 #endif
-uint ru16(uint byte) { return rb(byte) | (rb(byte + 1u) << 8u); }
-float f16tof32(uint bits) { return unpackHalf2x16(bits & 0xffffu).x; }
-int sgn8(uint b) { return int(b << 24u) >> 24; }
+#include "wb_rb.glsl"
+#include "wb_ru16.glsl"
+#include "wb_f16.glsl"
+#include "wb_sgn8.glsl"
 
 void main() {
 #ifdef STREAMED
@@ -138,11 +139,17 @@ void main() {
 #else
     uint wbase = pc.w_base + ex * pc.m;
 #endif
-#else
-    uint wgRow = (gl_WorkGroupID.x / tilesN) * BM;
-    uint wbase = pc.w_base;
-#endif
     uint wgCol = (gl_WorkGroupID.x % tilesN) * BN;
+#else
+    // `Recorder::dispatch_wide`'s flat index: a tile grid wider than `Recorder::MAX_GROUP_COUNT_X`
+    // arrives as rows of gl_NumWorkGroups.x tiles, and the padding tiles of its last row exit
+    // here. The exit is uniform across the workgroup, so no barrier is left half-reached.
+    uint tile = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (tile >= ((pc.m + BM - 1u) / BM) * tilesN) { return; }
+    uint wgRow = (tile / tilesN) * BM;
+    uint wbase = pc.w_base;
+    uint wgCol = (tile % tilesN) * BN;
+#endif
     uint li = gl_LocalInvocationIndex;
     uint tr = li / (BN / TN);
     uint tc = li % (BN / TN);
@@ -168,9 +175,9 @@ void main() {
             uint gstart = wbase + (wgCol + cc) * pc.k + sub * BLK;
             uint bd = (gstart / 256u) * 84u;
             uint si = (gstart >> 4u) & 15u;
-            uint scb = rb(bd + si);
-            float d = f16tof32(ru16(bd + 80u));
-            float dmin = f16tof32(ru16(bd + 82u));
+            uint scb = wb_rb(bd + si);
+            float d = wb_f16tof32(wb_ru16(bd + 80u));
+            float dmin = wb_f16tof32(wb_ru16(bd + 82u));
             Bdl[cc] = d * float(scb & 0xFu);
             Bmm[cc] = dmin * float(scb >> 4u);
         }
@@ -187,7 +194,7 @@ void main() {
             uint shift = 2u * ((si & 7u) >> 1u);
             uint packed = 0u;
             [[unroll]] for (uint b = 0u; b < 4u; b++) {
-                uint byte = rb(qs_base + p * 4u + b);
+                uint byte = wb_rb(qs_base + p * 4u + b);
                 uint val = (byte >> shift) & 3u;
                 packed |= val << (b * 8u);
             }
@@ -210,11 +217,12 @@ void main() {
             [[unroll]] for (uint j = 0u; j < TN; j++) bv[j] = int(Bs[(tc * TN + j) * SP + p]);
             [[unroll]] for (uint i = 0u; i < TM; i++)
                 [[unroll]] for (uint j = 0u; j < TN; j++)
-                    qsum[i][j] = dotPacked4x8AccSatEXT(av[i], bv[j], qsum[i][j]);
+                    qsum[i][j] += dotPacked4x8EXT(av[i], bv[j]);
             [[unroll]] for (uint i = 0u; i < TM; i++) {
                 uint w = uint(av[i]);
-                xsum[i] += sgn8(w & 0xFFu) + sgn8((w >> 8u) & 0xFFu) + sgn8((w >> 16u) & 0xFFu)
-                    + sgn8((w >> 24u) & 0xFFu);
+                // `w` is four activation bytes, not weight-block bytes.
+                xsum[i] += wb_sgn8_shift(w & 0xFFu) + wb_sgn8_shift((w >> 8u) & 0xFFu)
+                    + wb_sgn8_shift((w >> 16u) & 0xFFu) + wb_sgn8_shift((w >> 24u) & 0xFFu);
             }
         }
 

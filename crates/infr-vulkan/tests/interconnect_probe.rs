@@ -1,4 +1,4 @@
-//! Multi-GPU Slice 0 — foundation gates + the interconnect decision spike.
+//! Multi-GPU foundation gates + the interconnect decision spike.
 //!
 //! Two tests, both hardware-gated (need ≥2 Vulkan devices; skip cleanly otherwise):
 //!
@@ -22,9 +22,10 @@ use std::time::Instant;
 
 const MIB: usize = 1024 * 1024;
 
-fn gbs(bytes: usize, secs: f64) -> f64 {
-    (bytes as f64 / secs) / 1e9
-}
+/// The words of `p2p_import`'s refusal of an export from a device on another driver. A copy of the
+/// message's text, not a shared constant: rewording the message there means rewording it here, or
+/// a mixed pair stops being recognised and fails on the `any_ok` assert below.
+const CROSS_DRIVER_REFUSAL: &str = "refused unless both report the same driver";
 
 /// (discrete index, integrated index) if the box has both — else `None` (test self-skips).
 fn dgpu_igpu(devs: &[DeviceInfo]) -> Option<(usize, usize)> {
@@ -36,8 +37,11 @@ fn dgpu_igpu(devs: &[DeviceInfo]) -> Option<(usize, usize)> {
 #[test]
 #[ignore = "requires ≥2 Vulkan devices (a discrete + an integrated GPU); multi-device foundation gate"]
 fn two_backends_coexist() {
-    let Ok(devs) = VulkanBackend::enumerate_devices_from_env() else {
-        eprintln!("skip: no Vulkan");
+    let Some(devs) =
+        infr_testkit::gpu_devices_or_skip_noted(VulkanBackend::enumerate_devices_from_env(), |d| {
+            d.is_default_pick
+        })
+    else {
         return;
     };
     let Some((d_idx, i_idx)) = dgpu_igpu(&devs) else {
@@ -71,8 +75,11 @@ fn two_backends_coexist() {
 #[test]
 #[ignore = "requires ≥2 Vulkan devices; perf/decision spike, prints numbers, not a CI gate"]
 fn interconnect_probe() {
-    let Ok(devs) = VulkanBackend::enumerate_devices_from_env() else {
-        eprintln!("skip: no Vulkan");
+    let Some(devs) =
+        infr_testkit::gpu_devices_or_skip_noted(VulkanBackend::enumerate_devices_from_env(), |d| {
+            d.is_default_pick
+        })
+    else {
         return;
     };
     let Some((d_idx, i_idx)) = dgpu_igpu(&devs) else {
@@ -137,7 +144,7 @@ fn interconnect_probe() {
         dgpu.download(d_buf.as_ref(), &mut host).expect("d->host");
     }
     dgpu.sync().expect("sync");
-    let d2h = gbs(block * iters, t.elapsed().as_secs_f64());
+    let d2h = infr_testkit::bench::gbps(block * iters, t.elapsed());
 
     // Phase B: host → iGPU
     let t = Instant::now();
@@ -145,7 +152,7 @@ fn interconnect_probe() {
         igpu.upload(i_buf.as_ref(), &host).expect("host->i");
     }
     igpu.sync().expect("sync");
-    let h2i = gbs(block * iters, t.elapsed().as_secs_f64());
+    let h2i = infr_testkit::bench::gbps(block * iters, t.elapsed());
 
     // Combined: full dGPU → host → iGPU cross-device copy (the real cost of moving a tensor).
     let t = Instant::now();
@@ -154,7 +161,7 @@ fn interconnect_probe() {
         igpu.upload(i_buf.as_ref(), &host).expect("host->i");
     }
     igpu.sync().expect("sync");
-    let combined = gbs(block * iters, t.elapsed().as_secs_f64());
+    let combined = infr_testkit::bench::gbps(block * iters, t.elapsed());
 
     // Verify the bytes actually crossed (correctness of the host-bounce path).
     let mut check = vec![0u8; block];
@@ -206,7 +213,7 @@ fn interconnect_probe() {
     eprintln!("\n[interconnect] done — see numbers above for the tensor/expert-parallel decision");
 }
 
-/// Slice-1 baseline numbers this P2P slice is measured against (Slice-0 `interconnect_probe`,
+/// The host-bounce baseline the P2P path is measured against (`interconnect_probe`,
 /// RX 7900 XTX ↔ 9950X3D iGPU): effective host-bounce cross-device throughput and per-hop latency.
 const HOST_BOUNCE_GBS: f64 = 3.82;
 const HOST_BOUNCE_HOP_US: f64 = 33.0;
@@ -283,7 +290,7 @@ fn p2p_move(
     consumer
         .sync()
         .map_err(|e| format!("{label}: bw sync failed: {e}"))?;
-    let bw = gbs(block * iters, t.elapsed().as_secs_f64());
+    let bw = infr_testkit::bench::gbps(block * iters, t.elapsed());
 
     // ── single-hop latency: a small shared buffer, one consumer pull ─────────────────────────
     let small = 4096usize;
@@ -322,11 +329,43 @@ fn p2p_move(
     ))
 }
 
+/// Whether any of `runs`' handle types is supported by both devices.
+///
+/// A limit of skipping on this: were device init to stop enabling the handle extensions, the
+/// probe would skip on a pair that has them, not fail.
+fn any_run_possible(
+    runs: &[P2pHandleType],
+    dgpu: impl Fn(P2pHandleType) -> bool,
+    igpu: impl Fn(P2pHandleType) -> bool,
+) -> bool {
+    runs.iter().any(|&ht| dgpu(ht) && igpu(ht))
+}
+
+#[test]
+fn a_p2p_run_needs_its_handle_type_on_both_devices() {
+    use P2pHandleType::{DmaBuf, OpaqueFd};
+    let runs = [DmaBuf, DmaBuf, OpaqueFd];
+    let possible = |d: &[P2pHandleType], i: &[P2pHandleType]| {
+        any_run_possible(&runs, |ht| d.contains(&ht), |ht| i.contains(&ht))
+    };
+    assert!(!possible(&[], &[]), "neither device has a handle type");
+    assert!(
+        !possible(&[DmaBuf, OpaqueFd], &[]),
+        "one device has both, the other none"
+    );
+    assert!(!possible(&[DmaBuf], &[OpaqueFd]), "no type on both devices");
+    assert!(possible(&[DmaBuf], &[DmaBuf]), "dma-buf on both");
+    assert!(possible(&[OpaqueFd], &[OpaqueFd]), "opaque-fd on both");
+}
+
 #[test]
 #[ignore = "requires ≥2 Vulkan devices with external-memory support; P2P transport spike, prints numbers"]
 fn p2p_external_memory_probe() {
-    let Ok(devs) = VulkanBackend::enumerate_devices_from_env() else {
-        eprintln!("skip: no Vulkan");
+    let Some(devs) =
+        infr_testkit::gpu_devices_or_skip_noted(VulkanBackend::enumerate_devices_from_env(), |d| {
+            d.is_default_pick
+        })
+    else {
         return;
     };
     let Some((d_idx, i_idx)) = dgpu_igpu(&devs) else {
@@ -346,7 +385,7 @@ fn p2p_external_memory_probe() {
         );
     }
     eprintln!(
-        "  baseline (Slice 0, host-bounce): {HOST_BOUNCE_GBS:.2} GB/s effective, \
+        "  baseline (host-bounce): {HOST_BOUNCE_GBS:.2} GB/s effective, \
          ~{HOST_BOUNCE_HOP_US:.0} µs/hop"
     );
 
@@ -373,8 +412,21 @@ fn p2p_external_memory_probe() {
             "opaque-fd dGPU-VRAM → iGPU (cross-device opaque-fd probe)",
         ),
     ];
+    // With no run possible there is nothing to move, which is the device pair's limit and not a
+    // failure of the transport. AMD's Windows driver reports neither handle type.
+    if !any_run_possible(
+        &runs.map(|run| run.2),
+        |ht| dgpu.p2p_supported(ht),
+        |ht| igpu.p2p_supported(ht),
+    ) {
+        infr_testkit::note_skip(
+            &"NOT RUN p2p_external_memory_probe: no planned run has its handle type on both devices",
+        );
+        return;
+    }
 
     let mut any_ok = false;
+    let mut refusals = Vec::new();
     eprintln!("\n── P2P transfer (256 MiB, verified byte-correct across the device boundary) ──");
     for (producer, consumer, ht, label) in runs {
         match p2p_move(producer, consumer, ht, block, label) {
@@ -382,14 +434,31 @@ fn p2p_external_memory_probe() {
                 any_ok = true;
                 eprintln!("  {report}");
             }
-            Err(why) => eprintln!("  {label}: {why}"),
+            Err(why) => {
+                eprintln!("  {label}: {why}");
+                refusals.push(why);
+            }
         }
+    }
+    // A pair on different drivers is refused at import (`p2p_import`), before any copy can lose a
+    // device or read wrong bytes: there, no run may move bytes. A run can still fail before the
+    // import (an export error, a handle type one device lacks), so only one refusal is required.
+    if refusals
+        .iter()
+        .any(|why| why.contains(CROSS_DRIVER_REFUSAL))
+    {
+        assert!(
+            !any_ok,
+            "a pair refused as cross-driver moved bytes on another run: {refusals:#?}"
+        );
+        eprintln!("\n[p2p] the two GPUs are on different drivers: imports refused, as intended");
+        return;
     }
 
     eprintln!(
         "\n[p2p] done — a '✓' line beating {HOST_BOUNCE_GBS:.2} GB/s means host-less P2P is the \
          viable cross-device transport on this box; a rejection line is the equally-valid finding \
-         that this handle type/direction is not usable on RADV here."
+         that this handle type/direction is not usable on this device pair."
     );
     // At least ONE path must have moved bytes correctly for the capability to be real; a total
     // rejection is reported above (not silently swallowed) and is itself the deliverable finding.

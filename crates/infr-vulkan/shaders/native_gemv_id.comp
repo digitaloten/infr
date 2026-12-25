@@ -15,6 +15,7 @@
 // fast path keeps, not a runtime branch).
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#include "wave64.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 // -DPAGED extends the push constant with the arena's 64-bit base address (split lo/hi to dodge the
@@ -83,7 +84,8 @@ float dqsub(uint gstart, uint xoff) {
 
 void main() {
     GRID_INIT; // barrier inside — must precede the (workgroup-uniform) early return below
-    // Flat-index recovery for a possibly-2-D dispatch grid — see linear_f16.comp's main() for why.
+    // Flat-index recovery for a possibly-2-D dispatch grid — see native_gemv_f16_anyk.comp's main()
+    // for why.
     uint unit = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     if (unit >= pc.rows * pc.out_f) { return; }
     uint o = unit % pc.out_f;

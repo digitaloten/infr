@@ -1,0 +1,171 @@
+//! `lower_op`'s arms for row arithmetic: sums, products, scaling, softcap and the Hadamard
+//! rotation.
+
+use super::*;
+
+pub(in crate::adapter) fn add(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
+    let r = cx.resolver();
+    let LowerCtx {
+        be_,
+        graph,
+        op_idx,
+        rec,
+        ..
+    } = cx;
+    let Op::Add { a, b, dst, n } = op else {
+        unreachable!("`lower_op` sends only `Op::Add` here");
+    };
+    if matches!(
+        exl3_linear::fold_of(
+            graph,
+            op_idx,
+            be_.tuning().exl3_mmv_fuse_had,
+            be_.cfg().kernels.vulkan.fuse_add,
+        ),
+        Some(exl3_linear::Fold::Skip)
+    ) {
+        return Ok(());
+    }
+    rec.add(r(*a)?, r(*b)?, r(*dst)?, *n as usize);
+    Ok(())
+}
+
+pub(in crate::adapter) fn add_bias(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
+    let r = cx.resolver();
+    let LowerCtx { rec, .. } = cx;
+    let Op::AddBias {
+        x,
+        bias,
+        dst,
+        rows,
+        n,
+    } = op
+    else {
+        unreachable!("`lower_op` sends only `Op::AddBias` here");
+    };
+    rec.add_bias(r(*x)?, r(*bias)?, r(*dst)?, *rows as usize, *n as usize);
+    Ok(())
+}
+
+pub(in crate::adapter) fn mul_vec(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
+    let r = cx.resolver();
+    let LowerCtx { rec, .. } = cx;
+    let Op::MulVec {
+        x,
+        vec,
+        dst,
+        rows,
+        n,
+    } = op
+    else {
+        unreachable!("`lower_op` sends only `Op::MulVec` here");
+    };
+    rec.mul_vec(r(*x)?, r(*vec)?, r(*dst)?, *rows as usize, *n as usize);
+    Ok(())
+}
+
+pub(in crate::adapter) fn hadamard(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
+    let r = cx.resolver();
+    let LowerCtx {
+        be_,
+        graph,
+        bindings,
+        op_idx,
+        rec,
+        fused_add,
+        pool,
+        mmv_memo,
+        ..
+    } = cx;
+    let Op::Hadamard {
+        x,
+        signs,
+        dst,
+        rows,
+        n,
+        block,
+        inverse,
+    } = op
+    else {
+        unreachable!("`lower_op` sends only `Op::Hadamard` here");
+    };
+    // The rotation of an EXL3 decode projection the fused GEMV applies itself.
+    if matches!(
+        exl3_linear::fold_of(
+            graph,
+            op_idx,
+            be_.tuning().exl3_mmv_fuse_had,
+            be_.cfg().kernels.vulkan.fuse_add,
+        ),
+        Some(exl3_linear::Fold::Skip)
+    ) {
+        return Ok(());
+    }
+    infr_core::graph::check_hadamard(graph, op).map_err(|e| be(format!("vulkan {e}")))?;
+    let (rows_n, n_n, block_n) = (*rows as usize, *n as usize, *block as usize);
+    let q8_spv = if block_n <= crate::recorder::HADAMARD_NARROW_BLOCK {
+        crate::kernels::hadamard_narrow_q8_spv()
+    } else {
+        crate::kernels::hadamard_q8_spv()
+    };
+    if rows_n > 0
+        && block_n >= 32
+        && n_n > 0
+        && n_n.is_multiple_of(32)
+        && rows_n
+            .checked_mul(n_n)
+            .is_some_and(|t| u32::try_from(t).is_ok())
+        && be_
+            .kernel_limits()
+            .admits(q8_spv, crate::spec::Shape::Pinned(32), be_.shared.wave64)
+        && graph.desc(*x).dtype == infr_core::DType::F32
+        && graph.desc(*dst).dtype == infr_core::DType::F32
+        && let Some(consumer) =
+            next_linear_q8_consumer(be_, bindings, graph, fused_add, op_idx, *dst, rows_n, n_n)
+    {
+        let q8 = alloc_q8_pooled(pool, be_, consumer.alloc_rows, n_n, consumer.tags)?;
+        rec.hadamard_q8(
+            r(*x)?,
+            r(*signs)?,
+            r(*dst)?,
+            pool[&q8.qa].as_ref(),
+            pool[&q8.dact].as_ref(),
+            pool[&q8.sact].as_ref(),
+            rows_n,
+            n_n,
+            block_n,
+            *inverse,
+        )?;
+        *mmv_memo = Some(MmvMemo::q8(*dst, rows_n, n_n, consumer.memo_tag, &q8));
+        return Ok(());
+    }
+    rec.hadamard(r(*x)?, r(*signs)?, r(*dst)?, rows_n, n_n, block_n, *inverse)?;
+    Ok(())
+}
+
+pub(in crate::adapter) fn scale(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
+    let r = cx.resolver();
+    let LowerCtx { graph, rec, .. } = cx;
+    let Op::Scale { x, dst, s, n } = op else {
+        unreachable!("`lower_op` sends only `Op::Scale` here");
+    };
+    let n = *n as usize;
+    // recorder `scale` is in place on its buffer; copy x→dst first if they differ.
+    if x != dst {
+        let eb = graph.desc(*dst).dtype.dense_bytes(1).unwrap_or(4);
+        rec.copy(r(*x)?, 0, r(*dst)?, 0, n * eb);
+    }
+    rec.scale(r(*dst)?, *s, n);
+    Ok(())
+}
+
+/// Elementwise gemma logit softcap `y = cap·tanh(x/cap)` (in-place safe).
+pub(in crate::adapter) fn softcap(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
+    let r = cx.resolver();
+    let LowerCtx { rec, .. } = cx;
+    let Op::Softcap { x, dst, cap, n } = op else {
+        unreachable!("`lower_op` sends only `Op::Softcap` here");
+    };
+    rec.softcap(r(*x)?, r(*dst)?, *cap, *n as usize);
+    Ok(())
+}

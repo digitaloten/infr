@@ -8,15 +8,15 @@
 //! layout (counts 4/3/2 over 3 of 5 experts, two experts absent — their LUT entries stale).
 //!
 //! Run: `cargo test -p infr-vulkan --test pager_mmq_parity -- --ignored --nocapture`
-use infr_core::backend::{Backend, BufferUsage};
 use infr_core::DType;
-use infr_vulkan::pager::GpuPager;
+use infr_core::backend::{Backend, BufferUsage};
 use infr_vulkan::VulkanBackend;
+use infr_vulkan::pager::GpuPager;
 
 // ---- Q2_K / Q3_K synthetic encoders + reference decoders. Same internal-round-trip-only
 // contract as the adapter's test helpers (self-consistent test-data encoders whose DECODERS
 // match the GPU shaders' layout exactly), duplicated here because those helpers live in
-// adapter.rs's #[cfg(test)] mod.
+// adapter/adapter_tests/quant_blocks.rs.
 
 fn q2_k(x: &[f32]) -> Vec<u8> {
     let base = |si: usize| 32 * (si >> 3) + 16 * (si & 1);
@@ -326,7 +326,7 @@ fn quant_act(x: &[f32]) -> Vec<f32> {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn paged_mmq_expert_gemm_matches_host_under_eviction() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -539,11 +539,12 @@ fn paged_mmq_expert_gemm_matches_host_under_eviction() {
 /// Q3_K are both symmetric-or-self-summed and never bind `sact`) and IQ4_XS as the down GEMM
 /// (codebook + Q4_K-shaped superblock, symmetric). Q4_0/IQ4_NL are strictly simpler members of the
 /// same two families (symmetric, no superblock) so are not separately paged-parity-tested here;
-/// their batched-resident coverage lives in adapter.rs's `moe_ffn_batched_fused_*_down_matches_host`.
+/// their batched-resident coverage lives in adapter/adapter_tests/moe.rs's
+/// `moe_ffn_batched_fused_*_down_matches_host`.
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn paged_mmq_expert_gemm_new_formats_matches_host() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };

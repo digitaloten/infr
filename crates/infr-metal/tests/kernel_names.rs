@@ -1,5 +1,3 @@
-#![cfg(target_os = "macos")] // like the lib: empty on other targets (metal dep is cfg-gated)
-
 //! Tripwire for the silent-missing-kernel class: every kernel name the executor can dispatch
 //! must exist in the compiled MSL library.
 //!
@@ -8,37 +6,20 @@
 //! also means a kernel that silently VANISHES from the library (e.g. a rebase restoring a stale
 //! copy of the shader source, as happened once: the native-read KV kernels disappeared and
 //! q4_0 decode at depth ran 3x slower with zero errors anywhere) degrades performance invisibly
-//! instead of failing. This test turns that class red: it scrapes every kernel-shaped string
-//! literal out of exec.rs and asserts each one resolves in the library.
+//! instead of failing. This test turns that class red. It compares, both ways, the kernels the
+//! MSL sources declare with the names in the executor (exec.rs and the modules in exec/).
+//!
+//! Everything but the last test only reads source text, so it runs on every OS. That last one
+//! compiles the library on a Mac and checks that the text was read as Metal reads it.
 
-/// A string literal in exec.rs is "kernel-shaped" when it starts with one of the kernel-family
-/// prefixes. Names are scraped from the SOURCE (include_str! at compile time), so a new dispatch
-/// site is covered automatically — no list to maintain. If a literal matches a prefix but is
-/// not meant to be a kernel, extend the exclusion below with a comment.
-const KERNEL_PREFIXES: &[&str] = &[
-    "add_",
-    "argmax",
-    "attention",
-    "attnflash",
-    "attnvec",
-    "cast_",
-    "cmm_",
-    "conv1d_",
-    "copy_",
-    "deltanet_",
-    "dequant_",
-    "embed_gather_",
-    "gatedact",
-    "linear_",
-    "moe_",
-    "qknorm",
-    "rmsnorm",
-    "rope_",
-    "sample_f32",
-    "scale_f32",
-    "softcap",
-    "writekv_",
-];
+mod exec_source;
+use exec_source::{exec_files, exec_src};
+use std::collections::BTreeSet;
+use std::path::Path;
+
+/// Literals shaped like a kernel name that are deliberately not one: `linear_quik_bogus` is the
+/// fake base in exec/exec_tests.rs's `qui_linear_kerns` loud-miss assertion.
+const NOT_KERNELS: &[&str] = &["linear_quik_bogus"];
 
 /// Strip ALL whitespace, so a shader tripwire matches on TOKENS rather than on exact source
 /// formatting.
@@ -101,7 +82,10 @@ fn moe_cmm_masks_inactive_matrix_row_fragments() {
 fn q5k_reconstructs_four_codes_per_word() {
     // SWAR: rebuild four 5-bit codes per word (4-bit code | 5th bit) instead of decoding 16
     // bytes one at a time.
-    let src = include_str!("../shaders/linear.metal");
+    let src = concat!(
+        include_str!("../shaders/linear_decode.metal"),
+        include_str!("../shaders/linear.metal")
+    );
     asserts_token_seq(src, "uint packed = (q & 0x0F0F0F0Fu)");
     asserts_token_seq(src, "(h & 0x01010101u) << 4u");
     asserts_token_seq(src, "packed >> 24u");
@@ -109,7 +93,10 @@ fn q5k_reconstructs_four_codes_per_word() {
 
 #[test]
 fn q4k_q5k_use_wide_headers_only_for_cooperative_prefill() {
-    let linear = include_str!("../shaders/linear.metal");
+    let linear = concat!(
+        include_str!("../shaders/linear_decode.metal"),
+        include_str!("../shaders/linear.metal")
+    );
     asserts_token_seq(linear, "inline uint4 load_k4_header");
     asserts_token_seq(linear, "inline uint2 decode_k4_scale_min");
     asserts_token_seq(linear, "template<bool WIDE> inline void decode16_q4k");
@@ -140,9 +127,9 @@ fn q4k_q5k_use_wide_headers_only_for_cooperative_prefill() {
 
 #[test]
 fn q5k_four_row_can_prefer_the_existing_row_tile() {
-    let exec = include_str!("../src/exec.rs");
-    // The knob moved off the environment in the config campaign (S6): `INFR_METAL_NO_Q5K_RT` is
-    // now `kernels.metal.q5k_rt`, read once off the backend's config. The tripwire follows the
+    let exec = exec_src();
+    // The knob is `kernels.metal.q5k_rt` (`INFR_METAL_Q5K_RT`), read once off the backend's
+    // config. The tripwire follows the
     // value, not the spelling.
     asserts_token_seq(exec, "let q5k_rt = self.metal().q5k_rt;");
     asserts_token_seq(exec, "prefer_q5k_rt(qw.kern, m, q5k_rt)");
@@ -173,7 +160,7 @@ fn f16_linear_reads_the_bound_weight_directly() {
     let shader = include_str!("../shaders/linear.metal");
     asserts_token_seq(shader, "kernel void linear_f16");
 
-    let exec = include_str!("../src/exec.rs");
+    let exec = exec_src();
     asserts_token_seq(exec, "DType::F16 if f16_native => (\"linear_f16\", 2u64)");
 }
 
@@ -182,7 +169,7 @@ fn f16_aligned_multirow_linear_uses_the_cooperative_tile() {
     let shader = include_str!("../shaders/moe.metal");
     asserts_token_seq(shader, "CMM_F16_KERNEL(linear_f16_cmm, DEC16_F16)");
 
-    let exec = include_str!("../src/exec.rs");
+    let exec = exec_src();
     asserts_token_seq(exec, "f16_native && m >= 8");
     asserts_token_seq(exec, "self.pipelines.get(\"linear_f16_cmm\")");
 }
@@ -192,16 +179,16 @@ fn f16_small_multirow_linear_uses_the_exact_row_tile() {
     let shader = include_str!("../shaders/moe.metal");
     asserts_token_seq(shader, "RT_KERNEL(linear_f16_rt, DEC16_F16)");
 
-    let exec = include_str!("../src/exec.rs");
+    let exec = exec_src();
     asserts_token_seq(exec, "let f16_rt = f16_native && (2..16).contains(&m)");
     asserts_token_seq(exec, "Some(\"linear_f16_rt\")");
 }
 
 #[test]
 fn f32_linear_reads_the_bound_weight_directly() {
-    let exec = include_str!("../src/exec.rs");
-    // `INFR_METAL_NO_F32_NATIVE` became `kernels.metal.f32_native` in the config campaign (S6);
-    // the optimization is unchanged, only where the gate's value comes from.
+    let exec = exec_src();
+    // The gate is `kernels.metal.f32_native` (`INFR_METAL_F32_NATIVE`), read off the backend's
+    // config.
     asserts_token_seq(
         exec,
         "let f32_native = wdt == DType::F32 && mcfg.f32_native;",
@@ -214,7 +201,7 @@ fn f32_aligned_multirow_linear_uses_the_cooperative_tile() {
     let shader = include_str!("../shaders/moe.metal");
     asserts_token_seq(shader, "CMM_F32_KERNEL(linear_f32_cmm, DEC16_F32)");
 
-    let exec = include_str!("../src/exec.rs");
+    let exec = exec_src();
     asserts_token_seq(exec, "f32_native && m >= 8");
     asserts_token_seq(exec, "self.pipelines.get(\"linear_f32_cmm\")");
 }
@@ -224,7 +211,7 @@ fn f32_small_multirow_linear_uses_the_exact_row_tile() {
     let shader = include_str!("../shaders/moe.metal");
     asserts_token_seq(shader, "RT_KERNEL(linear_f32_rt, DEC16_F32)");
 
-    let exec = include_str!("../src/exec.rs");
+    let exec = exec_src();
     asserts_token_seq(exec, "let f32_rt = f32_native && (2..16).contains(&m)");
     asserts_token_seq(exec, "Some(\"linear_f32_rt\")");
 }
@@ -235,7 +222,7 @@ fn bf16_linear_reads_the_bound_weight_directly() {
     asserts_token_seq(shader, "kernel void linear_bf16");
     asserts_token_seq(shader, "as_type<float>((uint)wo[i] << 16u)");
 
-    let exec = include_str!("../src/exec.rs");
+    let exec = exec_src();
     asserts_token_seq(
         exec,
         "DType::Bf16 if bf16_native => (\"linear_bf16\", 2u64)",
@@ -247,7 +234,7 @@ fn bf16_multirow_linear_uses_the_exact_row_tile() {
     let shader = include_str!("../shaders/moe.metal");
     asserts_token_seq(shader, "RT_KERNEL(linear_bf16_rt, DEC16_BF16)");
 
-    let exec = include_str!("../src/exec.rs");
+    let exec = exec_src();
     asserts_token_seq(exec, "let bf16_rt = bf16_native && m >= 2");
     asserts_token_seq(exec, "Some(\"linear_bf16_rt\")");
 }
@@ -257,7 +244,7 @@ fn bf16_aligned_multirow_linear_uses_the_cooperative_tile() {
     let shader = include_str!("../shaders/moe.metal");
     asserts_token_seq(shader, "CMM_BF16_KERNEL(linear_bf16_cmm, DEC16_BF16)");
 
-    let exec = include_str!("../src/exec.rs");
+    let exec = exec_src();
     asserts_token_seq(exec, "bf16_native && m >= 6");
     asserts_token_seq(exec, "self.pipelines.get(\"linear_bf16_cmm\")");
 }
@@ -282,53 +269,216 @@ fn a_tripwire_survives_reformatting_of_its_optimization() {
     asserts_token_seq(&reformatted, "uint row_base = 16u * (sgid >> 1);");
 }
 
-#[test]
-#[ignore = "requires a Metal GPU"]
-fn every_dispatchable_kernel_exists_in_the_library() {
-    let src = include_str!("../src/exec.rs");
-    // Scrape "..." literals. exec.rs kernel names are plain [a-z0-9_] identifiers.
-    let mut names: Vec<String> = Vec::new();
-    let mut rest = src;
-    while let Some(q) = rest.find('"') {
-        rest = &rest[q + 1..];
-        let Some(end) = rest.find('"') else { break };
-        let lit = &rest[..end];
-        rest = &rest[end + 1..];
-        // Kernel-SHAPED literals that are NOT dispatch targets. `linear_q2k`/`linear_q3k` used to
-        // live here (no native kernel; they appeared only in a negative registry assertion), but
-        // both are now NATIVE with real decode kernels in the library, so they ARE dispatched and
-        // resolve like any other name. `linear_quik_bogus` is the deliberately-fake base in
-        // exec.rs's `qui_linear_kerns` loud-miss assertion — never a real kernel, exclude it.
-        const NOT_DISPATCHED: &[&str] = &["linear_quik_bogus"];
-        if !lit.is_empty()
-            && lit
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-            && KERNEL_PREFIXES.iter().any(|p| lit.starts_with(p))
-            && !NOT_DISPATCHED.contains(&lit)
-            && !names.iter().any(|n| n == lit)
-        {
-            names.push(lit.to_string());
+/// `src` without its `//` and `/* */` comments, string literals kept whole.
+fn strip_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if in_string => {
+                out.push(c);
+                out.extend(chars.next());
+                continue;
+            }
+            '"' => in_string = !in_string,
+            '/' if !in_string && chars.peek() == Some(&'/') => {
+                while chars.next_if(|&c| c != '\n').is_some() {}
+                continue;
+            }
+            '/' if !in_string && chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+                out.push(' ');
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The identifier `s` starts with, after any whitespace.
+fn leading_ident(s: &str) -> &str {
+    let s = s.trim_start();
+    &s[..s.find(|c| !is_ident(c)).unwrap_or(s.len())]
+}
+
+/// The name of every kernel function the MSL sources declare: written out, as a template's
+/// `host_name`, or through a macro whose first parameter is `NAME`.
+fn library_kernels() -> BTreeSet<String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
+    let src: String = std::fs::read_dir(dir)
+        .expect("read shaders/")
+        .map(|entry| entry.expect("read an entry of shaders/").path())
+        .filter(|path| path.extension().is_some_and(|x| x == "metal"))
+        .map(|path| strip_comments(&std::fs::read_to_string(path).expect("read a shader")))
+        .collect();
+
+    let mut kernels = BTreeSet::new();
+    for (at, attr) in src.match_indices("host_name(\"") {
+        kernels.insert(leading_ident(&src[at + attr.len()..]).to_string());
+    }
+    for (at, decl) in src.match_indices("kernel void ") {
+        // A template declares no function of its own; its `host_name` instantiations do.
+        let head = &src[..at];
+        let head = &head[head.rfind(['}', ';']).map_or(0, |i| i + 1)..];
+        if !head.contains("template<") {
+            kernels.insert(leading_ident(&src[at + decl.len()..]).to_string());
         }
     }
-    assert!(
-        names.len() > 40,
-        "kernel-name scrape looks broken: only {} names found",
-        names.len()
-    );
+    for (at, define) in src.match_indices("#define ") {
+        let rest = &src[at + define.len()..];
+        let name = leading_ident(rest);
+        if !rest[name.len()..].starts_with("(NAME") {
+            continue;
+        }
+        for (use_at, call) in src.match_indices(&format!("{name}(")) {
+            if !src[..use_at].ends_with(is_ident) {
+                kernels.insert(leading_ident(&src[use_at + call.len()..]).to_string());
+            }
+        }
+    }
+    // The macros' own parameter, from their definitions.
+    kernels.remove("NAME");
+    kernels
+}
 
+/// Every plain [a-z0-9_] string literal in the Rust source `src`, outside comments.
+fn literals(src: &str) -> BTreeSet<String> {
+    strip_comments(src)
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|lit| {
+            !lit.is_empty()
+                && lit
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// The names `qui_linear_kerns` builds: every `kset!` base with every suffix the macro appends.
+fn derived_names(src: &str) -> BTreeSet<String> {
+    let src = strip_comments(src);
+    let args = |open: &'static str| {
+        src.split(open)
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap_or_default())
+    };
+    args("kset!(\"")
+        .flat_map(|base| args("concat!($b, \"").map(move |suffix| format!("{base}{suffix}")))
+        .collect()
+}
+
+/// The names in `src` that must be kernels of `library`: what it derives, what it hands straight
+/// to `pipelines.get`, and every literal shaped like a kernel name, one that begins with the
+/// first `_`-separated word of some kernel or ends with the last word of one. The second catches
+/// a misspelt first word in a name that is written elsewhere too. The words come from the
+/// library, so a new family needs no entry anywhere.
+fn kernel_names(src: &str, library: &BTreeSet<String>) -> BTreeSet<String> {
+    let first_words: BTreeSet<&str> = library.iter().filter_map(|k| k.split('_').next()).collect();
+    let last_words: BTreeSet<&str> = library
+        .iter()
+        .filter_map(|k| k.rsplit_once('_').map(|(_, last)| last))
+        .collect();
+    let shaped = |lit: &str| {
+        let first = lit.split('_').next().unwrap_or(lit);
+        let last = lit.rsplit_once('_').map(|(_, last)| last);
+        // A leading `_` marks a suffix, such as the ones `kset!` appends.
+        !first.is_empty()
+            && (first_words.contains(first) || last.is_some_and(|w| last_words.contains(w)))
+    };
+    let code = despace(&strip_comments(src));
+    let fetched = code
+        .split("pipelines.get(\"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap_or_default().to_string());
+    literals(src)
+        .into_iter()
+        .filter(|lit| shaped(lit))
+        .chain(fetched)
+        .chain(derived_names(src))
+        .filter(|name| !NOT_KERNELS.contains(&name.as_str()))
+        .collect()
+}
+
+/// A file of the executor that yields no name means the scrape has stopped seeing it: a stray
+/// quote shifts the pairing of every literal after it.
+#[test]
+fn every_executor_file_yields_a_kernel_name() {
+    let library = library_kernels();
+    for (file, text) in exec_files() {
+        assert!(
+            !kernel_names(text, &library).is_empty(),
+            "no kernel name found in {file}"
+        );
+    }
+}
+
+#[test]
+fn every_name_in_the_executor_is_a_kernel_of_the_library() {
+    let library = library_kernels();
+    // The executor's own unit tests dispatch kernels too (`exec/exec_tests.rs`), so they are
+    // scraped with it. Each file is scraped on its own, so a stray quote in one cannot shift the
+    // pairing in the files after it.
+    let missing: BTreeSet<String> = exec_files()
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .chain([include_str!("../src/exec/exec_tests.rs")])
+        .flat_map(|text| kernel_names(text, &library))
+        .filter(|name| !library.contains(name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the executor names kernels that do NOT exist in the MSL library (the runtime would \
+         silently treat them as capability-absent and fall back): {missing:?}"
+    );
+}
+
+/// The other direction, which also catches a name misspelt past recognition: the kernel it
+/// should have named is then named nowhere.
+#[test]
+fn every_kernel_of_the_library_is_named_by_the_executor() {
+    let library = library_kernels();
+    let named: BTreeSet<String> = exec_files()
+        .iter()
+        .flat_map(|(_, text)| literals(text).into_iter().chain(derived_names(text)))
+        .collect();
+    let unnamed: Vec<&str> = library
+        .iter()
+        .filter(|k| !named.contains(*k))
+        .map(String::as_str)
+        .collect();
+    assert!(
+        unnamed.is_empty(),
+        "the MSL library has kernels that the executor never names: {unnamed:?}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a Metal GPU"]
+fn the_compiled_library_holds_the_kernels_read_from_the_sources() {
     let dev = metal::Device::system_default().expect("no Metal device");
-    // Resolve each name against EXACTLY the source the runtime compiles (infr_metal::msl_source
-    // is the backend's own assembly — no separately-maintained file list to drift).
+    // EXACTLY the source the runtime compiles (infr_metal::msl_source is the backend's own
+    // assembly — no separately-maintained file list to drift).
     let lib = dev
         .new_library_with_source(&infr_metal::msl_source(), &metal::CompileOptions::new())
         .expect("MSL library compile");
-    let have: std::collections::HashSet<String> = lib.function_names().into_iter().collect();
-
-    let missing: Vec<&String> = names.iter().filter(|n| !have.contains(*n)).collect();
-    assert!(
-        missing.is_empty(),
-        "exec.rs dispatches kernels that do NOT exist in the compiled MSL library \
-         (the runtime would silently treat them as capability-absent and fall back): {missing:?}"
-    );
+    let have: BTreeSet<String> = lib.function_names().into_iter().collect();
+    assert_eq!(have, library_kernels());
 }

@@ -1,0 +1,237 @@
+//! `lower_op`'s arms for the gated FFN activations.
+
+use super::*;
+
+/// Gated FFN activation: `act(gate) * up[+up_off]`. up_off (E2B per-layer slice) only
+/// arises with Gelu (gemma); silu/sigmoid are always up_off==0. up_stride enables per-row
+/// strided reads from a wider buffer (eliminates the CopyStrided dispatch per layer).
+pub(in crate::adapter) fn gated_act(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
+    let r = cx.resolver();
+    let LowerCtx {
+        be_,
+        graph,
+        bindings,
+        op_idx,
+        rec,
+        fused_add,
+        pool,
+        mmv_memo,
+        ..
+    } = cx;
+    let Op::GatedAct {
+        gate,
+        up,
+        dst,
+        rows,
+        nff,
+        act,
+        up_off,
+        up_stride,
+        gate_stride,
+        gate_block_width,
+        swiglu_clamp,
+        ..
+    } = op
+    else {
+        unreachable!("`lower_op` sends only `Op::GatedAct` here");
+    };
+    let n = *rows as usize * *nff as usize;
+    let (g_, u_, y) = (r(*gate)?, r(*up)?, r(*dst)?);
+    let eb = graph.desc(*up).dtype.dense_bytes(1).unwrap_or(4);
+    match act {
+        Activation::Silu => {
+            // `silu_mul` reads the gate contiguously, so a strided gate (unlike the
+            // Sigmoid arm's `mul_sigmoid`, which honors gate_stride/gate_block_width)
+            // would be computed silently wrong — guard it like the up_off/up_stride cases.
+            if *up_off != 0 || *up_stride != 0 {
+                return Err(be(
+                    "vulkan adapter: GatedAct Silu up_off/stride!=0 unsupported",
+                ));
+            }
+            if *gate_stride != 0 || *gate_block_width != 0 {
+                return Err(be(
+                    "vulkan adapter: GatedAct Silu gate_stride/gate_block_width!=0 unsupported",
+                ));
+            }
+            let (rows_n, nff_n) = (*rows as usize, *nff as usize);
+            if rows_n > 0
+                && nff_n > 0
+                && nff_n.is_multiple_of(32)
+                && rows_n
+                    .checked_mul(nff_n)
+                    .is_some_and(|total| u32::try_from(total).is_ok())
+                && graph.desc(*gate).dtype == infr_core::DType::F32
+                && graph.desc(*up).dtype == infr_core::DType::F32
+                && graph.desc(*dst).dtype == infr_core::DType::F32
+                && let Some(consumer) = next_linear_q8_consumer(
+                    be_, bindings, graph, fused_add, op_idx, *dst, rows_n, nff_n,
+                )
+            {
+                let q8 = alloc_q8_pooled(pool, be_, consumer.alloc_rows, nff_n, consumer.tags)?;
+                rec.silu_mul_q8(
+                    g_,
+                    u_,
+                    y,
+                    pool[&q8.qa].as_ref(),
+                    pool[&q8.dact].as_ref(),
+                    pool[&q8.sact].as_ref(),
+                    n,
+                    *swiglu_clamp,
+                );
+                *mmv_memo = Some(MmvMemo::q8(*dst, rows_n, nff_n, consumer.memo_tag, &q8));
+            } else {
+                rec.silu_mul(g_, u_, y, n, *swiglu_clamp);
+            }
+        }
+        Activation::Sigmoid => {
+            if *up_off != 0 || *up_stride != 0 {
+                return Err(be(
+                    "vulkan adapter: GatedAct Sigmoid up_off/stride!=0 unsupported",
+                ));
+            }
+            if swiglu_clamp.is_some() {
+                return Err(be(
+                    "vulkan adapter: GatedAct Sigmoid swiglu_clamp unsupported",
+                ));
+            }
+            rec.mul_sigmoid(
+                u_,
+                g_,
+                y,
+                n,
+                *gate_stride as usize,
+                *nff as usize,
+                *gate_block_width as usize,
+            );
+        }
+        Activation::ReluSquared => {
+            // `relu2_mul` reads both buffers contiguously, as `silu_mul` does.
+            if *up_off != 0 || *up_stride != 0 {
+                return Err(be(
+                    "vulkan adapter: GatedAct ReluSquared up_off/stride!=0 unsupported",
+                ));
+            }
+            if *gate_stride != 0 || *gate_block_width != 0 {
+                return Err(be(
+                    "vulkan adapter: GatedAct ReluSquared gate_stride/gate_block_width!=0 \
+                     unsupported",
+                ));
+            }
+            if swiglu_clamp.is_some() {
+                return Err(be(
+                    "vulkan adapter: GatedAct ReluSquared swiglu_clamp unsupported",
+                ));
+            }
+            rec.relu2_mul(g_, u_, y, n);
+        }
+        Activation::Gelu => {
+            // `gelu_mul_off` is the strided form, which pushes the clamp words as zero —
+            // no GELU caller clamps (V4 is SiLU), so this stays a refusal rather than a
+            // second clamped kernel variant nothing exercises.
+            if swiglu_clamp.is_some() {
+                return Err(be("vulkan adapter: GatedAct Gelu swiglu_clamp unsupported"));
+            }
+            rec.gelu_mul_off(
+                g_,
+                u_,
+                *up_off as usize * eb,
+                *up_stride as usize * eb,
+                *nff as usize,
+                *gate_stride as usize * eb,
+                *nff as usize,
+                (*gate_block_width as usize) * eb,
+                y,
+                n,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Combined [rows, 2*nff] gate|up buffer: one GEMV/GEMM produced the whole gu,
+/// and this reads both halves per row.
+pub(in crate::adapter) fn gated_act_fused(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()> {
+    let r = cx.resolver();
+    let LowerCtx {
+        be_,
+        graph,
+        bindings,
+        op_idx,
+        rec,
+        fused_add,
+        pool,
+        mmv_memo,
+        ..
+    } = cx;
+    let Op::GatedActFused {
+        gu,
+        dst,
+        rows,
+        nff,
+        act,
+        swiglu_clamp,
+    } = op
+    else {
+        unreachable!("`lower_op` sends only `Op::GatedActFused` here");
+    };
+    let (rows, nff) = (*rows as usize, *nff as usize);
+    let (gu_, y) = (r(*gu)?, r(*dst)?);
+    let q8_consumer = if matches!(act, Activation::Silu | Activation::Gelu)
+        && rows > 0
+        && nff > 0
+        && nff.is_multiple_of(32)
+        && rows
+            .checked_mul(nff)
+            .is_some_and(|total| u32::try_from(total).is_ok())
+        && graph.desc(*gu).dtype == infr_core::DType::F32
+        && graph.desc(*dst).dtype == infr_core::DType::F32
+    {
+        next_linear_q8_consumer(be_, bindings, graph, fused_add, op_idx, *dst, rows, nff)
+    } else {
+        None
+    };
+    match (act, q8_consumer) {
+        (Activation::Silu, Some(consumer)) => {
+            let q8 = alloc_q8_pooled(pool, be_, consumer.alloc_rows, nff, consumer.tags)?;
+            rec.silu_mul_fused_q8(
+                gu_,
+                y,
+                pool[&q8.qa].as_ref(),
+                pool[&q8.dact].as_ref(),
+                pool[&q8.sact].as_ref(),
+                rows,
+                nff,
+                *swiglu_clamp,
+            );
+            *mmv_memo = Some(MmvMemo::q8(*dst, rows, nff, consumer.memo_tag, &q8));
+        }
+        (Activation::Gelu, Some(consumer)) => {
+            let q8 = alloc_q8_pooled(pool, be_, consumer.alloc_rows, nff, consumer.tags)?;
+            rec.gelu_mul_fused_q8(
+                gu_,
+                y,
+                pool[&q8.qa].as_ref(),
+                pool[&q8.dact].as_ref(),
+                pool[&q8.sact].as_ref(),
+                rows,
+                nff,
+                *swiglu_clamp,
+            );
+            *mmv_memo = Some(MmvMemo::q8(*dst, rows, nff, consumer.memo_tag, &q8));
+        }
+        (Activation::Silu, None) => rec.silu_mul_fused(gu_, y, rows, nff, *swiglu_clamp),
+        (Activation::Gelu, None) => rec.gelu_mul_fused(gu_, y, rows, nff, *swiglu_clamp),
+        (Activation::Sigmoid, _) => {
+            return Err(be("vulkan adapter: GatedActFused Sigmoid unsupported"));
+        }
+        (Activation::ReluSquared, _) => {
+            if swiglu_clamp.is_some() {
+                return Err(be(
+                    "vulkan adapter: GatedActFused ReluSquared swiglu_clamp unsupported",
+                ));
+            }
+            rec.relu2_mul_fused(gu_, y, rows, nff);
+        }
+    }
+    Ok(())
+}

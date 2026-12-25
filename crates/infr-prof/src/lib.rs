@@ -1,16 +1,16 @@
 //! `#[infr_prof::instrument]` — build-time profiling injection (see docs/perf/playbook.md).
 //!
-//! Applied (always behind `#[cfg_attr(infr_profile, ...)]`) to a `fn`, an `impl` block, or an
-//! inline `mod`, it rewrites EVERY function inside to open an `infr_prof_rt` span on entry and
+//! Applied (always behind `#[cfg_attr(feature = "profile", ...)]`) to a `fn`, an `impl` block, or
+//! an inline `mod`, it rewrites EVERY function inside to open an `infr_prof_rt` span on entry and
 //! close it via RAII on any exit path. Coverage is therefore per-item: annotate an impl block
 //! once and every method in it — including ones added later — is profiled for free.
 //!
 //! Skipped automatically (no span injected):
 //! - `const fn` (no `Instant` in const), `async fn` (guard would cross `.await`/threads),
 //!   `#[naked]` fns (no prologue allowed), `#[test]`/`#[bench]` fns
-//! - `#[inline]`/`#[inline(always)]` fns — declaring a fn inline asserts it is smaller than
-//!   the ~50ns probe pair, so probing it would only measure the probe
-//! - fns carrying `#[infr_prof::skip]` (or `#[cfg_attr(infr_profile, infr_prof::skip)]`) —
+//! - `#[inline]`/`#[inline(always)]` fns (but not `#[inline(never)]`) — declaring a fn inline
+//!   asserts it is smaller than the ~50ns probe pair, so probing it would only measure the probe
+//! - fns carrying `#[infr_prof::skip]` (or `#[cfg_attr(feature = "profile", infr_prof::skip)]`) —
 //!   explicit opt-out for measured-too-hot functions
 //! - closures (only `fn` items are touched) and macro invocations inside items
 //!
@@ -19,9 +19,9 @@
 //! `?`/`return`/panic (RAII guard), nested fns (each gets its own span).
 
 use proc_macro::TokenStream;
-use quote::{quote, ToTokens};
+use quote::{ToTokens, quote};
 use syn::visit_mut::VisitMut;
-use syn::{parse_macro_input, Attribute, Item, Signature};
+use syn::{Attribute, Item, Signature, parse_macro_input};
 
 /// Rewrite every `fn` in the annotated item (fn / impl block / inline mod) to record a span.
 #[proc_macro_attribute]
@@ -60,7 +60,7 @@ impl Instrumenter {
                 ::infr_prof_rt::Site::new(::core::module_path!(), #name);
             let __infr_prof_guard = ::infr_prof_rt::enter(&__INFR_PROF_SITE);
         }})
-        .expect("infr-prof: prelude parse");
+        .expect("infr-prof: the prelude is fixed tokens around a string literal, so it parses");
         block.stmts.splice(0..0, prelude.stmts);
     }
 }
@@ -84,19 +84,29 @@ fn is_skip_attr(a: &Attribute) -> bool {
     if is_infr_prof_skip_path(path) {
         return true;
     }
-    if path.is_ident("cfg_attr") {
-        if let Ok(nested) = a.parse_args_with(
+    if path.is_ident("cfg_attr")
+        && let Ok(nested) = a.parse_args_with(
             syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-        ) {
-            // #[cfg_attr(pred, attr, ...)]: the first entry is the cfg predicate, the rest are
-            // the attributes applied when it holds — match infr_prof::skip among those.
-            return nested
-                .iter()
-                .skip(1)
-                .any(|m| is_infr_prof_skip_path(m.path()));
-        }
+        )
+    {
+        // #[cfg_attr(pred, attr, ...)]: the first entry is the cfg predicate, the rest are
+        // the attributes applied when it holds — match infr_prof::skip among those.
+        return nested
+            .iter()
+            .skip(1)
+            .any(|m| is_infr_prof_skip_path(m.path()));
     }
     false
+}
+
+/// True for `#[inline]` and `#[inline(always)]`; false for `#[inline(never)]`.
+fn is_inlined_hint(a: &Attribute) -> bool {
+    match &a.meta {
+        syn::Meta::Path(_) => true,
+        _ => !a
+            .parse_args::<syn::Ident>()
+            .is_ok_and(|hint| hint == "never"),
+    }
 }
 
 fn should_skip(attrs: &[Attribute], sig: &Signature) -> bool {
@@ -108,11 +118,12 @@ fn should_skip(attrs: &[Attribute], sig: &Signature) -> bool {
         if path.is_ident("test") || path.is_ident("bench") || path.is_ident("naked") {
             return true;
         }
-        // Any #[inline] fn is treated as a sub-probe-cost leaf: the author already declared it
-        // small enough to inline, so a ~50ns enter/exit pair would dominate it (measured:
-        // hadd_i32_xmm at 1.7e9 calls/decode-run). Un-inline'd hot leaves opt out explicitly
-        // with #[cfg_attr(infr_profile, infr_prof::skip)].
-        if path.is_ident("inline") {
+        // #[inline] and #[inline(always)] fns are treated as sub-probe-cost leaves: the author
+        // already declared them small enough to inline, so a ~50ns enter/exit pair would dominate
+        // (measured: hadd_i32_xmm at 1.7e9 calls/decode-run). #[inline(never)] asks for a real
+        // call and is instrumented. Un-inline'd hot leaves opt out explicitly with
+        // #[cfg_attr(feature = "profile", infr_prof::skip)].
+        if path.is_ident("inline") && is_inlined_hint(a) {
             return true;
         }
         is_skip_attr(a)
@@ -140,8 +151,7 @@ fn cfg_pred_is_test(m: &syn::Meta) -> bool {
             .parse_args_with(
                 syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
             )
-            .map(|inner| inner.iter().any(cfg_pred_is_test))
-            .unwrap_or(false),
+            .is_ok_and(|inner| inner.iter().any(cfg_pred_is_test)),
         _ => false,
     }
 }
@@ -150,8 +160,7 @@ fn cfg_pred_is_test(m: &syn::Meta) -> bool {
 fn is_cfg_test(a: &Attribute) -> bool {
     a.path().is_ident("cfg")
         && a.parse_args::<syn::Meta>()
-            .map(|m| cfg_pred_is_test(&m))
-            .unwrap_or(false)
+            .is_ok_and(|m| cfg_pred_is_test(&m))
 }
 
 impl VisitMut for Instrumenter {
@@ -213,7 +222,7 @@ mod tests {
         // Real opt-outs: the attribute PATH is infr_prof::skip (direct or via cfg_attr).
         assert!(is_skip_attr(&fn_attr("#[infr_prof::skip]")));
         assert!(is_skip_attr(&fn_attr(
-            "#[cfg_attr(infr_profile, infr_prof::skip)]"
+            "#[cfg_attr(feature = \"profile\", infr_prof::skip)]"
         )));
         // A doc comment merely mentioning the words is NOT an opt-out.
         assert!(!is_skip_attr(&fn_attr(
@@ -238,6 +247,18 @@ mod tests {
         assert!(should_skip(&f.attrs, &f.sig));
         let f: syn::ItemFn = syn::parse_str("async fn f() {}").unwrap();
         assert!(should_skip(&f.attrs, &f.sig));
+    }
+
+    #[test]
+    fn only_inline_and_inline_always_are_skipped() {
+        let skipped = |src: &str| {
+            let f: syn::ItemFn = syn::parse_str(&format!("{src}\nfn f() {{}}")).unwrap();
+            should_skip(&f.attrs, &f.sig)
+        };
+        assert!(skipped("#[inline]"));
+        assert!(skipped("#[inline(always)]"));
+        // `never` asks for a real call, which is exactly what a span needs to be worth anything.
+        assert!(!skipped("#[inline(never)]"));
     }
 
     #[test]

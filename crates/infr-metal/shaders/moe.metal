@@ -209,11 +209,17 @@ kernel void moe_reduce(device const float* y   [[buffer(0)]],
 // reduction is SKIPPED rather than run and overwritten — it exists only to rank experts. The
 // softmax shift/denominator and the weight formula are unchanged: `build_moe_ffn` reads the
 // weights out of `ggml_get_rows(probs, selected_experts)` on both routing paths.
-struct MoeTopkParams { uint n_expert; uint n_used; float scale; uint hash; };
+//
+// `has_bias != 0` = the router's `exp_probs_b` (ERNIE 4.5 MoE): selection ranks the softmax
+// PROBABILITY plus the bias (llama.cpp `selection_probs = ggml_add(probs, exp_probs_b)`, the CPU
+// reference's `sel_probs`), while the weights below still come from the unbiased probabilities.
+// Without a bias the ranking stays on the raw logit, the same order as the probability.
+struct MoeTopkParams { uint n_expert; uint n_used; float scale; uint hash; uint has_bias; };
 kernel void moe_topk(device const float* logits_all [[buffer(0)]],
                      device const uint*  hash_ids   [[buffer(1)]],
-                     device uint*        tbl_all    [[buffer(2)]],
-                     constant MoeTopkParams& p  [[buffer(3)]],
+                     device const float* bias       [[buffer(2)]],
+                     device uint*        tbl_all    [[buffer(3)]],
+                     constant MoeTopkParams& p  [[buffer(4)]],
                      uint gid [[thread_position_in_grid]]) {
     // one simdgroup (32 threads) per token row; each lane owns experts e = lane + 32j
     uint row = gid / 32u;
@@ -246,10 +252,13 @@ kernel void moe_topk(device const float* logits_all [[buffer(0)]],
             uint be = 0xFFFFFFFFu;
             uint j = 0u;
             for (uint e = lane; e < p.n_expert; e += 32u, j++) {
-                if ((taken & (1u << j)) == 0u && logits[e] > bv) { bv = logits[e]; be = e; }
+                float s = (p.has_bias != 0u) ? exp(logits[e] - maxl) / psum + bias[e] : logits[e];
+                if ((taken & (1u << j)) == 0u && s > bv) { bv = s; be = e; }
             }
             float m = simd_max(bv);
-            uint pick = simd_min(bv == m ? be : 0xFFFFFFFFu);
+            // No lane offers an expert when every untaken logit is NaN or -inf: clamp the
+            // sentinel so a broken router reads garbage in-bounds, not past the weight bank.
+            uint pick = min(simd_min(bv == m ? be : 0xFFFFFFFFu), p.n_expert - 1u);
             sel[u] = pick;
             if ((pick & 31u) == lane) taken |= 1u << (pick >> 5);
         }
@@ -275,8 +284,12 @@ GEMV_KERNEL(linear_quik8, DEC16_K8)
 GEMV_KERNEL(linear_mxfp4, DEC16_MXFP4)
 GEMV_KERNEL(linear_nvfp4, DEC16_NVFP4)
 GEMV_KERNEL(linear_q2_0, DEC16_Q2_0)
+GEMV_KERNEL(linear_pq2_0, DEC16_PQ2_0)
 GEMV_KERNEL(linear_tq2_0, DEC16_TQ2_0)
 GEMV_KERNEL(linear_tq1_0, DEC16_TQ1_0)
+GEMV_KERNEL(linear_ptq1_0, DEC16_PTQ1_0)
+GEMV_KERNEL(linear_q1_0, DEC16_Q1_0)
+GEMV_KERNEL(linear_pq1_0, DEC16_PQ1_0)
 GEMV_KERNEL(linear_iq4xs, DEC16_IQ4XS)
 GEMV_KERNEL(linear_iq2xxs, DEC16_IQ2XXS)
 GEMV_KERNEL(linear_iq3xxs, DEC16_IQ3XXS)
@@ -304,8 +317,12 @@ RT_KERNEL(linear_q4_1_rt, DEC16_Q4_1)
 RT_KERNEL(linear_mxfp4_rt, DEC16_MXFP4)
 RT_KERNEL(linear_nvfp4_rt, DEC16_NVFP4)
 RT_KERNEL(linear_q2_0_rt, DEC16_Q2_0)
+RT_KERNEL(linear_pq2_0_rt, DEC16_PQ2_0)
 RT_KERNEL(linear_tq2_0_rt, DEC16_TQ2_0)
 RT_KERNEL(linear_tq1_0_rt, DEC16_TQ1_0)
+RT_KERNEL(linear_ptq1_0_rt, DEC16_PTQ1_0)
+RT_KERNEL(linear_q1_0_rt, DEC16_Q1_0)
+RT_KERNEL(linear_pq1_0_rt, DEC16_PQ1_0)
 RT_KERNEL(linear_iq4xs_rt, DEC16_IQ4XS)
 RT_KERNEL(linear_iq4nl_rt, DEC16_IQ4NL)
 RT_KERNEL(linear_iq2xxs_rt, DEC16_IQ2XXS)
@@ -582,8 +599,12 @@ CMMKS_KERNEL(linear_q4_1_cmm_ks, DEC16_Q4_1)
 CMMKS_KERNEL(linear_mxfp4_cmm_ks, DEC16_MXFP4)
 CMMKS_KERNEL(linear_nvfp4_cmm_ks, DEC16_NVFP4)
 CMMKS_KERNEL(linear_q2_0_cmm_ks, DEC16_Q2_0)
+CMMKS_KERNEL(linear_pq2_0_cmm_ks, DEC16_PQ2_0)
 CMMKS_KERNEL(linear_tq2_0_cmm_ks, DEC16_TQ2_0)
 CMMKS_KERNEL(linear_tq1_0_cmm_ks, DEC16_TQ1_0)
+CMMKS_KERNEL(linear_ptq1_0_cmm_ks, DEC16_PTQ1_0)
+CMMKS_KERNEL(linear_q1_0_cmm_ks, DEC16_Q1_0)
+CMMKS_KERNEL(linear_pq1_0_cmm_ks, DEC16_PQ1_0)
 CMMKS_KERNEL(linear_iq4xs_cmm_ks, DEC16_IQ4XS)
 CMMKS_KERNEL(linear_iq4nl_cmm_ks, DEC16_IQ4NL)
 CMMKS_KERNEL(linear_iq2xxs_cmm_ks, DEC16_IQ2XXS)
@@ -607,8 +628,12 @@ CMM_KERNEL(linear_q4_1_cmm, DEC16_Q4_1)
 CMM_KERNEL(linear_mxfp4_cmm, DEC16_MXFP4)
 CMM_KERNEL(linear_nvfp4_cmm, DEC16_NVFP4)
 CMM_KERNEL(linear_q2_0_cmm, DEC16_Q2_0)
+CMM_KERNEL(linear_pq2_0_cmm, DEC16_PQ2_0)
 CMM_KERNEL(linear_tq2_0_cmm, DEC16_TQ2_0)
 CMM_KERNEL(linear_tq1_0_cmm, DEC16_TQ1_0)
+CMM_KERNEL(linear_ptq1_0_cmm, DEC16_PTQ1_0)
+CMM_KERNEL(linear_q1_0_cmm, DEC16_Q1_0)
+CMM_KERNEL(linear_pq1_0_cmm, DEC16_PQ1_0)
 CMM_KERNEL(linear_iq4xs_cmm, DEC16_IQ4XS)
 CMM_KERNEL(linear_iq4nl_cmm, DEC16_IQ4NL)
 CMM_KERNEL(linear_iq2xxs_cmm, DEC16_IQ2XXS)
@@ -641,8 +666,12 @@ HGEMM_KERNEL(linear_q4_1_hmm, DEC16_Q4_1)
 HGEMM_KERNEL(linear_mxfp4_hmm, DEC16_MXFP4)
 HGEMM_KERNEL(linear_nvfp4_hmm, DEC16_NVFP4)
 HGEMM_KERNEL(linear_q2_0_hmm, DEC16_Q2_0)
+HGEMM_KERNEL(linear_pq2_0_hmm, DEC16_PQ2_0)
 HGEMM_KERNEL(linear_tq2_0_hmm, DEC16_TQ2_0)
 HGEMM_KERNEL(linear_tq1_0_hmm, DEC16_TQ1_0)
+HGEMM_KERNEL(linear_ptq1_0_hmm, DEC16_PTQ1_0)
+HGEMM_KERNEL(linear_q1_0_hmm, DEC16_Q1_0)
+HGEMM_KERNEL(linear_pq1_0_hmm, DEC16_PQ1_0)
 HGEMM_KERNEL(linear_iq4xs_hmm, DEC16_IQ4XS)
 HGEMM_KERNEL(linear_iq4nl_hmm, DEC16_IQ4NL)
 HGEMM_KERNEL(linear_iq2xxs_hmm, DEC16_IQ2XXS)

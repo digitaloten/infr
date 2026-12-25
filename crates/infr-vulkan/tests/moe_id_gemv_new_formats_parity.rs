@@ -1,9 +1,9 @@
 //! GPU↔host parity for the NEWLY covered MoE id-GEMV dtypes (the dense-parity extension of the
-//! expert-kernel floor): fp4 (MXFP4/NVFP4), ternary (TQ1_0/TQ2_0), the grid i-quants
-//! (IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S), and the float banks (BF16/F16/F32). Each
-//! dtype is proven on all FOUR kernel shapes — `linear_native_id` (single-slot),
-//! `linear_native_id_multi` (all-slots-in-one-dispatch), and both `_paged` twins under eviction
-//! churn (more distinct experts than pager slots, mirroring `pager_gemv_parity.rs`).
+//! expert-kernel floor): fp4 (MXFP4/NVFP4), ternary (TQ1_0/PTQ1_0/TQ2_0, Q2_0/PQ2_0), 1-bit
+//! (Q1_0/PQ1_0), the grid i-quants (IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S), and the float
+//! banks (BF16/F16/F32). Each dtype is proven on all FOUR kernel shapes — `linear_native_id`
+//! (single-slot), `linear_native_id_multi` (all-slots-in-one-dispatch), and both `_paged` twins
+//! under eviction churn (more distinct experts than pager slots, mirroring `pager_gemv_parity.rs`).
 //!
 //! Synthetic banks: pseudo-random block bytes with the SCALE fields patched to small, sane
 //! values. That is a VALID encoding for every format here — codebook/grid index bits cover their
@@ -13,25 +13,25 @@
 //! arm-for-arm from ggml-quants.c), which keeps this test honest against the SAME decode the CPU
 //! backend trusts rather than a re-implementation living next to the shader.
 //!
-//! The 12 previously covered affine/codebook formats keep their parity coverage in
-//! `pager_gemv_parity.rs` / `pager_gemv_multi_parity.rs` / adapter.rs's batched MoE tests.
+//! The affine and k-quant formats (`AFFINE_DTYPES`) run through the same kernels against the same
+//! host dequant, so no `dqblk` arm is compared only with another Vulkan build. The multi-row
+//! id-GEMV shapes have their own tests: `id_gemv_multi_sg_rows_match_host` for the subgroup f32
+//! `native_gemv_id_multi_sg` (Q6_K/Q5_K/IQ3_S), `id_mmv_multi_rows_match_host` for the int8
+//! `native_mmv_id_multi` (Q4_K/Q5_K/Q6_K/Q8_0), and `id_gemv_multi_rejects_sub_block_in_f` for
+//! the sub-block K refusal.
 //!
 //! Run: `cargo test -p infr-vulkan --test moe_id_gemv_new_formats_parity -- --ignored --nocapture`
-use infr_core::backend::{Backend, BufferUsage};
 use infr_core::DType;
+use infr_core::backend::{Backend, BufferUsage};
+use infr_vulkan::VulkanBackend;
 use infr_vulkan::linear::pad_to_u32_align;
 use infr_vulkan::pager::GpuPager;
-use infr_vulkan::VulkanBackend;
 
-/// Deterministic byte stream (SplitMix64-ish) so failures reproduce.
-struct Rng(u64);
+/// Deterministic byte stream (`rngr::Lcg64`) so failures reproduce.
+struct Rng(rngr::Lcg64);
 impl Rng {
     fn byte(&mut self) -> u8 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (self.0 >> 33) as u8
+        (self.0.next_u64() >> 33) as u8
     }
 }
 
@@ -41,8 +41,12 @@ fn block_geom(dt: DType) -> (usize, usize) {
         DType::Mxfp4 => (32, 17),
         DType::Nvfp4 => (64, 36),
         DType::Tq1_0 => (256, 54),
+        DType::Ptq1_0 => (128, 28),
         DType::Tq2_0 => (256, 66),
         DType::Q2_0 => (64, 18),
+        DType::Pq2_0 => (128, 34),
+        DType::Q1_0 => (128, 18),
+        DType::Pq1_0 => (64, 10),
         DType::Iq2Xxs => (256, 66),
         DType::Iq2Xs => (256, 74),
         DType::Iq2S => (256, 82),
@@ -52,6 +56,7 @@ fn block_geom(dt: DType) -> (usize, usize) {
         DType::Iq1M => (256, 56),
         DType::Bf16 | DType::F16 => (1, 2),
         DType::F32 => (1, 4),
+        dt if AFFINE_DTYPES.contains(&dt) => infr_gguf::block_layout(dt),
         other => panic!("no geometry for {other:?}"),
     }
 }
@@ -72,9 +77,12 @@ fn synth_block(dt: DType, rng: &mut Rng) -> Vec<u8> {
         }
         // trailing f16 d
         DType::Tq1_0 => b[52..54].copy_from_slice(&d16),
+        DType::Ptq1_0 => b[26..28].copy_from_slice(&d16),
         DType::Tq2_0 => b[64..66].copy_from_slice(&d16),
         // leading f16 d (Bonsai ternary; 2-bit codes cover their full {0,1,2,3} range)
-        DType::Q2_0 => b[0..2].copy_from_slice(&d16),
+        DType::Q2_0 | DType::Pq2_0 => b[0..2].copy_from_slice(&d16),
+        // leading f16 d (1-bit signs; every byte is a legal set of eight)
+        DType::Q1_0 | DType::Pq1_0 => b[0..2].copy_from_slice(&d16),
         // leading f16 d
         DType::Iq2Xxs | DType::Iq2Xs | DType::Iq2S | DType::Iq3Xxs | DType::Iq3S | DType::Iq1S => {
             b[0..2].copy_from_slice(&d16)
@@ -108,6 +116,21 @@ fn synth_block(dt: DType, rng: &mut Rng) -> Vec<u8> {
             let v = ((rng.byte() as f32) - 127.5) * 0.004;
             b.copy_from_slice(&v.to_le_bytes());
         }
+        // The affine formats: f16 `d` (and `m`/`dmin` where the format has one) at the offsets
+        // `dequant_block` reads them from; every quant and sub-scale bit stays random.
+        DType::Q4_0 | DType::Q5_0 | DType::Q8_0 | DType::Iq4Nl | DType::Iq4Xs => {
+            b[0..2].copy_from_slice(&d16)
+        }
+        DType::Q4_1 | DType::Q5_1 | DType::Q4K | DType::Q5K => {
+            b[0..2].copy_from_slice(&d16);
+            b[2..4].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
+        }
+        DType::Q2K => {
+            b[80..82].copy_from_slice(&d16);
+            b[82..84].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
+        }
+        DType::Q3K => b[108..110].copy_from_slice(&d16),
+        DType::Q6K => b[208..210].copy_from_slice(&d16),
         other => panic!("no synth for {other:?}"),
     }
     b
@@ -117,7 +140,7 @@ fn synth_block(dt: DType, rng: &mut Rng) -> Vec<u8> {
 fn synth_bank(dt: DType, n_elems: usize, seed: u64) -> Vec<u8> {
     let (epb, bpb) = block_geom(dt);
     assert_eq!(n_elems % epb, 0, "bank must be block-aligned");
-    let mut rng = Rng(seed);
+    let mut rng = Rng(rngr::Lcg64::new(seed));
     let mut out = Vec::with_capacity(n_elems / epb * bpb);
     for _ in 0..n_elems / epb {
         out.extend_from_slice(&synth_block(dt, &mut rng));
@@ -149,7 +172,11 @@ const NEW_DTYPES: &[DType] = &[
     DType::Nvfp4,
     DType::Tq1_0,
     DType::Tq2_0,
+    DType::Ptq1_0,
     DType::Q2_0,
+    DType::Pq2_0,
+    DType::Q1_0,
+    DType::Pq1_0,
     DType::Iq2Xxs,
     DType::Iq2Xs,
     DType::Iq2S,
@@ -162,20 +189,38 @@ const NEW_DTYPES: &[DType] = &[
     DType::F32,
 ];
 
+/// The affine and k-quant formats. Run through the same kernels as [`NEW_DTYPES`], so every
+/// `dqblk` arm in `native_decode.glsl` is held to the host dequant, not only to another Vulkan
+/// build.
+const AFFINE_DTYPES: &[DType] = &[
+    DType::Q4_0,
+    DType::Q4_1,
+    DType::Q5_0,
+    DType::Q5_1,
+    DType::Q8_0,
+    DType::Q2K,
+    DType::Q3K,
+    DType::Q4K,
+    DType::Q5K,
+    DType::Q6K,
+    DType::Iq4Nl,
+    DType::Iq4Xs,
+];
+
 /// Resident-bank floor: `linear_native_id` (every slot) + `linear_native_id_multi` (all slots in
-/// one dispatch), per new dtype, vs the host dequant reference.
+/// one dispatch), per dtype, vs the host dequant reference.
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn new_dtype_id_gemv_matches_host() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
-    // in_f = 256 satisfies every block size here (32/64/256/1); stride stays block-aligned.
+    // in_f = 256 satisfies every block size here (32/64/128/256/1); stride stays block-aligned.
     let (in_f, out_f, n_expert) = (256usize, 4usize, 3usize);
     let stride = in_f * out_f;
 
-    for &dt in NEW_DTYPES {
+    for &dt in NEW_DTYPES.iter().chain(AFFINE_DTYPES) {
         let bank = synth_bank(dt, n_expert * stride, 0x5eed ^ dt as u64);
         let host_w = infr_gguf::dequant::dequant_block(dt, &bank).unwrap();
         assert_eq!(host_w.len(), n_expert * stride);
@@ -264,14 +309,14 @@ fn new_dtype_id_gemv_matches_host() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn new_dtype_id_gemv_paged_matches_host_under_eviction_churn() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
     let (in_f, out_f, n_expert) = (256usize, 4usize, 4usize);
     let stride = in_f * out_f;
 
-    for &dt in NEW_DTYPES {
+    for &dt in NEW_DTYPES.iter().chain(AFFINE_DTYPES) {
         let (epb, bpb) = block_geom(dt);
         let stride_bytes = stride / epb * bpb;
         let banks: Vec<Vec<u8>> = (0..n_expert)
@@ -363,7 +408,7 @@ fn new_dtype_id_gemv_paged_matches_host_under_eviction_churn() {
     }
 }
 
-/// Backlog B39: the native-block kernels walk K as `nsub = in_f / 32` whole 32-element sub-blocks,
+/// The native-block kernels walk K as `nsub = in_f / 32` whole 32-element sub-blocks,
 /// so an expert bank narrower than 32 ran ZERO iterations — and since the GEMV writes its
 /// accumulator unconditionally, `linear_native_id_multi` completed cleanly and stored an exact
 /// `0.0` over every output (a `-7.0` sentinel in `y` came back as zeros against a host reference of
@@ -371,7 +416,7 @@ fn new_dtype_id_gemv_paged_matches_host_under_eviction_churn() {
 /// could tell from a real answer. The dense `Op::Linear` path had the identical hazard at
 /// `in_f = 8`.
 ///
-/// The floor is now asserted at dispatch rather than lifted. A partial sub-block is only decodable
+/// The floor is now refused at dispatch rather than lifted. A partial sub-block is only decodable
 /// for the three UNBLOCKED dtypes here (BF16/F16/F32); every blocked format's own GGUF layout
 /// already forbids a row shorter than its block, so a masked-tail kernel would have to be written
 /// into the whole `native_gemv*`/`native_mmv*`/`embed_gather` family to buy correctness in a case
@@ -379,16 +424,12 @@ fn new_dtype_id_gemv_paged_matches_host_under_eviction_churn() {
 ///
 /// Both halves are pinned so the guard cannot pass by rejecting everything: BF16 at the smallest
 /// LEGAL width (`in_f = 32`) still matches the host reference with a non-degenerate answer, and
-/// the same bank at `in_f = 8` panics instead of quietly writing zeros. The recorder survives the
-/// caught panic — the guard runs before any recording, so the segment below is finished normally
-/// and no in-flight recorder leaks its descriptor pools (the validation layer reports those at
-/// `vkDestroyDevice`). No panic-hook fiddling: `set_hook` is process-global and `cargo test` runs
-/// tests in parallel, so silencing it would swallow a genuinely failing test's backtrace too;
-/// libtest captures per-test stderr and prints it only on failure.
+/// the same bank at `in_f = 8` fails its recording instead of quietly writing zeros. The refusal
+/// takes its own recording, since a failed one submits nothing.
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn id_gemv_multi_rejects_sub_block_in_f() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -429,37 +470,36 @@ fn id_gemv_multi_rejects_sub_block_in_f() {
         out_f,
         1,
     );
+    rec.finish().unwrap();
+
     // Same bank, same buffers, K one sub-block short of the floor.
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rec.linear_native_id_multi(
-            dt,
-            wbuf.as_ref(),
-            ids_buf.as_ref(),
-            n_expert,
-            stride,
-            x_buf.as_ref(),
-            false,
-            y.as_ref(),
-            8,
-            out_f,
-            1,
-        );
-    }));
-    let payload = caught.expect_err(
-        "in_f = 8 must be refused at dispatch: the kernel's `nsub = in_f / 32` loop runs zero \
-         times and writes dst all-zero, which no later check can distinguish from a real answer",
+    let rec = be.recorder().unwrap();
+    rec.linear_native_id_multi(
+        dt,
+        wbuf.as_ref(),
+        ids_buf.as_ref(),
+        n_expert,
+        stride,
+        x_buf.as_ref(),
+        false,
+        y.as_ref(),
+        8,
+        out_f,
+        1,
     );
-    let msg = payload
-        .downcast_ref::<String>()
-        .expect("the K guard panics with a formatted message")
-        .clone();
+    let msg = rec
+        .finish()
+        .expect_err(
+            "in_f = 8 must be refused at dispatch: the kernel's `nsub = in_f / 32` loop runs zero \
+             times and writes dst all-zero, which no later check can distinguish from a real answer",
+        )
+        .to_string();
     assert!(
         msg.contains("in_f=8") && msg.contains("multiple of 32"),
         "refused for the wrong reason: {msg}"
     );
-    rec.finish().unwrap();
 
-    // The legal-width dispatch recorded before the refusal still ran, and still agrees with the
+    // The legal-width dispatch, recorded before the refusal, agrees with the
     // host dequant — so the guard rejects the off-grid K only, and "all zeros" would be a
     // detectable answer here rather than a coincidence.
     let mut out = vec![0u8; n_expert * out_f * 4];
@@ -478,5 +518,236 @@ fn id_gemv_multi_rejects_sub_block_in_f() {
             &got[slot * out_f..(slot + 1) * out_f],
             &want,
         );
+    }
+}
+
+/// Multi-row subgroup id-GEMV (`native_gemv_id_multi_sg.comp`) parity across `rows = 1, 2, 4, 8`
+/// for `Q6_K`, `Q5_K`, and `IQ3_S` inside the default `gemv_id_sg` projection band (`out_f >= 2048`),
+/// exercising both shared (`x_per_slot = false`) and per-slot (`x_per_slot = true`) inputs as well
+/// as an odd `out_f` tail not divisible by `NR`.
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn id_gemv_multi_sg_rows_match_host() {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
+        eprintln!("skip: no Vulkan device");
+        return;
+    };
+    let (in_f, n_expert, n_used) = (256usize, 4usize, 3usize);
+
+    for (dt, out_f) in [
+        (DType::Q6K, 2048usize),
+        (DType::Q5K, 2048usize),
+        (DType::Iq3S, 2048usize),
+        // Q5_K has a 176-byte superblock (4-byte aligned), so odd out_f exercises the NR tail guard.
+        (DType::Q5K, 2049usize),
+    ] {
+        let stride = in_f * out_f;
+        let bank = synth_bank(dt, n_expert * stride, 0x56a1 ^ dt as u64 ^ out_f as u64);
+        let host_w = infr_gguf::dequant::dequant_block(dt, &bank).unwrap();
+        let padded = pad_to_u32_align(&bank);
+        let wbuf = be.alloc(padded.len(), BufferUsage::Weights).unwrap();
+        be.upload(wbuf.as_ref(), &padded).unwrap();
+
+        for rows in [1usize, 2, 4, 8] {
+            let ids: Vec<u32> = (0..rows * n_used)
+                .map(|i| ((i * 3 + 1) % n_expert) as u32)
+                .collect();
+            let ids_buf = be.alloc(ids.len() * 4, BufferUsage::Activations).unwrap();
+            be.upload(ids_buf.as_ref(), bytemuck::cast_slice(&ids))
+                .unwrap();
+
+            for x_per_slot in [false, true] {
+                let x_rows = if x_per_slot { rows * n_used } else { rows };
+                let x: Vec<f32> = (0..x_rows * in_f)
+                    .map(|i| (((i * 11 + 3) % 19) as f32 - 9.0) * 0.04)
+                    .collect();
+                let x_buf = be.alloc(x.len() * 4, BufferUsage::Activations).unwrap();
+                be.upload(x_buf.as_ref(), bytemuck::cast_slice(&x)).unwrap();
+
+                let y_elems = rows * n_used * out_f;
+                let y_buf = be.alloc(y_elems * 4, BufferUsage::Readback).unwrap();
+                let rec = be.recorder().unwrap();
+                rec.linear_native_id_multi(
+                    dt,
+                    wbuf.as_ref(),
+                    ids_buf.as_ref(),
+                    n_used,
+                    stride,
+                    x_buf.as_ref(),
+                    x_per_slot,
+                    y_buf.as_ref(),
+                    in_f,
+                    out_f,
+                    rows,
+                );
+                rec.finish().unwrap();
+
+                let mut out = vec![0u8; y_elems * 4];
+                be.download(y_buf.as_ref(), &mut out).unwrap();
+                let got: &[f32] = bytemuck::cast_slice(&out);
+                for sg in 0..rows * n_used {
+                    let e = ids[sg] as usize;
+                    let xo = if x_per_slot { sg } else { sg / n_used } * in_f;
+                    let want = host_gemv(
+                        &host_w[e * stride..(e + 1) * stride],
+                        &x[xo..xo + in_f],
+                        in_f,
+                        out_f,
+                    );
+                    assert_close(
+                        dt,
+                        &format!(
+                            "idm_sg out_f={out_f} rows={rows} x_per_slot={x_per_slot} sg={sg}"
+                        ),
+                        &got[sg * out_f..(sg + 1) * out_f],
+                        &want,
+                    );
+                }
+            }
+        }
+        println!("{dt:?} out_f={out_f}: multi-row SG idm rows=1,2,4,8 OK");
+    }
+}
+
+/// Multi-row int8 `dp4a` id-GEMV (`native_mmv_id_multi.comp`) parity across `rows = 1, 2, 4, 8`
+/// and both `x_per_slot` modes for `Q4_K`, `Q5_K`, `Q6_K`, and `Q8_0` (plus an odd `out_f` tail
+/// on `Q4_K` exercising the `NR = 2` tail guard) against an `f64` host reference computed from
+/// the GPU's own Q8-quantized activations (`qa`/`dact` downloaded and dequantized).
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn id_mmv_multi_rows_match_host() {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
+        eprintln!("skip: no Vulkan device");
+        return;
+    };
+    if !be.capabilities().i8_dot {
+        eprintln!("skip: no int8 dot product on this device");
+        return;
+    }
+    let (in_f, n_expert, n_used) = (256usize, 4usize, 3usize);
+
+    for (dt, out_f) in [
+        (DType::Q4K, 256usize),
+        (DType::Q4K, 257usize),
+        (DType::Q5K, 256usize),
+        (DType::Q6K, 256usize),
+        (DType::Q8_0, 256usize),
+    ] {
+        let stride = in_f * out_f;
+        let bank = synth_bank(dt, n_expert * stride, 0x4d1d ^ dt as u64 ^ out_f as u64);
+        let host_w = infr_gguf::dequant::dequant_block(dt, &bank).unwrap();
+        let padded = pad_to_u32_align(&bank);
+        let wbuf = be.alloc(padded.len(), BufferUsage::Weights).unwrap();
+        be.upload(wbuf.as_ref(), &padded).unwrap();
+
+        for rows in [1usize, 2, 4, 8] {
+            let ids: Vec<u32> = (0..rows * n_used)
+                .map(|i| ((i * 3 + 1) % n_expert) as u32)
+                .collect();
+            let ids_buf = be.alloc(ids.len() * 4, BufferUsage::Activations).unwrap();
+            be.upload(ids_buf.as_ref(), bytemuck::cast_slice(&ids))
+                .unwrap();
+
+            for x_per_slot in [false, true] {
+                let x_rows = if x_per_slot { rows * n_used } else { rows };
+                let x: Vec<f32> = (0..x_rows * in_f)
+                    .map(|i| (((i * 11 + 3) % 19) as f32 - 9.0) * 0.04)
+                    .collect();
+                let x_buf = be.alloc(x.len() * 4, BufferUsage::Activations).unwrap();
+                be.upload(x_buf.as_ref(), bytemuck::cast_slice(&x)).unwrap();
+
+                let qa = be
+                    .alloc((x_rows * in_f).max(4), BufferUsage::Readback)
+                    .unwrap();
+                let dact = be
+                    .alloc((x_rows * (in_f / 32) * 2).max(4), BufferUsage::Readback)
+                    .unwrap();
+                let sact = be
+                    .alloc((x_rows * (in_f / 32) * 2).max(4), BufferUsage::Activations)
+                    .unwrap();
+                let y_elems = rows * n_used * out_f;
+                let y_buf = be.alloc(y_elems * 4, BufferUsage::Readback).unwrap();
+
+                let rec = be.recorder().unwrap();
+                rec.quant_q8(
+                    x_buf.as_ref(),
+                    qa.as_ref(),
+                    dact.as_ref(),
+                    sact.as_ref(),
+                    x_rows,
+                    in_f,
+                );
+                rec.linear_mmv_id_multi(
+                    dt,
+                    wbuf.as_ref(),
+                    qa.as_ref(),
+                    dact.as_ref(),
+                    sact.as_ref(),
+                    ids_buf.as_ref(),
+                    n_used,
+                    stride,
+                    x_per_slot,
+                    y_buf.as_ref(),
+                    in_f,
+                    out_f,
+                    rows,
+                );
+                rec.finish().unwrap();
+
+                // Download the Q8 activations quant_q8 actually produced rather than recomputing
+                // them on the host: rounding ties at the per-block scale would diverge, and the
+                // dp4a result amplifies that by the weight magnitude.
+                let mut qa_bytes = vec![0u8; (x_rows * in_f).max(4)];
+                be.download(qa.as_ref(), &mut qa_bytes).unwrap();
+                let nsub = in_f / 32;
+                let mut dact_bytes = vec![0u8; (x_rows * nsub * 2).max(4)];
+                be.download(dact.as_ref(), &mut dact_bytes).unwrap();
+
+                let mut out = vec![0u8; y_elems * 4];
+                be.download(y_buf.as_ref(), &mut out).unwrap();
+                let got: &[f32] = bytemuck::cast_slice(&out);
+                for sg in 0..rows * n_used {
+                    let e = ids[sg] as usize;
+                    let x_row = if x_per_slot { sg } else { sg / n_used };
+                    let xq: Vec<f32> = (0..in_f)
+                        .map(|i| {
+                            let blk = i / 32;
+                            let q = i8::from_ne_bytes([qa_bytes[x_row * in_f + i]]) as f32;
+                            let d = half::f16::from_bits(u16::from_le_bytes([
+                                dact_bytes[2 * (x_row * nsub + blk)],
+                                dact_bytes[2 * (x_row * nsub + blk) + 1],
+                            ]))
+                            .to_f32();
+                            q * d
+                        })
+                        .collect();
+                    let want_q8: Vec<f64> = (0..out_f)
+                        .map(|o| {
+                            let w_row = &host_w[e * stride + o * in_f..e * stride + (o + 1) * in_f];
+                            w_row
+                                .iter()
+                                .zip(&xq)
+                                .map(|(&w, &xv)| f64::from(w) * f64::from(xv))
+                                .sum()
+                        })
+                        .collect();
+                    assert!(
+                        want_q8.iter().any(|v| v.abs() > 1e-3),
+                        "{dt:?} id_mmv_multi out_f={out_f} rows={rows} x_per_slot={x_per_slot} \
+                         sg={sg}: reference is ~zero — the fixture cannot tell a no-op dispatch apart"
+                    );
+                    for (o, &want) in want_q8.iter().enumerate() {
+                        let g = f64::from(got[sg * out_f + o]);
+                        let tol = 5e-3 + 1e-3 * want.abs();
+                        assert!(
+                            (g - want).abs() < tol,
+                            "{dt:?} id_mmv_multi out_f={out_f} rows={rows} \
+                             x_per_slot={x_per_slot} sg={sg} o={o}: got {g} want {want} (tol {tol})"
+                        );
+                    }
+                }
+            }
+        }
+        println!("{dt:?} out_f={out_f}: multi-row int8 idm rows=1,2,4,8 OK");
     }
 }

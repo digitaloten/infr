@@ -9,22 +9,25 @@
 //! rather than `from_tokenizer`, so it's immune to the `tokenizers` crate-version skew between infr
 //! (0.20) and toktrie (0.21).
 //!
-//! KNOWN ISSUE — the GGUF→`tokenizers`→serialized-JSON tokenizer bridge is NOT canonical in toktrie's
-//! sense, so llguidance's token-level `compute_mask` returns a SUPERSET that the byte-forcing parser
-//! then rejects ("forced bytes: got '{'"). Mitigations applied: (1) [`NonCanonicalEnv`] forces the
-//! canonical flag false; (2) the decode loop validate-before-commits each pick ([`Constraint::try_accept`])
-//! and re-picks on rejection instead of erroring. These stop the crash, but on the live model the mask
-//! is still inconsistent enough that the forced JSON can mask out entirely (empty body) — so the server
-//! treats an empty/unparseable constrained call as a miss and FALLS BACK to unconstrained generation.
-//! Net today: ≥1.7B models get reliable tool calls via the (unconstrained) auto path; the constrained
-//! reliability tier for tiny models needs the principled fix — driving the grammar at BYTE level
-//! (`Matcher::compute_ff_bytes`, the non-canonical-safe path) instead of token level. TODO.
+//! The GGUF→`tokenizers`→serialized-JSON tokenizer bridge is not canonical in toktrie's sense, so
+//! `NonCanonicalEnv` reports `tokenize_is_canonical() == false` (disabling token-healing) and the
+//! decode loop validates each sampled token before committing ([`Constraint::try_accept`]),
+//! re-picking on a superset rejection. If the grammar reaches a non-accepting state that allows no
+//! token (`StepEnd::Stuck`), generation ends with [`crate::GenStats::grammar_stuck`] and the server
+//! fails the forced-tool or `response_format` request rather than falling back to unconstrained
+//! generation. Backends without constraint support fail with [`ConstraintUnsupported`], and
+//! grammars llguidance cannot compile fail with [`GrammarRejected`].
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
+
+mod caps;
+mod request;
+mod shape;
+
 use llguidance::api::TopLevelGrammar;
 use llguidance::toktrie::{TokEnv, TokTrie, TokenId, TokenizerEnv};
 use llguidance::{Matcher, ParserFactory};
-use serde_json::Value;
+pub use request::{ToolConstrainer, forced_tool_call_grammar, forces_tool_call};
 use std::sync::Arc;
 use tokenizers::Tokenizer;
 use toktrie_hf_tokenizers::{ByteTokenizer, ByteTokenizerEnv};
@@ -38,7 +41,7 @@ use toktrie_hf_tokenizers::{ByteTokenizer, ByteTokenizerEnv};
 /// `compute_mask` and `consume_token` agree.
 struct NonCanonicalEnv(ByteTokenizerEnv);
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl TokenizerEnv for NonCanonicalEnv {
     fn tok_trie(&self) -> &TokTrie {
         self.0.tok_trie()
@@ -54,8 +57,8 @@ impl TokenizerEnv for NonCanonicalEnv {
 /// Build an llguidance [`TokEnv`] from infr's in-memory tokenizer. Serializes the tokenizer to JSON
 /// and reparses it on toktrie's side (decoupling the `tokenizers` versions); `eos_ids` mark stop
 /// tokens; `vocab` is the model's logit width so the token trie matches the logits exactly. Wrapped in
-/// [`NonCanonicalEnv`] so the mask is consistent with `consume` (see that type's docs).
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+/// `NonCanonicalEnv` so the mask is consistent with `consume` (see that type's docs).
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn build_tok_env(tokenizer: &Tokenizer, vocab: usize, eos_ids: &[u32]) -> Result<TokEnv> {
     let json = tokenizer
         .to_string(false)
@@ -63,7 +66,18 @@ pub fn build_tok_env(tokenizer: &Tokenizer, vocab: usize, eos_ids: &[u32]) -> Re
     let mut bt = ByteTokenizer::from_json_bytes(json.as_bytes())
         .map_err(|e| anyhow!("byte tokenizer: {e}"))?;
     if !eos_ids.is_empty() {
-        bt.set_eos_tokens(eos_ids);
+        let bt_vocab = usize::try_from(bt.tokrx_info().vocab_size).unwrap_or(usize::MAX);
+        let limit = bt_vocab.min(vocab);
+        let mut deduped = Vec::with_capacity(eos_ids.len());
+        for &tok in eos_ids {
+            if (tok as usize) >= limit {
+                anyhow::bail!("EOS token id {tok} is out of range for vocabulary size {limit}");
+            }
+            if !deduped.contains(&tok) {
+                deduped.push(tok);
+            }
+        }
+        bt.set_eos_tokens(&deduped);
     }
     let env = ByteTokenizerEnv::new(bt, Some(vocab)).map_err(|e| anyhow!("tok env: {e}"))?;
     Ok(Arc::new(NonCanonicalEnv(env)))
@@ -78,29 +92,176 @@ fn mask_padding_tail(logits: &mut [f32], vocab: usize) {
     }
 }
 
+/// The per-MODEL half of a [`Constraint`]: the llguidance parser factory over one tokenizer, with
+/// its token trie. Building it serialises and re-parses the whole tokenizer, so it is built once
+/// and shared; only the parser is per request ([`ConstraintEnv::constraint`]).
+pub struct ConstraintEnv {
+    factory: ParserFactory,
+    vocab: usize,
+}
+
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+impl ConstraintEnv {
+    /// Build the environment for `tokenizer` (see [`build_tok_env`] for `vocab` and `eos_ids`).
+    pub fn new(tokenizer: &Tokenizer, vocab: usize, eos_ids: &[u32]) -> Result<Self> {
+        Self::from_tok_env(&build_tok_env(tokenizer, vocab, eos_ids)?)
+    }
+
+    fn from_tok_env(tok_env: &TokEnv) -> Result<Self> {
+        #[cfg(test)]
+        tests::ENV_BUILDS.with(|n| n.set(n.get() + 1));
+        let factory =
+            ParserFactory::new_simple(tok_env).map_err(|e| anyhow!("parser factory: {e}"))?;
+        Ok(Self {
+            factory,
+            vocab: tok_env.tok_trie().vocab_size(),
+        })
+    }
+
+    /// `text` spelled as a lark grammar element that matches what this model emits for it: the
+    /// special token of that name where the tokenizer has one (Qwen's `<tool_call>` is a single
+    /// special token, which no byte literal can match), else the literal bytes.
+    fn marker(&self, text: &str) -> String {
+        if self
+            .factory
+            .tok_env()
+            .tok_trie()
+            .get_special_token(text)
+            .is_some()
+        {
+            text.to_string()
+        } else {
+            format!("{text:?}")
+        }
+    }
+
+    /// A fresh constraint for `grammar`. A grammar llguidance cannot compile — a JSON schema
+    /// using a keyword it does not support, say — fails with [`GrammarRejected`], so a caller can
+    /// tell the request's fault from the environment's.
+    ///
+    /// The compile runs on a thread of its own with a large stack (`COMPILE_STACK`): llguidance
+    /// compiles a schema by recursion, one frame chain per level of nesting and per `$ref`
+    /// followed, and a stack overflow aborts the whole process rather than failing the request.
+    /// A caller's thread — a tokio blocking thread, 2 MiB — is far too small for that. This
+    /// stack is the margin; the bound is the shape check this crate runs on the exact JSON it
+    /// compiles (pinned dialects, plain local `#/…` references to walked subschemas only, two
+    /// depth bounds, `$ref` and value counts), which keeps the compile inside it. Every
+    /// `json_schema` entry in `grammar.grammars` passes that check here before llguidance sees it.
+    pub fn constraint(&self, grammar: TopLevelGrammar) -> Result<Constraint> {
+        for entry in &grammar.grammars {
+            if let Some(schema) = &entry.json_schema {
+                shape::check_shape(schema)?;
+            }
+        }
+        self.compile(grammar)
+    }
+
+    /// Compile `grammar` on the compile thread without running [`shape::check_shape`]. Used only
+    /// by tests that probe llguidance's raw keyword table or compile-stack margin directly.
+    #[cfg(test)]
+    fn constraint_unchecked(&self, grammar: TopLevelGrammar) -> Result<Constraint> {
+        self.compile(grammar)
+    }
+
+    fn compile(&self, grammar: TopLevelGrammar) -> Result<Constraint> {
+        let compiled = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("grammar-compile".into())
+                .stack_size(COMPILE_STACK)
+                .spawn_scoped(scope, || self.factory.create_parser(grammar))
+                .map(|t| t.join())
+        });
+        let parser = match compiled {
+            Err(e) => return Err(anyhow!("start the grammar compile thread: {e}")),
+            Ok(Err(_)) => return Err(anyhow!("the grammar compile thread panicked")),
+            Ok(Ok(parsed)) => parsed.map_err(|e| GrammarRejected {
+                message: e.to_string(),
+                in_tools: false,
+            })?,
+        };
+        Ok(Constraint {
+            matcher: Matcher::new(Ok(parser)),
+            vocab: self.vocab,
+            #[cfg(test)]
+            eos_tokens: self.factory.tok_env().tok_trie().eos_tokens().to_vec(),
+        })
+    }
+}
+
+/// The stack the grammar compile runs on (see [`ConstraintEnv::constraint`]). Every schema this
+/// crate compiles passes the shape check first, whose level bound is derived from this stack:
+/// its arithmetic sits with that bound, in the `shape` module. It is address space, committed
+/// only as deep as a compile actually goes.
+const COMPILE_STACK: usize = 64 << 20;
+
+/// llguidance refused to compile a grammar: the grammar (a request's JSON schema, a tool's
+/// parameter schema) is at fault, not the tokenizer environment it was compiled against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrammarRejected {
+    /// llguidance's own explanation.
+    pub message: String,
+    /// Whether the request's `tools` are at fault — a malformed tool or a parameter schema the
+    /// grammar engine refuses — rather than its `response_format` schema.
+    pub in_tools: bool,
+}
+
+impl GrammarRejected {
+    /// A rejection blamed on the request's `tools`.
+    fn tools(message: impl Into<String>) -> anyhow::Error {
+        Self {
+            message: message.into(),
+            in_tools: true,
+        }
+        .into()
+    }
+}
+
+impl std::fmt::Display for GrammarRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GrammarRejected {}
+
+/// This backend cannot apply a grammar constraint — the default of
+/// [`crate::chat::ChatModel::generate_constrained`]: the request needs something this model's
+/// backend does not do, not a server fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstraintUnsupported;
+
+impl std::fmt::Display for ConstraintUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("grammar-constrained generation is not supported by this backend")
+    }
+}
+
+impl std::error::Error for ConstraintUnsupported {}
+
 /// A live grammar constraint over a decode. Cheap-ish to construct (parser build); one per request.
 pub struct Constraint {
     matcher: Matcher,
     vocab: usize,
+    #[cfg(test)]
+    eos_tokens: Vec<u32>,
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg(test)]
+impl Constraint {
+    pub(crate) fn eos_tokens(&self) -> &[u32] {
+        &self.eos_tokens
+    }
+}
+
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl Constraint {
     /// Construct a constraint for `grammar` over `tok_env`.
     pub fn new(tok_env: TokEnv, grammar: TopLevelGrammar) -> Result<Self> {
-        let vocab = tok_env.tok_trie().vocab_size();
-        let factory =
-            ParserFactory::new_simple(&tok_env).map_err(|e| anyhow!("parser factory: {e}"))?;
-        let factory = Arc::new(factory);
-        let parser = factory
-            .create_parser(grammar)
-            .map_err(|e| anyhow!("create parser: {e}"))?;
-        let matcher = Matcher::new(Ok(parser));
-        Ok(Self { matcher, vocab })
+        ConstraintEnv::from_tok_env(&tok_env)?.constraint(grammar)
     }
 
     /// Mask `logits` in place to the grammar's allowed tokens (disallowed → -inf). Then the caller
-    /// samples as usual and feeds the chosen token to [`accept`](Self::accept).
+    /// samples as usual and feeds the chosen token to [`try_accept`](Self::try_accept).
     pub fn apply_mask(&mut self, logits: &mut [f32]) -> Result<()> {
         let mask = self.matcher.compute_mask().map_err(|e| anyhow!("{e}"))?;
         let n = logits.len().min(self.vocab);
@@ -156,352 +317,175 @@ impl Constraint {
     }
 }
 
+/// How the constrained span stands after one [`constrained_step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepEnd {
+    /// The grammar allows more; step again.
+    Open,
+    /// The grammar is finished: its last token was emitted, or EOS was taken in an accepting
+    /// state. A normal end of the reply.
+    Complete,
+    /// The grammar is not accepting and allows no token, EOS included. The reply is not a
+    /// valid one, and no amount of budget would complete it.
+    Stuck,
+    /// The request's token budget is spent; the grammar has not moved.
+    NoBudget,
+}
+
+impl StepEnd {
+    /// `Complete` when `c` has finished after the tokens just consumed, else `Open`.
+    fn after_tokens(c: &mut Constraint) -> Self {
+        if c.stopped() {
+            Self::Complete
+        } else {
+            Self::Open
+        }
+    }
+}
+
+/// Output of one [`constrained_step`].
+pub(crate) struct ConstrainedStep {
+    pub(crate) tokens: Vec<u32>,
+    /// `true` when `tokens` came from the grammar's deterministic fast-forward (`c.forced()`)
+    /// rather than sampling from the masked `logits` row.
+    pub(crate) forced: bool,
+    pub(crate) end: StepEnd,
+}
+
 /// One CONSTRAINED decode step over `logits`: drain llguidance's deterministically-forced tokens
 /// first (no sampling — the intended flow, keeps compute_mask/consume consistent); otherwise mask
 /// the logits and pick a grammar-legal token with validate-before-commit (the healed mask can be a
 /// SUPERSET on the non-canonical GGUF tokenizer bridge — a rejected candidate is dropped and
 /// re-picked, never failed). EOS terminates only in an accepting state.
 ///
-/// The free token is drawn with the SAME [`Sampler`]/`rng` the unconstrained decode path uses, so a
+/// The free token is drawn with the SAME [`crate::sampling::Sampler`]/`rng` the unconstrained decode path uses, so a
 /// request that sets `temperature`/`top_p`/`seed` alongside `tool_choice` is honoured instead of
-/// being silently forced to greedy. At `temp<=0` [`sample_logits`](crate::sampling::sample_logits)
+/// being silently forced to greedy. At `temp<=0` `sample_logits`
 /// collapses to `argmax`, so the deterministic tool-call path is byte-for-byte unchanged; a masked
 /// (-inf) token has probability 0 in the softmax, so sampling can never leave the grammar.
 ///
-/// Returns `(tokens emitted this step, grammar finished)`; an EMPTY step means the constrained
-/// span is done (accepting EOS or mask exhausted). ONE implementation shared by the bespoke
-/// decode loop and both seam decode paths.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-pub fn constrained_step(
+/// `budget` is how many tokens the request may still emit. A forced run can be many tokens long,
+/// so only its first `budget` are consumed — the grammar stays where those leave it — and an
+/// exhausted budget emits nothing.
+///
+/// `penalties`, when a request sets any, are applied to `logits` before the mask, as they are on
+/// an unconstrained step, and every token this step emits is recorded in them, forced ones
+/// included: a forced tool call honours `frequency_penalty`/`presence_penalty`/`repeat_penalty`
+/// like any other generation (llama.cpp applies penalties and the grammar together). The
+/// request's `logit_bias` travels in the same state and is applied with them. A penalty or bias
+/// keeps a finite logit finite (see [`crate::sampling::Penalties::apply`]), so it can reorder the
+/// grammar-legal tokens but never mask one out, and "mask exhausted" still means the grammar
+/// itself allows nothing.
+///
+/// Returns a [`ConstrainedStep`] with the emitted tokens, whether they were deterministically
+/// forced (so callers report certainty instead of reading unmasked logits), and how the span
+/// stands. Empty `tokens` means the constrained span is over, and [`StepEnd`] says why: a legal
+/// end ([`StepEnd::Complete`]), a grammar that allows nothing more while not accepting
+/// ([`StepEnd::Stuck`]), or no budget left ([`StepEnd::NoBudget`]). ONE implementation shared by
+/// the seam decode paths.
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub(crate) fn constrained_step(
     c: &mut Constraint,
     logits: &mut [f32],
     eos_ids: &[u32],
     sampler: crate::sampling::Sampler,
     rng: &mut u64,
-) -> Result<(Vec<u32>, bool)> {
-    let forced = c.forced();
+    budget: usize,
+    mut penalties: Option<&mut crate::sampling::Penalties>,
+) -> Result<ConstrainedStep> {
+    if budget == 0 {
+        return Ok(ConstrainedStep {
+            tokens: Vec::new(),
+            forced: false,
+            end: StepEnd::NoBudget,
+        });
+    }
+    let mut forced = c.forced();
     if !forced.is_empty() {
+        forced.truncate(budget);
         c.consume(&forced)?;
-        let done = c.stopped();
-        return Ok((forced, done));
+        if let Some(p) = penalties {
+            for &t in &forced {
+                p.observe(t);
+            }
+        }
+        return Ok(ConstrainedStep {
+            tokens: forced,
+            forced: true,
+            end: StepEnd::after_tokens(c),
+        });
+    }
+    if let Some(p) = penalties.as_deref() {
+        p.apply(logits);
     }
     c.apply_mask(logits)?;
     loop {
         let cand = crate::sampling::sample_logits(logits, sampler, rng);
         if !logits[cand as usize].is_finite() {
-            return Ok((Vec::new(), true)); // mask exhausted — nothing grammar-legal left
+            // Mask exhausted: nothing grammar-legal is left, and EOS is not either, or the
+            // accepting-EOS arm below would have been taken: the grammar is stuck.
+            return Ok(ConstrainedStep {
+                tokens: Vec::new(),
+                forced: false,
+                end: StepEnd::Stuck,
+            });
         }
         if eos_ids.contains(&cand) {
             if c.accepting()? {
-                return Ok((Vec::new(), true)); // legal end of the constrained span
+                return Ok(ConstrainedStep {
+                    tokens: Vec::new(),
+                    forced: false,
+                    end: StepEnd::Complete,
+                }); // legal end of the constrained span
             }
             logits[cand as usize] = f32::NEG_INFINITY; // EOS not allowed yet
             continue;
         }
         if c.try_accept(cand)? {
-            let done = c.stopped();
-            return Ok((vec![cand], done));
+            if let Some(p) = penalties.as_deref_mut() {
+                p.observe(cand);
+            }
+            return Ok(ConstrainedStep {
+                tokens: vec![cand],
+                forced: false,
+                end: StepEnd::after_tokens(c),
+            });
         }
         logits[cand as usize] = f32::NEG_INFINITY; // superset member — drop + retry
     }
 }
 
-/// Build the grammar [`Constraint`] that FORCES a valid, schema-conforming tool call, for
-/// `tool_choice` values that require one (`"required"`, or a named function). `None` for
-/// `"auto"`/`"none"`/absent. Tokenizer-based (no `Llama` needed) so the seam backends share it.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-pub fn tool_constraint_for(
-    tokenizer: &Tokenizer,
-    vocab: usize,
-    eos_ids: &[u32],
-    tools: Option<&Value>,
-    tool_choice: Option<&str>,
-) -> Result<Option<Constraint>> {
-    let Some(tools) = tools else {
-        return Ok(None);
-    };
-    let (force, only): (bool, Option<&str>) = match tool_choice {
-        Some("required") => (true, None),
-        Some("auto") | Some("none") | None => (false, None),
-        Some(name) => (true, Some(name.trim_matches('"'))),
-    };
-    if !force {
-        return Ok(None);
-    }
-    let filtered;
-    let tools = if let Some(name) = only {
-        let arr = tools.as_array().cloned().unwrap_or_default();
-        filtered = Value::Array(
-            arr.into_iter()
-                .filter(|t| {
-                    t.get("function")
-                        .and_then(|f| f.get("name"))
-                        .and_then(Value::as_str)
-                        == Some(name)
-                })
-                .collect(),
-        );
-        &filtered
-    } else {
-        tools
-    };
-    let grammar = forced_tool_call_grammar(tools)?;
-    let env = build_tok_env(tokenizer, vocab, eos_ids)?;
-    Ok(Some(Constraint::new(env, grammar)?))
-}
+/// Fixtures the crate's tests share.
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use tokenizers::Tokenizer;
 
-/// Build a JSON-schema grammar constraining the tool-call BODY — a single JSON object
-/// `{"name": <one-of-the-tool-names>, "arguments": <that tool's parameter schema>}` (the union over
-/// the request's tools). The caller prefills the `<tool_call>` opener and constrains only this body,
-/// so the grammar stays pure JSON over normal byte tokens (no special-token / byte-grammar mismatch).
-/// Used for `tool_choice: "required"` / a named tool — the model MUST emit one valid, schema-conforming
-/// call. `tools` is the OpenAI `tools` array.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-pub fn forced_tool_call_grammar(tools: &Value) -> Result<TopLevelGrammar> {
-    let arr = tools
-        .as_array()
-        .ok_or_else(|| anyhow!("`tools` is not an array"))?;
-    // One JSON-schema alternative per tool: { name: const, arguments: <params> }.
-    let mut alts: Vec<Value> = Vec::new();
-    for t in arr {
-        let f = t
-            .get("function")
-            .ok_or_else(|| anyhow!("tool missing `function`"))?;
-        let name = f
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("tool missing `function.name`"))?;
-        let params = f
-            .get("parameters")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({"type": "object"}));
-        alts.push(serde_json::json!({
-            "type": "object",
-            "properties": {
-                "name": { "const": name },
-                "arguments": params,
-            },
-            "required": ["name", "arguments"],
-            "additionalProperties": false,
-        }));
+    /// A byte-level tokenizer of one token per byte: enough for llguidance to build a trie and a
+    /// JSON grammar over, with no model file.
+    pub fn byte_tokenizer() -> Tokenizer {
+        use tokenizers::decoders::byte_level::ByteLevel as ByteLevelDecoder;
+        use tokenizers::models::bpe::BPE;
+        use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+        let mut chars: Vec<char> = ByteLevel::alphabet().into_iter().collect();
+        chars.sort_unstable();
+        let vocab = chars
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.to_string(), i as u32))
+            .collect();
+        let mut tok = Tokenizer::new(
+            BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        // No prefix space: the tests' texts are tokenized as a model would emit them.
+        tok.with_pre_tokenizer(Some(ByteLevel::default().add_prefix_space(false)));
+        tok.with_decoder(Some(ByteLevelDecoder::default()));
+        tok
     }
-    let call_schema = serde_json::json!({ "anyOf": alts });
-    Ok(TopLevelGrammar::from_json_schema(call_schema))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    fn qwen3_06b() -> Option<PathBuf> {
-        let base =
-            dirs_home()?.join(".cache/huggingface/hub/models--unsloth--Qwen3-0.6B-GGUF/snapshots");
-        std::fs::read_dir(&base)
-            .ok()?
-            .filter_map(|e| e.ok())
-            .find_map(|e| {
-                let p = e.path().join("Qwen3-0.6B-Q4_K_M.gguf");
-                p.exists().then_some(p)
-            })
-    }
-    fn dirs_home() -> Option<PathBuf> {
-        std::env::var_os("HOME").map(PathBuf::from)
-    }
-
-    /// **Finding 2 — `apply_mask` must fail CLOSED past `vocab`.** On a padded-vocab model the
-    /// logits row is wider than the token trie; ids `>= vocab` have no trie entry and must be forced
-    /// to -inf so a downstream full-slice argmax can't emit an out-of-grammar token. Tests the tail
-    /// masker directly (no live matcher needed).
-    #[test]
-    fn padding_tail_is_masked_to_neg_inf() {
-        let mut logits = vec![1.0f32; 10];
-        mask_padding_tail(&mut logits, 6);
-        for (i, &l) in logits.iter().enumerate() {
-            if i < 6 {
-                assert_eq!(l, 1.0, "id {i} within vocab must be untouched");
-            } else {
-                assert!(
-                    l.is_infinite() && l.is_sign_negative(),
-                    "id {i} beyond vocab must be -inf"
-                );
-            }
-        }
-        // vocab >= len is a no-op (no padding tail).
-        let mut exact = vec![2.0f32; 4];
-        mask_padding_tail(&mut exact, 4);
-        assert!(exact.iter().all(|&l| l == 2.0));
-    }
-
-    /// **Finding 3 — constrained decoding honours the `Sampler`.** At `temp==0` `constrained_step`
-    /// stays deterministic (greedy within the mask); at `temp>0` with a fixed seed it draws — and a
-    /// masked token has probability 0, so every emitted token is still grammar-legal. Model-gated
-    /// (needs the real GGUF tokenizer); self-skips when the model isn't cached.
-    #[test]
-    fn constrained_step_honours_sampler_and_stays_in_grammar() {
-        let Some(path) = qwen3_06b() else {
-            eprintln!("skip: Qwen3-0.6B not cached");
-            return;
-        };
-        let g = infr_gguf::Gguf::open(&path).expect("open gguf");
-        let cfg = crate::Config::from_gguf(&g).expect("config");
-        let tok = crate::build_tokenizer(&g).expect("tokenizer");
-        let tools = serde_json::json!([{
-            "type": "function",
-            "function": {
-                "name": "get_weather",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "city": { "type": "string" } },
-                    "required": ["city"],
-                },
-            },
-        }]);
-
-        // Deterministic (temp==0) run — collapses to greedy within the mask.
-        let run = |sampler: crate::sampling::Sampler, seed: u64| -> Vec<u32> {
-            let env = build_tok_env(&tok, cfg.vocab, &[cfg.eos]).expect("tok env");
-            let grammar = forced_tool_call_grammar(&tools).expect("grammar");
-            let mut c = Constraint::new(env, grammar).expect("constraint");
-            let mut rng = seed;
-            let mut out = Vec::new();
-            for _ in 0..40 {
-                if c.stopped() {
-                    break;
-                }
-                let mut logits: Vec<f32> =
-                    (0..cfg.vocab).map(|i| (i as f32 * 0.01).sin()).collect();
-                let (step, done) =
-                    constrained_step(&mut c, &mut logits, &[cfg.eos], sampler, &mut rng)
-                        .expect("constrained step");
-                if step.is_empty() {
-                    break;
-                }
-                out.extend(step);
-                if done {
-                    break;
-                }
-            }
-            out
-        };
-
-        let greedy = crate::sampling::Sampler {
-            temp: 0.0,
-            top_k: 0,
-            top_p: 1.0,
-        };
-        // temp==0 is deterministic regardless of seed.
-        assert_eq!(
-            run(greedy, 1),
-            run(greedy, 999),
-            "temp==0 must stay greedy/deterministic"
-        );
-
-        // temp>0, seeded: reproducible, AND every emitted token is grammar-legal (a masked token
-        // could never be drawn). We re-validate the run against a fresh grammar to prove the tokens
-        // stayed inside the constraint.
-        let sampled = crate::sampling::Sampler {
-            temp: 1.2,
-            top_k: 0,
-            top_p: 0.95,
-        };
-        let a = run(sampled, 12345);
-        let b = run(sampled, 12345);
-        assert_eq!(a, b, "a seeded temp>0 constrained run must be reproducible");
-        let env = build_tok_env(&tok, cfg.vocab, &[cfg.eos]).expect("tok env");
-        let grammar = forced_tool_call_grammar(&tools).expect("grammar");
-        let mut check = Constraint::new(env, grammar).expect("constraint");
-        for &t in &a {
-            if t == cfg.eos {
-                continue;
-            }
-            assert!(
-                check.try_accept(t).expect("try_accept"),
-                "sampled token {t} escaped the grammar mask"
-            );
-        }
-    }
-
-    /// End-to-end: build the TokEnv from a real GGUF tokenizer, build the forced tool-call grammar,
-    /// and verify the constraint actually restricts the first token to a strict subset of the vocab
-    /// (the grammar must START a `<tool_call>` — not "anything goes"). Self-skips without the model.
-    #[test]
-    fn forced_grammar_constrains_first_token() {
-        let Some(path) = qwen3_06b() else {
-            eprintln!("skip: Qwen3-0.6B not cached");
-            return;
-        };
-        let g = infr_gguf::Gguf::open(&path).expect("open gguf");
-        let cfg = crate::Config::from_gguf(&g).expect("config");
-        let tok = crate::build_tokenizer(&g).expect("tokenizer");
-        let env = build_tok_env(&tok, cfg.vocab, &[cfg.eos]).expect("tok env");
-
-        let tools = serde_json::json!([{
-            "type": "function",
-            "function": {
-                "name": "get_weather",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "city": { "type": "string" } },
-                    "required": ["city"],
-                },
-            },
-        }]);
-        let grammar = forced_tool_call_grammar(&tools).expect("grammar");
-        let mut c = Constraint::new(env, grammar).expect("constraint");
-
-        // Drive the constraint, greedily picking the first allowed token each step. (This naive picker
-        // wanders inside JSON strings and may never choose a closing quote, so we don't require full
-        // termination — only that every step stays constrained and `accept` never rejects, i.e. the
-        // mask and the parser agree. Full termination is covered by the live-model server test.)
-        // Mirror the real decode loop: drain forced tokens first, else mask + argmax-pick a free token.
-        let mut out: Vec<u32> = Vec::new();
-        let mut drops = 0usize;
-        for step in 0..60 {
-            if c.stopped() {
-                break;
-            }
-            let forced = c.forced();
-            if !forced.is_empty() {
-                c.consume(&forced).expect("consume forced");
-                out.extend(forced);
-                continue;
-            }
-            // ADVERSARIAL logits: bias toward high token ids (and away from the genuinely-valid low-id
-            // delimiters). The healed mask can be a SUPERSET, so a naive argmax here would pick a
-            // superset member that `consume_token` rejects — exactly the live-server failure. The
-            // retry-on-reject loop (mirroring `decode_loop`) must recover and still produce valid JSON.
-            let mut logits: Vec<f32> = (0..cfg.vocab).map(|i| i as f32).collect();
-            c.apply_mask(&mut logits).expect("mask");
-            let allowed = logits.iter().filter(|l| l.is_finite()).count();
-            assert!(allowed > 0, "step {step}: grammar masked out EVERY token");
-            assert!(
-                allowed < cfg.vocab,
-                "step {step}: grammar allowed everything"
-            );
-            let picked = loop {
-                let cand = crate::sampling::argmax(&logits) as u32;
-                assert!(
-                    logits[cand as usize].is_finite(),
-                    "step {step}: mask exhausted — every allowed token was rejected"
-                );
-                if c.try_accept(cand).expect("try_accept") {
-                    break cand;
-                }
-                drops += 1;
-                logits[cand as usize] = f32::NEG_INFINITY; // superset member — drop + retry
-            };
-            out.push(picked);
-        }
-        let text = tok.decode(&out, false).expect("decode");
-        // `drops` counts superset-member rejections recovered via retry. With the canonical GGUF-built
-        // tokenizer the mask is usually exact (drops==0); the SUPERSET only appears with the live model
-        // tokenizer (the server test exercises that), so we don't assert drops>0 here — we assert the
-        // retry path is sound: never deadlocks (handled in-loop) and keeps the output valid JSON.
-        eprintln!("constrained prefix ({drops} superset drops): {text:?}");
-        assert!(
-            text.trim_start().starts_with('{'),
-            "constrained output must stay valid JSON: {text:?}"
-        );
-    }
-}
+#[path = "grammar/grammar_tests.rs"]
+mod tests;

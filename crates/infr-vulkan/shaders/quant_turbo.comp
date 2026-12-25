@@ -17,6 +17,7 @@ layout(binding = 0) readonly buffer SB { float src[]; };
 #endif
 layout(binding = 1) writeonly buffer CB { uint8_t cb[]; };
 #include "turbo_common.glsl"
+#include "exact_div.glsl"
 
 void wf16(uint bo, float x) {
     uint16_t hbits = float16BitsToUint16(float16_t(x));
@@ -25,13 +26,16 @@ void wf16(uint bo, float x) {
 }
 
 void main() {
-    uint blk = gl_GlobalInvocationID.x;
+    // Flat index across `Recorder::dispatch_wide`'s 2-D split of a grid wider than
+    // `maxComputeWorkGroupCount[0]`; equal to `gl_GlobalInvocationID.x` when unsplit.
+    uint blk = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * gl_WorkGroupSize.x
+        + gl_LocalInvocationID.x;
     if (blk * 128u >= pc.n) { return; }
     float x[128];
     float nsq = 0.0;
     for (uint j = 0u; j < 128u; j++) { x[j] = float(src[blk * 128u + j]); nsq += x[j] * x[j]; }
     float grp_norm = sqrt(nsq);
-    float inv = grp_norm > 1e-10 ? 1.0 / grp_norm : 0.0;
+    float inv = grp_norm > 1e-10 ? exact_div(1.0, grp_norm) : 0.0;
     for (uint j = 0u; j < 128u; j++) x[j] *= inv;
     fwht(x);
 
@@ -52,6 +56,6 @@ void main() {
 #endif
     }
     float recon_norm = sqrt(recon_sq);
-    float corrected = recon_norm > 1e-10 ? grp_norm / recon_norm : grp_norm;
+    float corrected = recon_norm > 1e-10 ? exact_div(grp_norm, recon_norm) : grp_norm;
     wf16(bo, corrected);
 }

@@ -7,6 +7,8 @@ use super::ChatModel;
 use crate::{GenStats, SeamModel};
 #[cfg(target_os = "macos")]
 use anyhow::Result;
+#[cfg(target_os = "macos")]
+use infr_core::backend::Backend;
 
 /// Metal seam backend for dense/MoE with a persistent session — the Apple-GPU twin of
 /// [`DenseSeamChat`]: weights upload once, the KV cache persists across turns, and each turn
@@ -15,44 +17,18 @@ use anyhow::Result;
 pub struct MetalSeamChat {
     model: SeamModel,
     session: Option<crate::seam::model::DenseMetalSession>,
-    mtp_head: Option<crate::mtp::MtpHeadWeights>,
-    mtp_checked: bool,
+    mtp: crate::mtp::MtpGate,
 }
 
 #[cfg(target_os = "macos")]
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl MetalSeamChat {
     pub fn new(model: SeamModel) -> Self {
         Self {
             model,
             session: None,
-            mtp_head: None,
-            mtp_checked: false,
+            mtp: Default::default(),
         }
-    }
-
-    /// MTP mode is opt-in (`INFR_MTP=1`) and only for a qwen35 GGUF that ships an MTP head — the
-    /// Metal twin of [`DenseSeamChat::wants_mtp`]. Memoized so a non-MTP GGUF doesn't re-parse
-    /// its `Config` every turn.
-    fn wants_mtp(&mut self) -> Result<bool> {
-        if self.mtp_head.is_some() {
-            return Ok(true);
-        }
-        if self.mtp_checked {
-            return Ok(false);
-        }
-        self.mtp_checked = true;
-        // Shared gate (`crate::mtp::should_use_mtp`) — the Metal twin of Vulkan's `wants_mtp`, one
-        // decision so the two can't drift (Metal previously ignored the parked path SILENTLY while
-        // Vulkan warned; the shared gate warns for both).
-        if !crate::mtp::should_use_mtp(self.model.config(), self.model.engine_cfg()) {
-            return Ok(false);
-        }
-        self.mtp_head = Some(crate::mtp::load_mtp_head(
-            self.model.gguf(),
-            self.model.config(),
-        )?);
-        Ok(true)
     }
 
     fn ensure_session(&mut self) -> Result<()> {
@@ -68,7 +44,7 @@ impl MetalSeamChat {
 }
 
 #[cfg(target_os = "macos")]
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl ChatModel for MetalSeamChat {
     fn render_model(&self) -> &SeamModel {
         &self.model
@@ -101,20 +77,38 @@ impl ChatModel for MetalSeamChat {
         // Metal trunk + head, instead of the plain session decode. The committed stream is the
         // target's greedy stream (the same invariant Vulkan MTP holds), so the two are
         // token-identical — pinned by the greedy-equivalence check in the CLI validation.
-        if self.wants_mtp()? {
-            let head = self.mtp_head.as_ref().expect("wants_mtp loaded it");
-            return crate::mtp::generate_mtp_spec_metal(&self.model, head, prompt, max_new, |p| {
-                on_piece(p)
-            });
+        if !crate::sampling::adjusts_logits(req) && self.mtp.wants(&self.model)? {
+            let head = self.mtp.head().expect("the gate loaded it");
+            return crate::mtp::generate_mtp_spec_metal(
+                &self.model,
+                head,
+                prompt,
+                max_new,
+                req,
+                |p| on_piece(p),
+            );
         }
         self.ensure_session()?;
         self.model.generate_metal_session(
-            self.session.as_mut().unwrap(),
+            self.session.as_mut().expect("ensure_session opened it"),
             prompt,
             max_new,
             req,
             |p| on_piece(p),
         )
+    }
+
+    /// One row of the session is kept for the first reply token (see `reply_budget`).
+    fn max_prompt_tokens(&self) -> Option<usize> {
+        self.session.as_ref().map(|s| s.max_ctx.saturating_sub(1))
+    }
+
+    fn device_name(&self) -> Option<String> {
+        self.session.as_ref().map(|s| s.be.capabilities().name)
+    }
+
+    fn ctx_len(&self) -> Option<usize> {
+        self.session.as_ref().map(|s| s.max_ctx)
     }
 
     fn generate_constrained(
@@ -127,7 +121,7 @@ impl ChatModel for MetalSeamChat {
     ) -> Result<GenStats> {
         self.ensure_session()?;
         self.model.generate_metal_session_constrained(
-            self.session.as_mut().unwrap(),
+            self.session.as_mut().expect("ensure_session opened it"),
             prompt,
             max_new,
             Some(constraint),
@@ -151,7 +145,7 @@ pub struct SpecMetalChat {
 }
 
 #[cfg(target_os = "macos")]
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl SpecMetalChat {
     pub fn new(target: SeamModel, draft: SeamModel, k: usize) -> Self {
         Self {
@@ -172,18 +166,36 @@ impl SpecMetalChat {
             let train = self.target.config().n_ctx_train;
             let max_ctx =
                 super::cfg_ctx(self.target.engine_cfg(), train).unwrap_or_else(|| train.min(8192));
-            self.target_session = Some(self.target.metal_session(max_ctx)?);
-            self.draft_session = Some(self.draft.metal_session(max_ctx)?);
+            // Stored together: the guard above reads only one of the two.
+            let target = self.target.metal_session(max_ctx)?;
+            let draft = self.draft.metal_session(max_ctx)?;
+            self.target_session = Some(target);
+            self.draft_session = Some(draft);
         }
         Ok(())
     }
 }
 
 #[cfg(target_os = "macos")]
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl ChatModel for SpecMetalChat {
     fn render_model(&self) -> &SeamModel {
         &self.target
+    }
+
+    /// The draft/verify loop has no grammar path.
+    fn supports_constraint(&self) -> bool {
+        false
+    }
+
+    fn device_name(&self) -> Option<String> {
+        self.target_session
+            .as_ref()
+            .map(|s| s.be.capabilities().name)
+    }
+
+    fn ctx_len(&self) -> Option<usize> {
+        self.target_session.as_ref().map(|s| s.max_ctx)
     }
 
     fn warmup(&mut self) -> Result<()> {
@@ -202,13 +214,32 @@ impl ChatModel for SpecMetalChat {
         &mut self,
         prompt: &str,
         max_new: usize,
-        _req: Option<&crate::sampling::RequestCtx>,
+        req: Option<&crate::sampling::RequestCtx>,
         on_piece: &mut dyn FnMut(&str),
     ) -> Result<GenStats> {
+        // `generate_metal_spec` decodes greedily on the process sampler (reading only the cancel
+        // latch and tail-flush flag from `req`), so a request's logit bias, min-p, logprobs or
+        // penalties would be ignored.
+        if let Some(r) = req {
+            r.sampling().refuse_seam_only_fields("Metal speculative")?;
+            // Its slots are picked without a tenant, so a partitioned prefix cache would not be
+            // one here: refuse rather than serve it from the shared cache.
+            if r.tenant().is_some() {
+                anyhow::bail!(
+                    "serve.prefix_cache_per_key is not supported by Metal speculative decoding"
+                );
+            }
+        }
         self.ensure_sessions()?;
         // Split borrows: sessions come out of the options for the call.
-        let mut ts = self.target_session.take().unwrap();
-        let mut ds = self.draft_session.take().unwrap();
+        let mut ts = self
+            .target_session
+            .take()
+            .expect("ensure_sessions opened it");
+        let mut ds = self
+            .draft_session
+            .take()
+            .expect("ensure_sessions opened it");
         let r = self.target.generate_metal_spec(
             &mut ts,
             &self.draft,
@@ -216,6 +247,7 @@ impl ChatModel for SpecMetalChat {
             prompt,
             max_new,
             self.k,
+            req,
             |p| on_piece(p),
         );
         self.target_session = Some(ts);

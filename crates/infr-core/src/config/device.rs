@@ -1,0 +1,105 @@
+//! Which devices run the model, and the grammar of the specs that name them.
+
+#[cfg(doc)]
+use super::KvCfg;
+use super::partial::cfg_struct;
+use crate::SizeSpec;
+
+cfg_struct! {
+    /// Device selection and batch shape (`INFR_DEV`, `INFR_CTX`, `INFR_UBATCH`, threads).
+    DeviceCfg / PartialDeviceCfg {
+        /// `INFR_DEV`: the raw device spec. TWO parsers consume it and they are NOT shared —
+        /// `infr-cli`'s `parse_dev_spec` (→ a `Backend`) and `infr-vulkan`'s
+        /// `resolve_infr_dev_index` (→ a physical-device index). The config carries the STRING.
+        dev: Option<String> = None,
+        /// `INFR_CTX`: context length (the shared size grammar).
+        ctx: Option<SizeSpec> = None,
+        /// `INFR_UBATCH`: prefill micro-batch rows. `None` = no usable value; the fallback,
+        /// which is smaller on an integrated GPU, is chosen where the value is read.
+        ubatch: Option<usize> = None,
+        /// Was `INFR_UBATCH` / `--ubatch` supplied AT ALL, usable or not? A SEPARATE flag
+        /// rather than `ubatch.is_some()`, like [`KvCfg::type_k_specified`], because the two
+        /// consumers disagree about an unusable value: `INFR_UBATCH=0` (a malformed number is
+        /// an error in the env layer) yields NO chunk height (the value is taken only above
+        /// zero) yet still counts as "the user pinned a height", which the seam's dense
+        /// placement sweeps read (`user_pinned_ubatch` in `infr-llama`) to skip themselves.
+        /// With one `Option` for both, `-u 0` would silently re-enable the sweeps.
+        ubatch_specified: bool = false,
+        /// `INFR_UBATCH_PARALLEL`: prefill chunk for a sequence sharing the GPU (`serve -np N`).
+        ubatch_parallel: usize = 256,
+        /// `INFR_SUBMIT_DISPATCHES`: submit-splitter cap (`0` = never split). `None` = the
+        /// measured `initial_submit_dispatch_cap(integrated, slow)` default.
+        submit_dispatches: Option<usize> = None,
+        /// `INFR_GPU_WAIT_TIMEOUT_MS`: how long one host wait on GPU work may take before the
+        /// backend gives up, reports the submit it was waiting on and refuses further work
+        /// (`0` = wait forever, for debugging). `None` = the backend's default; the Vulkan backend
+        /// refuses any other value under its minimum at creation.
+        gpu_wait_timeout_ms: Option<u64> = None,
+        /// Worker threads. Sourced from the CLI's `-t` or the config file; configures rayon's
+        /// global thread pool directly. Not an `INFR_*` knob.
+        threads: Option<usize> = None,
+    }
+}
+
+cfg_struct! {
+    /// Multi-GPU splits and their host/P2P transport. There are no per-device configs: every
+    /// backend in a multi-GPU process gets the SAME `Arc<Config>`.
+    MultiCfg / PartialMultiCfg {
+        /// `INFR_PIPELINE`: layer-split device list, minimum 2 devices.
+        pipeline: Option<Vec<usize>> = None,
+        /// `INFR_TENSOR_PARALLEL`: minimum 2 devices.
+        tensor_parallel: Option<Vec<usize>> = None,
+        /// `INFR_EXPERT_PARALLEL`: minimum **1** device, unlike the splits above.
+        expert_parallel: Option<Vec<usize>> = None,
+        /// `INFR_PIPELINE_P2P`: move data GPU to GPU rather than through host RAM.
+        pipeline_p2p: bool = true,
+        /// `INFR_TP_P2P`.
+        tp_p2p: bool = true,
+        /// `INFR_EP_P2P`.
+        ep_p2p: bool = true,
+    }
+}
+
+/// Parse a multi-GPU device spec (`Vulkan0,Vulkan1,…`; a bare index `N` is also accepted) into
+/// physical device indices, requiring at least `min` of them.
+///
+/// **The one copy of this grammar**: the env layer, the TOML file and `--set` all come here.
+///
+/// `min` is the fewest devices the caller accepts. It differs per setting, since expert
+/// parallelism works on one device and a split needs more. `0` skips the check, which is what
+/// the `--set`/TOML value grammar wants: a count bound is policy and belongs to the consumer,
+/// while the env layer applies it so that too few devices is a loud error.
+///
+/// Empty and whitespace-only segments are skipped (`" 0 , 1 ,2, "` is three devices). The error
+/// text names no key: the caller prefixes it with the `INFR_*` variable or the dotted path the
+/// spec came from.
+pub fn parse_device_spec(spec: &str, min: usize) -> Result<Vec<usize>, String> {
+    let devs: Vec<usize> = spec
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|part| {
+            part.strip_prefix("Vulkan")
+                .unwrap_or(part)
+                .parse::<usize>()
+                .map_err(|_| format!("'{part}' is not VulkanN or a device index"))
+        })
+        .collect::<Result<_, _>>()?;
+    if devs.len() < min {
+        return Err(format!(
+            "needs >={min} device(s) for a real split (got '{spec}'); unset it to run single-device"
+        ));
+    }
+    Ok(devs)
+}
+
+/// The part of a raw `device.dev` spec (`INFR_DEV`, `--dev`) that names a Vulkan device: the spec
+/// trimmed, or `None` when it is unset, empty, or names another backend (`metal` or `cpu`, in any
+/// case). What is left is a Vulkan index to `infr-vulkan`'s resolver (`VulkanN` or a bare `N`; an
+/// unparseable one is its hard error). That resolver and the test kit's "a Vulkan device was
+/// named" check (`infr_testkit::gpu_or_skip`) both decide through this, so they cannot disagree.
+pub fn vulkan_dev_spec(spec: Option<&str>) -> Option<&str> {
+    let s = spec?.trim();
+    let other_backend = s.eq_ignore_ascii_case("metal") || s.eq_ignore_ascii_case("cpu");
+    (!s.is_empty() && !other_backend).then_some(s)
+}

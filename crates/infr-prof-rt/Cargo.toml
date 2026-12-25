@@ -1,9 +1,15 @@
 [package]
 name = "infr-prof-rt"
-description = "Runtime for INFR_PROFILE build-time instrumentation (thread-local span accounting + exit report)"
+description = "Runtime for `profile` feature build-time instrumentation (thread-local span accounting + exit report)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+authors.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]

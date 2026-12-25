@@ -51,7 +51,9 @@ fn main() -> infr_core::Result<()> {
     let t_gpu = Instant::now();
     let c_gpu = backend.matmul_f32(&a, &b, m, k, n)?;
     let gpu_ms = t_gpu.elapsed().as_millis();
-    println!("GPU matmul {m}×{k}×{n} in {gpu_ms}ms (includes pipeline create + upload + dispatch + download)");
+    println!(
+        "GPU matmul {m}×{k}×{n} in {gpu_ms}ms (includes pipeline create + upload + dispatch + download)"
+    );
 
     // ── validate ──────────────────────────────────────────────────────────────
     assert_eq!(c_gpu.len(), m * n, "output length mismatch");
@@ -60,8 +62,11 @@ fn main() -> infr_core::Result<()> {
         .iter()
         .zip(c_ref.iter())
         .map(|(g, r)| (*g - r).abs())
-        .fold(0.0f32, f32::max);
-    let max_ref = c_ref.iter().map(|r| r.abs()).fold(0.0f32, f32::max);
+        .fold(0.0f32, infr_testkit::nan_max);
+    let max_ref = c_ref
+        .iter()
+        .map(|r| r.abs())
+        .fold(0.0f32, infr_testkit::nan_max);
     let max_rel_err = if max_ref > 1e-9 {
         max_abs_err / max_ref
     } else {

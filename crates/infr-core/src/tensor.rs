@@ -35,6 +35,10 @@ pub enum DType {
     // ternary quants
     Tq1_0,
     Tq2_0,
+    /// Prism ML's `TQ1_0` at group size 128 (ggml type id 143, not in upstream llama.cpp): the same
+    /// base-3 trit packing as [`DType::Tq1_0`] on 128-element blocks, 28 B = 24 B of 5-trit bytes,
+    /// 2 B of 4-trit bytes and the f16 `d` at the tail (1.75 bpw).
+    Ptq1_0,
     /// BitNet i2_s (microsoft/BitNet, ggml type 36): ternary {-1,0,+1} weights packed 2 bits per
     /// element (4/byte) with ONE per-TENSOR f32 scale stored after the packed codes (NOT a per-block
     /// scale). Element `e` (natural row-major order) lives in byte `(e/128)*32 + (e%128)%32`, bit
@@ -45,6 +49,26 @@ pub enum DType {
     /// Bonsai ternary (llama.cpp GGML_TYPE_Q2_0 = 42): 64-elem blocks, 18 B = f16 d + 16 B of
     /// 2-bit codes (2.25 bpw); w = (q - 1) · d, q ∈ {0,1,2,3} → {-d, 0, +d, +2d}.
     Q2_0,
+    /// Prism ML's `Q2_0` at group size 128 (ggml type id 142, not in upstream llama.cpp): the same
+    /// 2-bit codec as [`DType::Q2_0`] on 128-element blocks, 34 B = f16 d + 32 B of codes
+    /// (2.125 bpw).
+    Pq2_0,
+    /// 1-bit sign quant (ggml type 41, upstream llama.cpp and Prism ML's Bonsai): 128-element
+    /// blocks, 18 B = f16 d + 16 B of sign bits (1.125 bpw); w = bit ? +d : −d, bit `j` of the
+    /// block at `qs[j / 8] >> (j % 8)`.
+    Q1_0,
+    /// Prism ML's `Q1_0` at group size 64 (ggml type id 144, not in upstream llama.cpp): the same
+    /// sign codec as [`DType::Q1_0`] on 64-element blocks, 10 B = f16 d + 8 B of sign bits
+    /// (1.25 bpw), for rows that are whole 64-blocks but not 128-blocks.
+    Pq1_0,
+    /// ExLlamaV3's EXL3 trellis codes (safetensors `.trellis`, int16): a whole weight matrix as a
+    /// `[in / 16, out / 16, 16 * K]` grid of 16x16 tiles, `K` bits per weight, in a rotated basis.
+    /// It is NOT a per-row block format: a tile is not a row segment, and the weight also needs its
+    /// `suh` / `svh` scale vectors and the Hadamard rotations (`infr_gguf::Exl3Weight` names them).
+    /// So it has no block geometry ([`crate::decode_spec::block_layout`] is `(0, 0)`), no per-row
+    /// dequant and no GPU kernel yet: the CPU backend runs it from a whole-matrix host dequant at
+    /// load, and every other path that would run or dequantize it refuses by name.
+    Exl3,
     // fp4 quants
     Mxfp4,
     Nvfp4,
@@ -56,36 +80,82 @@ pub enum DType {
     Turbo4,
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+/// The dtypes with the full dense native-block pipeline: a decode GEMV AND a prefill GEMM that
+/// dequantize in-shader, so the weight is uploaded as raw GGUF block bytes. Every quant format
+/// (affine k-quants, legacy round, codebook i-quants, fp4, ternary, grid i-quants) plus bf16;
+/// F16/F32 are not here and stay on the plain float path. The single source behind
+/// [`native_dense_supported`] and the iteration set of the Vulkan MoE-floor drift guard.
+///
+/// It lives here, not in `infr-vulkan`, because the CPU reference reads it (the fusion decision
+/// of the runner) and the tolerance gate's reference-cache fingerprint hashes this crate but not
+/// the GPU backends.
+pub const NATIVE_DENSE_DTYPES: &[DType] = {
+    use DType::*;
+    &[
+        Bf16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2K, Q3K, Q4K, Q5K, Q6K, Iq4Nl, Iq4Xs, Mxfp4, Nvfp4,
+        Tq1_0, Tq2_0, Ptq1_0, Q2_0, Pq2_0, Q1_0, Pq1_0, Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S, Iq1S,
+        Iq1M,
+    ]
+};
+
+/// True if `dtype` is in [`NATIVE_DENSE_DTYPES`].
+pub fn native_dense_supported(dtype: DType) -> bool {
+    NATIVE_DENSE_DTYPES.contains(&dtype)
+}
+
+/// The token-embedding table formats `Op::EmbedGather` is built for. The runner gates its
+/// token-ids input path on [`embed_gather_supported`]; a backend that reports
+/// `Capabilities::embed_gather` and gets a table outside this set keeps the host embed, which
+/// dequantizes the whole table with the same `dequant_block` the CPU backend's `Op::EmbedGather`
+/// applies per row. Like [`NATIVE_DENSE_DTYPES`] it is here because the CPU reference reads it;
+/// `infr-vulkan` holds the SPIR-V for exactly this set (a test there keeps them equal).
+pub const EMBED_GATHER_DTYPES: &[DType] = {
+    use DType::*;
+    &[
+        Q8_0, Bf16, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q2K, Q3K, Q4K, Q5K, Q6K, Iq4Nl, Iq4Xs, Q2_0,
+        Pq2_0, Ptq1_0, Q1_0, Pq1_0,
+    ]
+};
+
+/// True if `dtype` is in [`EMBED_GATHER_DTYPES`].
+pub fn embed_gather_supported(dtype: DType) -> bool {
+    EMBED_GATHER_DTYPES.contains(&dtype)
+}
+
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl DType {
     /// True for block-quantized weight types.
     pub fn is_quant(self) -> bool {
         matches!(
             self,
-            DType::Q4_0
-                | DType::Q4_1
-                | DType::Q5_0
-                | DType::Q5_1
-                | DType::Q8_0
-                | DType::Q2K
-                | DType::Q3K
-                | DType::Q4K
-                | DType::Q5K
-                | DType::Q6K
-                | DType::Iq1S
-                | DType::Iq1M
-                | DType::Iq2Xxs
-                | DType::Iq2Xs
-                | DType::Iq2S
-                | DType::Iq3Xxs
-                | DType::Iq3S
-                | DType::Iq4Nl
-                | DType::Iq4Xs
-                | DType::Tq1_0
-                | DType::Tq2_0
-                | DType::Q2_0
-                | DType::Mxfp4
-                | DType::Nvfp4
+            Self::Q4_0
+                | Self::Q4_1
+                | Self::Q5_0
+                | Self::Q5_1
+                | Self::Q8_0
+                | Self::Q2K
+                | Self::Q3K
+                | Self::Q4K
+                | Self::Q5K
+                | Self::Q6K
+                | Self::Iq1S
+                | Self::Iq1M
+                | Self::Iq2Xxs
+                | Self::Iq2Xs
+                | Self::Iq2S
+                | Self::Iq3Xxs
+                | Self::Iq3S
+                | Self::Iq4Nl
+                | Self::Iq4Xs
+                | Self::Tq1_0
+                | Self::Tq2_0
+                | Self::Ptq1_0
+                | Self::Q2_0
+                | Self::Pq2_0
+                | Self::Q1_0
+                | Self::Pq1_0
+                | Self::Mxfp4
+                | Self::Nvfp4
         )
     }
 
@@ -95,7 +165,7 @@ impl DType {
     pub fn is_kquant(self) -> bool {
         matches!(
             self,
-            DType::Q2K | DType::Q3K | DType::Q4K | DType::Q5K | DType::Q6K
+            Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K
         )
     }
 
@@ -104,7 +174,7 @@ impl DType {
     pub fn is_legacy_round(self) -> bool {
         matches!(
             self,
-            DType::Q4_0 | DType::Q4_1 | DType::Q5_0 | DType::Q5_1 | DType::Q8_0
+            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0
         )
     }
 
@@ -112,15 +182,15 @@ impl DType {
     pub fn is_iquant(self) -> bool {
         matches!(
             self,
-            DType::Iq1S
-                | DType::Iq1M
-                | DType::Iq2Xxs
-                | DType::Iq2Xs
-                | DType::Iq2S
-                | DType::Iq3Xxs
-                | DType::Iq3S
-                | DType::Iq4Nl
-                | DType::Iq4Xs
+            Self::Iq1S
+                | Self::Iq1M
+                | Self::Iq2Xxs
+                | Self::Iq2Xs
+                | Self::Iq2S
+                | Self::Iq3Xxs
+                | Self::Iq3S
+                | Self::Iq4Nl
+                | Self::Iq4Xs
         )
     }
 
@@ -128,126 +198,20 @@ impl DType {
     /// (those are sized by block, computed by the loader from the GGUF layout).
     pub fn dense_bytes(self, n: usize) -> Option<usize> {
         let sz = match self {
-            DType::F32 | DType::I32 | DType::U32 => 4,
-            DType::F16 | DType::Bf16 => 2,
+            Self::F32 | Self::I32 | Self::U32 => 4,
+            Self::F16 | Self::Bf16 => 2,
             _ => return None,
         };
         Some(n * sz)
     }
 }
 
-/// SINGLE SOURCE OF TRUTH for the batched-MoE dp4a "mmq" expert-GEMM family's dtype coverage.
-/// Two independent gates MUST accept exactly this set — Vulkan's `infr_vulkan::adapter`'s
-/// `mmq_ok` (batched resident-bank prefill) and `infr_llama`'s `seam::runner::moe_mmq_ok`
-/// (decides whether the seam even BUILDS a batched `Op::MoeFfn` graph node) — because a mismatch
-/// either silently falls back to the slow per-token path (adapter stricter) or compiles a graph
-/// the adapter then rejects at record time (runner stricter). Both gates derive from this list
-/// instead of re-enumerating it so a format added here PROPAGATES automatically instead of
-/// silently drifting; `moe_mmq_drift_test` in this module still checks the two crates' actual
-/// gate closures against it (a `DType` isn't `Hash`-derivable across crate boundaries in a way
-/// that lets the gates literally `use` this const in a `matches!`, so the arms are still
-/// hand-written per format — this list is what a reviewer/test diffs them against, and the
-/// recorder's per-format kernel-name match arms `unreachable!()` at runtime if a format is listed
-/// here without its kernel wired, which is the compile-adjacent failure mode for that side).
-///
-/// DELIBERATE EXCLUSIONS (these fall back to the looped id-GEMV expert path for prefill —
-/// correct, just slower; this doc is the SSOT for why each stays out):
-///   * `Tq1_0`/`Tq2_0` (ternary): the values ARE tiny signed ints, but TQ1_0's per-element
-///     base-3 digit extraction (a pow3-multiply + funnel per element, three different packing
-///     regions per 256-block) has no natural word-parallel nibble→int8 staging — the dp4a
-///     staging loop would degenerate into the same scalar decode the idm fallback already does;
-///     TQ2_0 would map, but no shipped MoE GGUF quantizes expert banks ternary, so neither earns
-///     a kernel until one does.
-///   * `Iq1S`/`Iq1M`/`Iq2Xxs`/`Iq2Xs`/`Iq3Xxs` (remaining grid i-quants): NOT ALU-impossible —
-///     the original "grid gather + sign staging is ALU-bound" rationale was DISPROVEN by the
-///     shared-memory grid-LUT staging fix (grid_init(); see build.rs::gen_grids) and the shipped
-///     `Iq2S`/`Iq3S` mmq kernels (one shared gather serves four staged int8 bytes, reused BM
-///     times by the dp4a loop — same ~20% staging overhead Q3_K carries, near-Q3_K throughput
-///     measured). These five stay out only because no audited MoE GGUF quantizes expert banks
-///     with them (unsloth UD mixes use IQ2_S/IQ3_S/IQ4_XS + K-quants); each maps to the same
-///     recipe (IQ2_XS/IQ2_XXS ≙ IQ2_S with KSIGNS-packed signs at BLK=16; IQ3_XXS ≙ IQ3_S with
-///     KSIGNS at BLK=32; IQ1_S/IQ1_M add the ±0.125 delta as a per-sub-block `sact`-style
-///     correction since Σ±delta·x needs the activation sum). They keep the idm fallback until a
-///     real model ships them.
-///   * `Bf16`/`F16`/`F32` (float weights): not dp4a material at all — no integer codes to feed
-///     the packed int8 dot; they ride the float GEMM/GEMV routes.
-pub const MOE_MMQ_DTYPES: &[DType] = &[
-    DType::Q4_0,
-    DType::Q4_1,
-    DType::Q5_0,
-    DType::Q5_1,
-    DType::Q8_0,
-    DType::Q2K,
-    DType::Q3K,
-    DType::Q4K,
-    DType::Q5K,
-    DType::Q6K,
-    DType::Iq4Nl,
-    DType::Iq4Xs,
-    DType::Iq2S,
-    DType::Iq3S,
-    DType::Mxfp4,
-    DType::Nvfp4,
-    // Q2_0 (Bonsai ternary): symmetric small-int — codes-1 = {-1,0,+1,+2} feed dp4a directly
-    // (IQ4_NL's treatment minus the codebook); one f16 d per 64-elem block spanning two 32-elem
-    // activation quant blocks. No shipped MoE GGUF uses it for expert banks yet, but the dense
-    // nc_mmq tier derives from this list too, so the dense build earns the full family.
-    DType::Q2_0,
-];
-
-/// True for dtypes the batched-MoE dp4a mmq expert-GEMM family covers (gate/up/down each
-/// independently — see [`MOE_MMQ_DTYPES`]'s doc for why this is the single source of truth).
-pub fn moe_mmq_ok(dt: DType) -> bool {
-    MOE_MMQ_DTYPES.contains(&dt)
-}
-
-/// Subset of [`MOE_MMQ_DTYPES`] that is min-carrying AND needs the activation's `sact` (Σx)
-/// term to reconstruct the min: Q4_K/Q5_K (K-quant 6-bit min), Q5_1/Q4_1 (legacy min, PLUS
-/// convention). Q2_K is ALSO min-carrying but is deliberately excluded — its 16-elem sub-block is
-/// HALF the activation's 32-elem `sact` granularity, so it self-computes its own narrower Σx
-/// in-shader instead (see `native_gemm_mmq_q2_k.comp`'s doc); Q3_K/Q6_K/Q8_0/Q5_0/Q4_0/IQ4_NL/
-/// IQ4_XS/IQ2_S/IQ3_S/MXFP4/NVFP4 are symmetric (no min term at all — the fp4 formats share
-/// IQ4_NL's signed-codebook treatment, the grid formats' sign-flipped codes are already signed).
-pub const MOE_MMQ_SACT_DTYPES: &[DType] = &[DType::Q4K, DType::Q5K, DType::Q5_1, DType::Q4_1];
-
-/// True for [`MOE_MMQ_DTYPES`] members whose mmq kernel reads the activation's `sact` buffer.
-pub fn moe_mmq_needs_sact(dt: DType) -> bool {
-    MOE_MMQ_SACT_DTYPES.contains(&dt)
-}
-
-/// Subset of [`MOE_MMQ_DTYPES`] with a PAGED (`_xpg`/`_xpg32`) batched expert-GEMM build — i.e.
-/// usable in paged-expert-cache prefill, not just the resident-bank path. Mirrors
-/// `MOE_MMQ_DTYPES` IN FULL since the pager became the sole MoE offload mechanism (fused gemma-4
-/// MoE / DiffusionGemma banks ship Q4_K/Q5_0/Q5_1/Q8_0, UD quants mix Q4_K/Q5_K/Q6_K — any mmq
-/// dtype can now end up paged, and a listed-but-unpaged format would silently fall back to the
-/// far slower id-GEMV prefill segment). Kept as a separate list (not an alias) so the paged
-/// builds' existence stays independently assertable; `moe_mmq_drift_test` checks the subset
-/// relationship AND that every member has its `_xpg` kernels.
-pub const MOE_MMQ_PAGED_DTYPES: &[DType] = &[
-    DType::Q4_0,
-    DType::Q4_1,
-    DType::Q5_0,
-    DType::Q5_1,
-    DType::Q8_0,
-    DType::Q2K,
-    DType::Q3K,
-    DType::Q4K,
-    DType::Q5K,
-    DType::Q6K,
-    DType::Iq4Nl,
-    DType::Iq4Xs,
-    DType::Iq2S,
-    DType::Iq3S,
-    DType::Mxfp4,
-    DType::Nvfp4,
-    DType::Q2_0,
-];
-
-/// True for [`MOE_MMQ_DTYPES`] members with a paged (Scout-style GpuPager) batched expert-GEMM
-/// build.
-pub fn moe_paged_mmq_ok(dt: DType) -> bool {
-    MOE_MMQ_PAGED_DTYPES.contains(&dt)
-}
+mod moe;
+pub use moe::{
+    MOE_EXPERT_GEMM_TILE_N, MOE_MMQ_DTYPES, MOE_MMQ_PAGED_DTYPES, MOE_MMQ_SACT_DTYPES,
+    MOE_SMALL_M_CHUNK_MAX_ROWS, moe_expert_gemm_widths_ok, moe_mmq_needs_sact, moe_mmq_ok,
+    moe_paged_mmq_ok,
+};
 
 pub type Shape = Vec<usize>;
 
@@ -258,7 +222,7 @@ pub struct TensorDesc {
     pub dtype: DType,
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl TensorDesc {
     pub fn new(shape: impl Into<Shape>, dtype: DType) -> Self {
         Self {
@@ -275,90 +239,3 @@ impl TensorDesc {
 /// Handle to a node's output value within a single [`crate::graph::Graph`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TensorId(pub u32);
-
-#[cfg(test)]
-mod moe_mmq_drift_tests {
-    use super::*;
-
-    /// [`MOE_MMQ_SACT_DTYPES`] must be a strict subset of [`MOE_MMQ_DTYPES`] — a format can't need
-    /// `sact` without being an mmq format at all. Catches copy-paste errors when adding a format to
-    /// one list but not the other.
-    #[test]
-    fn sact_dtypes_subset_of_mmq_dtypes() {
-        for d in MOE_MMQ_SACT_DTYPES {
-            assert!(
-                MOE_MMQ_DTYPES.contains(d),
-                "{d:?} is in MOE_MMQ_SACT_DTYPES but not MOE_MMQ_DTYPES"
-            );
-        }
-    }
-
-    /// [`MOE_MMQ_PAGED_DTYPES`] must be a subset of [`MOE_MMQ_DTYPES`] — the paged batched-GEMM
-    /// build only ever needs to cover a format the resident batched path already covers.
-    #[test]
-    fn paged_dtypes_subset_of_mmq_dtypes() {
-        for d in MOE_MMQ_PAGED_DTYPES {
-            assert!(
-                MOE_MMQ_DTYPES.contains(d),
-                "{d:?} is in MOE_MMQ_PAGED_DTYPES but not MOE_MMQ_DTYPES"
-            );
-        }
-    }
-
-    /// [`MOE_MMQ_PAGED_DTYPES`] "mirrors `MOE_MMQ_DTYPES` IN FULL" (see its doc: the pager is the
-    /// SOLE MoE offload mechanism, so any mmq dtype can end up paged). A subset check alone lets a
-    /// dtype added to `MOE_MMQ_DTYPES` but NOT the paged list stay green while silently regressing
-    /// that dtype's paged prefill to the slow id-GEMV path. Assert SET EQUALITY so that drift fails
-    /// the build: every `MOE_MMQ_DTYPES` member must also have a paged (`_xpg`) build listed. If a
-    /// future format is deliberately unpaged, remove it here with an explicit exclusion set rather
-    /// than leaving the gap silent.
-    #[test]
-    fn paged_dtypes_equal_mmq_dtypes() {
-        for d in MOE_MMQ_DTYPES {
-            assert!(
-                MOE_MMQ_PAGED_DTYPES.contains(d),
-                "{d:?} is in MOE_MMQ_DTYPES but has no paged (_xpg) build in MOE_MMQ_PAGED_DTYPES \
-                 — its paged prefill would silently fall back to the slow id-GEMV path"
-            );
-        }
-        // Symmetric with `paged_dtypes_subset_of_mmq_dtypes`: the two directions together pin the
-        // lists to EXACTLY the same set (also catches a size drift if a dupe ever slipped a guard).
-        assert_eq!(
-            MOE_MMQ_PAGED_DTYPES.len(),
-            MOE_MMQ_DTYPES.len(),
-            "MOE_MMQ_PAGED_DTYPES and MOE_MMQ_DTYPES must be the same set"
-        );
-    }
-
-    /// No duplicate entries in any of the three lists — a dupe wouldn't break `contains`-based
-    /// lookups but would signal a copy-paste mistake at the point a format was added.
-    #[test]
-    fn no_duplicate_entries() {
-        for list in [MOE_MMQ_DTYPES, MOE_MMQ_SACT_DTYPES, MOE_MMQ_PAGED_DTYPES] {
-            for (i, a) in list.iter().enumerate() {
-                for b in &list[i + 1..] {
-                    assert_ne!(a, b, "duplicate {a:?} in an MOE_MMQ_* list");
-                }
-            }
-        }
-    }
-
-    /// The helper predicates must agree with their backing lists (guards against the fn body and
-    /// the const list drifting apart if either is hand-edited later).
-    #[test]
-    fn predicates_match_lists() {
-        for &d in MOE_MMQ_DTYPES {
-            assert!(moe_mmq_ok(d));
-        }
-        for &d in MOE_MMQ_SACT_DTYPES {
-            assert!(moe_mmq_needs_sact(d));
-        }
-        for &d in MOE_MMQ_PAGED_DTYPES {
-            assert!(moe_paged_mmq_ok(d));
-        }
-        // A format NOT in MOE_MMQ_DTYPES must read as uncovered everywhere.
-        assert!(!moe_mmq_ok(DType::Iq2Xxs));
-        assert!(!moe_mmq_needs_sact(DType::Iq2Xxs));
-        assert!(!moe_paged_mmq_ok(DType::Iq2Xxs));
-    }
-}

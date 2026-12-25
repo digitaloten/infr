@@ -1,8 +1,9 @@
 #version 460
 // fp8 (E4M3) cooperative-matrix (WMMA) prefill GEMM for Q8_0 weights — gated opt-in behind
-// INFR_F8_COOPMAT=1 + caps.f8_coopmat (see adapter.rs `f8cm_ok`). RDNA4 (Navi 44 / RX 9060 XT)
-// natively enumerates E4M3×E4M3 -> FLOAT32 cooperative-matrix configs at 16x16x16 (component raw
-// E4M3=1000491002, see lib.rs `CT_E4M3` / `has_f8_coopmat`). This kernel targets that config.
+// gemm_f8cm.enabled=true + caps.f8_coopmat (see the adapter's `f8cm_ok`). RDNA4 (Navi 44 / RX 9060
+// XT) natively enumerates E4M3×E4M3 -> FLOAT32 cooperative-matrix configs at 16x16x16 (component
+// raw E4M3=1000491002, see caps/coopmat.rs `CT_E4M3`, init/coopmat.rs `coopmat_f8`). This kernel
+// targets that config.
 //
 // LARGE WARPTILE (this revision): structurally the SAME 256-thread/8-warp warptile as the tuned
 // f16 GEMM (`native_gemm_warp.comp`) — BM=64 × BN=256, warp WM=32×WN=64, register-blocked
@@ -26,7 +27,7 @@
 // on any activation whose magnitude exceeds 448. The fix (unchanged from the naive kernel):
 // activations are pre-scaled into E4M3's range by a separate pass, `quant_f8_row.comp` (one
 // workgroup per row, whole-row amax -> `scale = amax/448`), BEFORE this kernel runs — see
-// `quant_f8_row` in recorder.rs / the `f8cm_ok` dispatch in adapter.rs, which calls it ahead of
+// the recorder's `quant_f8_row` / the `f8cm_ok` dispatch in the adapter, which calls it ahead of
 // this kernel. This kernel reads the pre-scaled `floate4m3_t` activations directly (binding 0,
 // `qa[]`) and stages them into `As` with NO numeric conversion (mirrors `native_gemm_warp`'s
 // A_GLOBAL idea of reading pre-converted activations verbatim, just still through an LDS stage
@@ -46,8 +47,8 @@
 // allocates/writes exactly `m` rows (its dispatch is `m` workgroups, one per real row, reading a
 // same-sized `m`-row source), so padding it would mean dispatching `mpad` workgroups and either
 // reading past the source activation buffer for the pad rows or adding a separate zero-fill pass.
-// That's a real change to `quant_f8_row` + its adapter.rs call site, not a shader-only tweak, and
-// this task is compile-check-only (no RDNA4 to validate the correctness of a new padding scheme
+// That's a real change to `quant_f8_row` + its call site in the adapter, not a shader-only tweak,
+// and this task is compile-check-only (no RDNA4 to validate the correctness of a new padding scheme
 // against) — so the As LDS stage is kept (same bounds-guarded copy the naive kernel already used),
 // and only the tiling/epilogue changed. Left as a follow-on once RDNA4 confirms this revision is
 // correct. SPLIT-K (narrow-n deep-k occupancy) and the BM128/BM32 row-tile variants are likewise
@@ -65,9 +66,9 @@
 // subgroup reads back its share of that KNOWN layout and writes `c` scaled by that element's row's
 // `srow[]` — same store-then-scale epilogue shape as the naive kernel's `storeScaledTile`, just
 // called once per register-blocked accumulator tile (CMS_M*CMS_N times) instead of 4 fixed calls.
-// BM=64 matches the `mpad = ceil(m/64)*64` padding convention every GEMM tier in adapter.rs already
-// allocates for `c`; the epilogue's `if (gr < pc.m)` guard means padding rows are simply skipped
-// (not written), so `c`'s padded rows stay whatever the allocator initialized them to.
+// BM=64 matches the `mpad = ceil(m/64)*64` padding convention every GEMM tier in the adapter
+// already allocates for `c`; the epilogue's `if (gr < pc.m)` guard means padding rows are simply
+// skipped (not written), so `c`'s padded rows stay whatever the allocator initialized them to.
 //
 // Q8_0 weight elements are dequantized to f32 during shared staging via `dqblk()`
 // (native_decode.glsl, FMT_Q8_0 — decode-once-per-32-block, reused across the BM=64 row tile) and
@@ -84,20 +85,24 @@
 // (set at pipeline-creation time, `kernel_sg`). Weight format: Q8_0 only (raw signed int8 +
 // per-32-block f16 scale, native_decode.glsl FMT_Q8_0).
 //
-// -DPREPACK (measurement variant, see recorder.rs `matmul_f8cm_q8_0_prepacked` / adapter.rs
-// `f8cm_ok`'s INFR_F8_PREPACK arm): binding 1 becomes a PRE-PACKED E4M3 weight buffer
-// (`repack_q8_to_f8.comp` bakes the Q8_0 block scale in ONCE ahead of this dispatch), and the Bs
-// staging below reads it DIRECTLY — no dqblk, no per-dispatch Q8_0 decode. Everything else
+// -DPREPACK (measurement variant, see the recorder's `matmul_f8cm_q8_0_prepacked` / the
+// INFR_F8_PREPACK arm of the adapter's `f8cm_ok`): binding 1 becomes a PRE-PACKED E4M3 weight
+// buffer (`repack_q8_to_f8.comp` bakes the Q8_0 block scale in ONCE ahead of this dispatch), and
+// the Bs staging below reads it DIRECTLY — no dqblk, no per-dispatch Q8_0 decode. Everything else
 // (activations, srow epilogue, warptile, NARROW_N) is UNCHANGED. This tests whether removing the
-// in-shader dequant (the SAME cost f16 pays, which the base variant above still pays) lets fp8's
-// 2x WMMA rate actually win, instead of the dequant-ALU bottleneck the base variant measured
-// (0.73x f16 on RDNA4).
+// in-shader dequant (the SAME cost f16 pays, which the base variant above still pays) lets fp8's 2x
+// WMMA rate actually win, instead of the dequant-ALU bottleneck the base variant measured (0.73x
+// f16 on RDNA4).
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_float_e4m3 : require
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef USE_CM2
+#extension GL_NV_cooperative_matrix2 : require
+#endif
+#include "wave64.glsl"
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -147,14 +152,50 @@ shared float tile16[WARPS_M * WARPS_N * 256u];
 #include "native_decode.glsl"
 #endif
 
+#ifdef USE_CM2
+// In-fragment per-element descale callback for `coopMatPerElementNV`: multiplies each element
+// `(row, col)` of the 16x16 accumulator tile by its row's activation descale `srow[rowOff + row]`,
+// avoiding the shared-memory `tile16` round-trip on full interior tiles.
+float descaleElem(const in uint row, const in uint col, const in float val, const in uint rowOff) {
+    return val * srow[rowOff + row];
+}
+#endif
+
 // Store one 16x16 f32 accumulator tile to `tile16` (KNOWN RowMajor layout: element (r,c) at
 // tile16[tbase + r*16+c]), then scale-and-write it into `c` at (rowOff+r, colOff+c), guarded by
-// pc.m (padding rows are skipped, not written). `barrier()` calls are workgroup-uniform (every
-// invocation in every subgroup reaches them the same number of times, since every warp's
-// register-blocked epilogue loop runs CMS_M*CMS_N times), so this is safe to call from all
-// WARPS_M*WARPS_N subgroups even though each subgroup only touches its own `tile16` slice.
+// pc.m (padding rows are skipped, not written). Under `-DUSE_CM2`, full interior tiles
+// (`rowOff + 16 <= pc.m && colOff + 16 <= pc.n`) descale in-register via `coopMatPerElementNV`
+// and store directly to `c[]` with `coopMatStore`, falling back to `tile16` with subgroup-local
+// synchronization (`subgroupMemoryBarrierShared` + `subgroupBarrier`) only for partial tail tiles
+// so other subgroups taking the fast path cannot deadlock a workgroup `barrier()`.
 void storeScaledTile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> t,
                       uint rowOff, uint colOff) {
+#ifdef USE_CM2
+    if (rowOff + 16u <= pc.m && colOff + 16u <= pc.n) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> scaled;
+        coopMatPerElementNV(scaled, t, descaleElem, rowOff);
+        coopMatStore(scaled, c, rowOff * pc.n + colOff, pc.n, gl_CooperativeMatrixLayoutRowMajor);
+        return;
+    }
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint tbase = sg * 256u;
+    coopMatStore(t, tile16, tbase, 16, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint e = 0u; e < 8u; e++) {
+        uint idx = lane + e * 32u;
+        uint r = idx / 16u;
+        uint col = idx % 16u;
+        uint gr = rowOff + r;
+        uint gc = colOff + col;
+        if (gr < pc.m && gc < pc.n) {
+            c[gr * pc.n + gc] = tile16[tbase + idx] * srow[gr];
+        }
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+#else
     uint sg = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
     uint tbase = sg * 256u;
@@ -171,6 +212,7 @@ void storeScaledTile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumu
         }
     }
     barrier();
+#endif
 }
 
 void main() {

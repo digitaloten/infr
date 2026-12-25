@@ -1,38 +1,48 @@
-//! [`CpuDenseChat`]: the CPU reference [`ChatModel`] for dense/MoE (`INFR_CPU=1`), also driving
-//! the reference Metal backend when constructed via [`CpuDenseChat::new_metal`].
+//! [`CpuDenseChat`]: the CPU reference [`ChatModel`] for dense/MoE (`INFR_DEV=cpu`).
 
 use super::ChatModel;
 use crate::{GenStats, SeamModel};
 use anyhow::Result;
 
-/// CPU reference backend (`INFR_CPU=1`) for dense/MoE: the agnostic compute-graph forward, no GPU.
-/// Stateless full-prefill each turn (no cross-turn KV yet), but the shared `Chat` now feeds the FULL
-/// rendered history in every turn, so multi-turn context works.
+/// CPU reference backend (`INFR_DEV=cpu`) for dense/MoE: the agnostic compute-graph forward, no
+/// GPU. Stateless full-prefill each turn (no cross-turn KV yet), but the shared `Chat` feeds the
+/// FULL rendered history in every turn, so multi-turn context works.
 pub struct CpuDenseChat {
     model: SeamModel,
-    /// Run the dense forward on the reference Metal backend instead of the CPU interpreter.
-    metal: bool,
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl CpuDenseChat {
     pub fn new(model: SeamModel) -> Self {
-        Self {
-            model,
-            metal: false,
-        }
-    }
-
-    /// Same dense model, but driven through the reference Metal backend (`INFR_METAL`).
-    pub fn new_metal(model: SeamModel) -> Self {
-        Self { model, metal: true }
+        Self { model }
     }
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl ChatModel for CpuDenseChat {
     fn render_model(&self) -> &SeamModel {
         &self.model
+    }
+
+    fn supports_logprobs(&self) -> bool {
+        true
+    }
+
+    /// As a session's: one row of the context is kept for the first reply token.
+    fn max_prompt_tokens(&self) -> Option<usize> {
+        let ctx = crate::seam::one_shot_ctx(self.model.config(), self.model.engine_cfg());
+        Some(ctx.saturating_sub(1))
+    }
+
+    fn device_name(&self) -> Option<String> {
+        Some("cpu".into())
+    }
+
+    fn ctx_len(&self) -> Option<usize> {
+        Some(crate::seam::one_shot_ctx(
+            self.model.config(),
+            self.model.engine_cfg(),
+        ))
     }
 
     fn generate(
@@ -42,31 +52,42 @@ impl ChatModel for CpuDenseChat {
         req: Option<&crate::sampling::RequestCtx>,
         on_piece: &mut dyn FnMut(&str),
     ) -> Result<GenStats> {
-        if self.metal {
-            #[cfg(target_os = "macos")]
-            return self
-                .model
-                .generate_metal(prompt, max_new, req, |p| on_piece(p));
-            #[cfg(not(target_os = "macos"))]
-            return Err(anyhow::anyhow!(
-                "the Metal backend is only available on macOS"
-            ));
-        }
         // CPU MTP (INFR_MTP=1 on a head-bearing qwen35 GGUF): the exact-f32 reference for the
         // draft-verify loop — its acceptance rate is the oracle a GPU backend's alpha is judged
         // against (a backend whose head numerics drift from its trunk shows a lower alpha here).
-        if crate::mtp::should_use_mtp(self.model.config(), self.model.engine_cfg()) {
-            let head = crate::mtp::load_mtp_head(self.model.gguf(), self.model.config())?;
+        // A fresh gate per reply: this backend resolves and loads the head every turn.
+        let mut mtp: crate::mtp::MtpGate = Default::default();
+        if !crate::sampling::adjusts_logits(req) && mtp.wants(&self.model)? {
+            let head = mtp.head().expect("the gate loaded it");
             return crate::mtp::generate_mtp_spec_cpu_timed(
                 &self.model,
-                &head,
+                head,
                 prompt,
                 max_new,
+                req,
                 |p| on_piece(p),
             )
             .map(|(stats, _)| stats);
         }
         self.model
             .generate_cpu(prompt, max_new, req, |p| on_piece(p))
+    }
+
+    fn supports_constraint(&self) -> bool {
+        true
+    }
+
+    /// The constrained span runs on the plain CPU forward, never MTP: as on Vulkan, the grammar
+    /// steps one token at a time and has nothing to verify a draft against.
+    fn generate_constrained(
+        &mut self,
+        prompt: &str,
+        max_new: usize,
+        constraint: &mut crate::grammar::Constraint,
+        req: Option<&crate::sampling::RequestCtx>,
+        on_piece: &mut dyn FnMut(&str),
+    ) -> Result<GenStats> {
+        self.model
+            .generate_cpu_constrained(prompt, max_new, Some(constraint), req, |p| on_piece(p))
     }
 }

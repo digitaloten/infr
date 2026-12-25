@@ -1,9 +1,16 @@
 [package]
 name = "infr-chat"
+description = "Chat prompt rendering and model output parsing for infr"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+authors.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 infr-core.workspace = true
@@ -11,7 +18,19 @@ infr-gguf.workspace = true
 tokenizers.workspace = true
 minijinja.workspace = true
 minijinja-contrib.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
 tracing.workspace = true
+infr-plat.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+rngr.workspace = true
+
+# These start themselves as a worker process before the test harness would run.
+[[test]]
+name = "render_worker"
+harness = false
+
+[[test]]
+name = "render_time_limit"
+harness = false

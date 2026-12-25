@@ -1,4 +1,5 @@
-//! [`ParallelSeam`] — the N-slot concurrent generation engine behind `infr serve --parallel N`.
+//! [`crate::parallel::ParallelSeam`] — the N-slot concurrent generation engine behind
+//! `infr serve --parallel N`.
 //!
 //! # What this is (and what it is not)
 //!
@@ -12,10 +13,10 @@
 //! aggregate throughput RISE with concurrency. We cannot express that today: [`infr_core::Op`]'s
 //! `Attention` binds exactly one `k_cache`/`v_cache`, one `kv_len` and one `pos` for all its query
 //! rows, so N rows cannot attend to N different KV caches in one dispatch. Getting there needs a
-//! per-row `(cache, kv_len, pos)` indirection (a block table) plumbed through ~8 recorder attention
-//! entry points and ~12 Vulkan shaders, plus the CPU/Metal backends, plus inverting this crate's
-//! monolithic `generate_dense_backend` into a per-step API. That is a real project, and it is the
-//! ONLY thing standing between this engine and the mrow-kernel throughput win.
+//! per-row `(cache, kv_len, pos)` indirection (a block table) plumbed through the recorder's
+//! attention entry points and the Vulkan shaders, plus the CPU/Metal backends, plus inverting this
+//! crate's monolithic `generate_dense_backend` into a per-step API. That is a real project, and it
+//! is the ONLY thing standing between this engine and the mrow-kernel throughput win.
 //!
 //! So: aggregate throughput here is roughly FLAT in N (each sequence still re-streams the whole
 //! weight matrix for its own decode step). What N buys is *fairness and latency* — 4 agent tool
@@ -39,8 +40,13 @@
 use crate::sampling::{RequestCtx, StepGate};
 use crate::seam::SeamKv;
 use crate::{Config, GenStats, SeamModel};
-use anyhow::{anyhow, Result};
-use std::sync::{Arc, Condvar, Mutex};
+use anyhow::{Result, anyhow};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+/// Why a poisoned slot pool stops the request: only a bug in the pool's own bookkeeping (a slot
+/// index, an invariant its `expect`s state, a KV reset) can panic under the lock, and the slots
+/// are not to be trusted after one.
+const POOL_UNPOISONED: &str = "an earlier request panicked while it held the slot pool";
 
 /// Pure continuation-slot selection (the "this conversation continuing" case of [`checkout`], and
 /// the twin of `seam::model::SlotPool::pick`'s first arm). Given `(slot_idx, prefix_score,
@@ -62,6 +68,14 @@ fn pick_continuation(
         .map(|(idx, _, _)| idx)
 }
 
+/// A slot's prefix score as the request of `tenant` may use it: the slot's cached tokens are
+/// visible only to the tenant they were written under (`None` is the one shared, untenanted cache),
+/// so another tenant's slot offers nothing to continue or to seed from. Twin of the pick in
+/// `seam::model::SlotPool`, which applies the same rule.
+pub(crate) fn visible_score(slot_tenant: Option<u32>, tenant: Option<u32>, score: usize) -> usize {
+    if slot_tenant == tenant { score } else { 0 }
+}
+
 /// One KV slot: its cache (moved OUT while a request holds it, so the generation gets the
 /// `&mut Option<SeamKv>` the runner wants without holding the pool lock), plus the bookkeeping the
 /// prefix-match/LRU policy needs.
@@ -71,6 +85,8 @@ struct Slot {
     busy: bool,
     /// LRU stamp.
     tick: u64,
+    /// The tenant whose request last wrote this slot's cached tokens; see [`visible_score`].
+    tenant: Option<u32>,
 }
 
 /// The N-slot pool. Deliberately a plain `Mutex` + `Condvar` rather than the sequential
@@ -107,6 +123,75 @@ impl Drop for SlotGuard<'_> {
     }
 }
 
+/// Two slots reserved across a prefix seed that runs with the pool unlocked (see
+/// [`seed_unlocked`]): `best`'s KV is the source, `target`'s the destination. Dropped before the
+/// seed returned — an unwind out of it — it puts both KVs back and frees both slots, or they would
+/// stay busy with their KV gone and every later checkout could wait on `freed` forever.
+struct SeedReservation<'a> {
+    pool: &'a Mutex<Pool>,
+    freed: &'a Condvar,
+    best: usize,
+    target: usize,
+    src: Option<SeamKv>,
+    dst: Option<SeamKv>,
+    done: bool,
+}
+
+impl Drop for SeedReservation<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        // The copy may have stopped partway: `dst`'s rows no longer match the tokens it claims.
+        if let Some(dst) = self.dst.as_mut() {
+            dst.reset();
+        }
+        let mut p = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        p.slots[self.best].kv = self.src.take();
+        p.slots[self.best].busy = false;
+        p.slots[self.target].kv = self.dst.take();
+        p.slots[self.target].busy = false;
+        drop(p);
+        self.freed.notify_all();
+    }
+}
+
+/// Run `seed` on slot `target`'s KV from slot `best`'s with the pool lock released, as the module
+/// doc requires around a GPU submit. Both slots are reserved (busy, KV taken out) meanwhile so no
+/// concurrent checkout selects them. Returns the re-acquired lock with `best` released and
+/// `target` still reserved, and what `seed` returned.
+fn seed_unlocked<'a>(
+    pool: &'a Mutex<Pool>,
+    freed: &'a Condvar,
+    mut p: MutexGuard<'a, Pool>,
+    best: usize,
+    target: usize,
+    seed: impl FnOnce(&mut Option<SeamKv>, &Option<SeamKv>) -> Result<()>,
+) -> (MutexGuard<'a, Pool>, Result<()>) {
+    p.slots[best].busy = true;
+    p.slots[target].busy = true;
+    let mut res = SeedReservation {
+        pool,
+        freed,
+        best,
+        target,
+        src: p.slots[best].kv.take(),
+        dst: p.slots[target].kv.take(),
+        done: false,
+    };
+    drop(p);
+    let r = seed(&mut res.dst, &res.src);
+    let mut p = pool.lock().expect(POOL_UNPOISONED);
+    p.slots[best].kv = res.src.take();
+    p.slots[best].busy = false;
+    p.slots[target].kv = res.dst.take();
+    res.done = true;
+    (p, r)
+}
+
 /// The concurrent seam engine. `Sync`: `&self` is all a request needs, so N of them run at once.
 pub struct ParallelSeam {
     model: SeamModel,
@@ -118,12 +203,16 @@ pub struct ParallelSeam {
     /// token, and single-request decode speed is a hard non-regression requirement.
     gate: Option<Arc<StepGate>>,
     max_ctx: usize,
-    /// This model's OWN placement pins (pinned prefill chunk / auto-q8 KV — see
+    /// This model's OWN placement pins (the pinned prefill chunk — see
     /// [`crate::seam::PlacementPins`]). Per-engine so a multi-model host (`infr multi` runs N of
     /// these concurrently) never leaks one model's ladder decision to another. Entered as the
     /// current [`crate::seam::PlacementScope`] around placement (construction/warmup) and every
     /// request's decode; concurrent requests on THIS engine all point at this one shared cell.
     pins: Arc<crate::seam::PlacementPins>,
+    /// The startup warning for KV the forked slots placed in system RAM, kept for the tests that
+    /// read it ([`fork_spill_note`](Self::fork_spill_note)); `None` when every fork stayed in
+    /// device memory.
+    fork_spill_note: Option<String>,
 }
 
 impl ParallelSeam {
@@ -131,7 +220,7 @@ impl ParallelSeam {
     /// also what compiles every lazily-built pipeline), then fork N-1 sibling slots off it.
     ///
     /// `want_ctx` is the `--ctx` / `INFR_CTX` spec (token count or `%` of the free-VRAM KV
-    /// capacity); `None` derives the per-slot window. See [`SeamModel::vulkan_slot_ctx`].
+    /// capacity); `None` derives the per-slot window. See `SeamModel::vulkan_slot_ctx`.
     pub fn new(
         model: SeamModel,
         n_slots: usize,
@@ -161,8 +250,12 @@ impl ParallelSeam {
         };
         // This engine's own placement pins, entered as the current scope for the whole
         // placement phase (the clamp inside `vulkan_slot_ctx` + the `init_slots` warmup, which is
-        // where the binder pins the prefill chunk / auto-q8 KV). See `PlacementPins`.
-        let pins = Arc::new(crate::seam::PlacementPins::default());
+        // where the binder pins the prefill chunk). See `PlacementPins`.
+        let pins = Arc::new(
+            crate::seam::PlacementPins::for_caps(&infr_core::backend::Backend::capabilities(&vk))
+                .with_decode_logits_of(&vk)
+                .with_act_arena(infr_core::backend::Backend::act_arena(&vk)),
+        );
         let scope = crate::seam::PlacementScope::enter(pins.clone());
         let max_ctx = model.vulkan_slot_ctx(&vk, n_slots, want_ctx)?;
         let mut engine = Self {
@@ -178,6 +271,7 @@ impl ParallelSeam {
             gate: (n_slots > 1).then(|| Arc::new(StepGate::new())),
             max_ctx,
             pins,
+            fork_spill_note: None,
         };
         engine.init_slots(n_slots)?;
         drop(scope);
@@ -220,25 +314,50 @@ impl ParallelSeam {
         // of forking off a garbage prefix.
         slot0.reset();
 
+        // Under `kv.overflow`, the forks below place past the reserve the warmup's cold init left
+        // set; refuse here, before the first, when the part of them that spills does not fit the
+        // host.
+        crate::seam::refuse_unhostable_forks(
+            &self.vk,
+            self.model.config(),
+            self.model.engine_cfg(),
+            &slot0,
+            n_slots - 1,
+        )
+        .map_err(|e| {
+            anyhow!(
+                "{e}\n  The {} slots forked off the first: lower --parallel.",
+                n_slots - 1
+            )
+        })?;
+        let spilled_before = self.vk.kv_spill_counts();
         let mut slots = Vec::with_capacity(n_slots);
         for i in 1..n_slots {
             // A fork shares the `Arc<SeamWeights>` — it costs only its own KV + IO buffers. If VRAM
             // refuses, say so HERE, at boot, with the two knobs that fix it. Never mid-request.
-            let kv = slot0
-                .fork(&self.vk, self.model.config(), self.model.engine_cfg())
-                .map_err(|e| {
-                    anyhow!(
-                        "could not allocate KV slot {}/{n_slots} at ctx {}: {e}\n\
+            let kv = slot0.fork(&self.vk, self.model.config()).map_err(|e| {
+                anyhow!(
+                    "could not allocate KV slot {}/{n_slots} at ctx {}: {e}\n\
                      lower --parallel, or lower --ctx (each slot owns a full context of KV cache)",
-                        i + 1,
-                        self.max_ctx,
-                    )
-                })?;
+                    i + 1,
+                    self.max_ctx,
+                )
+            })?;
             slots.push(Slot {
                 kv: Some(kv),
                 busy: false,
                 tick: 0,
+                tenant: None,
             });
+        }
+        if let Some(msg) = fork_spill_warning(
+            spilled_before,
+            self.vk.kv_spill_counts(),
+            n_slots - 1,
+            self.max_ctx,
+        ) {
+            tracing::warn!("{msg}");
+            self.fork_spill_note = Some(msg);
         }
         slots.insert(
             0,
@@ -246,6 +365,7 @@ impl ParallelSeam {
                 kv: Some(slot0),
                 busy: false,
                 tick: 0,
+                tenant: None,
             },
         );
         self.pool.get_mut().expect("fresh pool").slots = slots;
@@ -258,7 +378,7 @@ impl ParallelSeam {
     }
 
     pub fn n_slots(&self) -> usize {
-        self.pool.lock().expect("pool poisoned").slots.len()
+        self.pool.lock().expect(POOL_UNPOISONED).slots.len()
     }
 
     pub fn max_ctx(&self) -> usize {
@@ -273,8 +393,32 @@ impl ParallelSeam {
         self.vk.capabilities().name
     }
 
+    /// A live snapshot of the bound device's memory, for `infr serve`'s `/status`.
+    pub fn vram(&self) -> infr_vulkan::VramInfo {
+        self.vk.vram()
+    }
+
     pub fn model(&self) -> &SeamModel {
         &self.model
+    }
+
+    /// The warning logged at startup when the forked slots placed part of their KV cache in
+    /// system RAM (`None` when they did not).
+    #[cfg(test)]
+    pub(crate) fn fork_spill_note(&self) -> Option<&str> {
+        self.fork_spill_note.as_deref()
+    }
+
+    /// The backend every slot of this engine runs on — for its counters and test hooks
+    /// (`decode_recordings`, `dense_pager_totals`, `force_dense_epoch_move_after`).
+    pub fn backend(&self) -> &infr_vulkan::VulkanBackend {
+        &self.vk
+    }
+
+    /// This engine's placement pins, for tests that price reserves and splits as it does.
+    #[cfg(test)]
+    pub(crate) fn pins(&self) -> &Arc<crate::seam::PlacementPins> {
+        &self.pins
     }
 
     /// A fresh per-sequence context wired to this engine's baton — one per request.
@@ -296,31 +440,41 @@ impl ParallelSeam {
     /// Only FREE slots are considered: a busy slot's KV is checked out and cannot be read or
     /// recycled. So under load the prefix cache degrades gracefully (fewer candidate slots) rather
     /// than corrupting an in-flight sequence.
+    ///
+    /// A request with a tenant ([`RequestCtx::with_tenant`]) sees only the slots written under that
+    /// same tenant: another tenant's cached prefix is neither continued nor used as a seed, so a
+    /// client cannot learn through `cached_tokens` or the time to first token that someone else's
+    /// prompt starts with a prefix it guessed. A slot recycled from another tenant is cleared
+    /// before it is handed out, because the runner reuses whatever prefix the slot it is given
+    /// holds. Without tenants every slot has the same one (`None`) and nothing changes.
     fn checkout(&self, prompt: &[u32], req: &RequestCtx) -> Result<SlotGuard<'_>> {
         /// Seeding shorter prefixes than this isn't worth the copy submit.
         const MIN_SEED: usize = 16;
         let cfg: &Config = self.model.config();
-        let ec = self.model.engine_cfg();
-        let mut p = self.pool.lock().expect("pool poisoned");
+        let mut p = self.pool.lock().expect(POOL_UNPOISONED);
         loop {
             let free: Vec<usize> = (0..p.slots.len()).filter(|&i| !p.slots[i].busy).collect();
             if free.is_empty() {
                 // Every slot is generating. The server's admission semaphore normally prevents this
                 // (it bounds in-flight requests to n_slots), so this is the belt-and-braces path.
-                p = self.freed.wait(p).expect("pool poisoned");
+                p = self.freed.wait(p).expect(POOL_UNPOISONED);
                 continue;
             }
-            let score = |s: &Slot| s.kv.as_ref().map_or(0, |k| k.prefix_score(prompt));
+            let tenant = req.tenant();
+            let score = |s: &Slot| {
+                visible_score(
+                    s.tenant,
+                    tenant,
+                    s.kv.as_ref().map_or(0, |k| k.prefix_score(prompt)),
+                )
+            };
             // 1. This conversation continuing: the free slot with the LONGEST reusable prefix among
             //    those the prompt extends (or equals) — not merely the first such slot (which would
             //    re-prefill more suffix). Pure decision, unit-tested via `pick_continuation`.
             let cont = pick_continuation(
                 free.iter().map(|&i| {
-                    let (sc, cached) = p.slots[i]
-                        .kv
-                        .as_ref()
-                        .map_or((0, 0), |k| (k.prefix_score(prompt), k.cached_len()));
-                    (i, sc, cached)
+                    let cached = p.slots[i].kv.as_ref().map_or(0, |k| k.cached_len());
+                    (i, score(&p.slots[i]), cached)
                 }),
                 prompt.len(),
             );
@@ -333,8 +487,17 @@ impl ParallelSeam {
                         let empty = p.slots[i].kv.as_ref().is_none_or(|k| k.cached_len() == 0);
                         (!empty, p.slots[i].tick)
                     })
-                    .expect("free is non-empty"),
+                    .expect("an empty free list waits above"),
             };
+            // Before anything is seeded into it or prefilled over it: a slot another tenant filled
+            // gives up its tokens now, so no later step (a failed seed, the runner's own prefix
+            // match) can reuse them for this request.
+            if p.slots[target].tenant != tenant {
+                if let Some(kv) = p.slots[target].kv.as_mut() {
+                    kv.reset();
+                }
+                p.slots[target].tenant = tenant;
+            }
             // Seed the target with the best shared prefix among the other FREE slots (a common
             // system prompt), via a device-side KV copy instead of re-prefilling it.
             if cont.is_none() {
@@ -349,27 +512,21 @@ impl ParallelSeam {
                         // `seed_from` is a device-side KV copy — it RECORDS, so it takes a turn on
                         // the baton like any other GPU submit. The module doc forbids holding the
                         // pool `Mutex` across a submit (it would serialize every other request's
-                        // checkout/drop behind this copy). So: RESERVE both slots (mark them busy so
-                        // no concurrent checkout can select them), take their KV out, DROP the lock
-                        // across `seed_from`, then re-acquire to put them back.
-                        p.slots[best].busy = true;
-                        p.slots[target].busy = true;
-                        let src = p.slots[best].kv.take().expect("scored slot is Some");
-                        let mut dst = p.slots[target].kv.take();
-                        drop(p);
-                        let r = {
-                            let _gp = req.gate_pass();
-                            match dst.as_mut() {
-                                Some(dst) => dst.seed_from(&self.vk, cfg, ec, &src, best_s),
-                                None => Ok(()),
-                            }
-                        };
-                        p = self.pool.lock().expect("pool poisoned");
-                        // Return the source slot's KV and release its reservation; `target` stays
-                        // reserved (busy) — it is checked out just below.
-                        p.slots[best].kv = Some(src);
-                        p.slots[best].busy = false;
-                        p.slots[target].kv = dst;
+                        // checkout/drop behind this copy), so both slots are reserved and the
+                        // lock dropped across it. `target` comes back still reserved — it is
+                        // checked out just below.
+                        let r;
+                        (p, r) =
+                            seed_unlocked(&self.pool, &self.freed, p, best, target, |dst, src| {
+                                let src = src
+                                    .as_ref()
+                                    .expect("only a slot holding a KV scores above zero");
+                                let _gp = req.gate_pass();
+                                match dst.as_mut() {
+                                    Some(dst) => dst.seed_from(&self.vk, cfg, src, best_s),
+                                    None => Ok(()),
+                                }
+                            });
                         // A failed seed costs only the prefix reuse — the slot re-prefills from
                         // scratch and the answer is identical. Never fail the request for it.
                         if let Err(e) = r {
@@ -416,13 +573,13 @@ impl ParallelSeam {
         // the model's trained window under `-np N`), mirroring the sequential session path: a
         // generation ceiling is a default, not a demand. An over-long PROMPT still errors cleanly
         // in the runner.
-        let max_new = max_new.min(self.max_ctx.saturating_sub(prompt_tokens.len() + 1));
+        let budget = crate::seam::model::reply_budget(max_new, self.max_ctx, prompt_tokens.len());
         let mut acc: Vec<u32> = Vec::new();
-        let mut printed = 0usize;
-        // Resolve `ubatch_rows`/`kv_auto_q8` against THIS engine's pins for the decode (warm calls
+        let mut printed = crate::StreamOffsets::default();
+        // Resolve `ubatch_rows` against THIS engine's pins for the decode (warm calls
         // must agree with the buffers placement sized). Concurrent requests share the one cell.
         let _scope = crate::seam::PlacementScope::enter(self.pins.clone());
-        let (_ids, stats) = crate::seam::generate_dense_vulkan_session(
+        let (_ids, mut stats) = crate::seam::generate_dense_vulkan_session(
             &self.vk,
             self.model.gguf(),
             self.model.config(),
@@ -430,7 +587,7 @@ impl ParallelSeam {
             self.model.embd(),
             self.model.per_layer_embd(),
             &prompt_tokens,
-            max_new,
+            budget,
             |id| {
                 crate::stream_token(
                     self.model.tokenizer(),
@@ -445,13 +602,124 @@ impl ParallelSeam {
             constraint,
             Some(req),
         )?;
+        crate::finish_stream(
+            self.model.tokenizer(),
+            &acc,
+            &mut printed,
+            crate::tail_flush(Some(req)),
+            &mut on_piece,
+        );
+        stats.ctx_full = crate::ran_out_of_context(max_new, budget, &stats);
         Ok(stats)
     }
 }
 
+/// The startup warning for KV the forked slots placed in system RAM, from the backend's spill
+/// counters read before (`before`) and after (`after`) the `n_forks` forks: `None` when no fork
+/// buffer went to host. Slot 0's own placement is reported by the backend's `kv_overflow_report`
+/// right after its cold init; the forks come later, so without this a default `-np N` whose extra
+/// slots do not fit starts with part of their caches in host RAM and says nothing.
+fn fork_spill_warning(
+    before: infr_core::budget::SpillCounts,
+    after: infr_core::budget::SpillCounts,
+    n_forks: usize,
+    ctx: usize,
+) -> Option<String> {
+    let host_bytes = after.host_bytes.saturating_sub(before.host_bytes);
+    if host_bytes == 0 {
+        return None;
+    }
+    let host_bufs = after.host_bufs.saturating_sub(before.host_bufs);
+    Some(format!(
+        "KV overflow: the {n_forks} slots forked off the first (each a {ctx}-token context) placed \
+         {host_bufs} buffers, {:.1} MiB, of their KV cache in system RAM because device memory \
+         could not hold them beside the reserve (or `kv.overflow_vram_mib` capped it). \
+         Decode reads that part over PCIe, which is slower; INFR_KV_OVERFLOW=0 \
+         refuses such a start instead, or lower --parallel / --ctx",
+        host_bytes as f64 / (1u64 << 20) as f64,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::pick_continuation;
+    use super::{Pool, Slot, fork_spill_warning, pick_continuation, seed_unlocked};
+    use infr_core::budget::SpillCounts;
+
+    /// A fork that placed buffers in host RAM is named, with the amount, the PCIe cost and the
+    /// ways out; forks that stayed in device memory, or counters that did not move, are silent.
+    /// Goes red when the warning ignores the counters' rise (always or never warns).
+    #[test]
+    fn forks_that_spilled_are_warned_about_and_resident_ones_are_not() {
+        let counts = |vram_bufs, host_bufs, host_bytes| SpillCounts {
+            vram_bufs,
+            vram_bytes: vram_bufs * 4096,
+            host_bufs,
+            host_bytes,
+        };
+        let before = counts(56, 0, 0);
+        assert_eq!(
+            fork_spill_warning(before, counts(112, 0, 0), 1, 4096),
+            None,
+            "forks wholly in device memory"
+        );
+        assert_eq!(fork_spill_warning(before, before, 1, 4096), None);
+        let warn = fork_spill_warning(before, counts(100, 12, 12 << 20), 3, 4096)
+            .expect("12 MiB of the forks' cache went to host RAM");
+        for want in [
+            "3 slots",
+            "12 buffers",
+            "12.0 MiB",
+            "beside the reserve",
+            "kv.overflow_vram_mib",
+            "PCIe",
+            "INFR_KV_OVERFLOW=0",
+            "--parallel",
+            "--ctx",
+        ] {
+            assert!(warn.contains(want), "{want} missing from: {warn}");
+        }
+        assert!(!warn.contains('\n'), "{warn}");
+        // Slot 0's own spill, already counted before the forks, is not blamed on them.
+        let spilled = counts(40, 16, 16 << 20);
+        assert_eq!(fork_spill_warning(spilled, spilled, 1, 4096), None);
+    }
+
+    use std::sync::{Condvar, Mutex};
+
+    /// A panic inside the unlocked prefix seed frees both reserved slots. It used to unwind past
+    /// the re-lock, leaving them busy with their KV gone, so once every other slot was taken a
+    /// checkout waited on `freed` forever.
+    #[test]
+    fn a_panicking_seed_releases_both_slots() {
+        let slot = || Slot {
+            kv: None,
+            busy: false,
+            tick: 0,
+            tenant: None,
+        };
+        let pool = Mutex::new(Pool {
+            slots: vec![slot(), slot(), slot()],
+            tick: 0,
+        });
+        let freed = Condvar::new();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let p = pool.lock().unwrap();
+            seed_unlocked(&pool, &freed, p, 2, 0, |_, _| panic!("seed_from panicked"))
+        }));
+        assert!(r.is_err(), "the injected panic did not happen");
+        let p = pool
+            .lock()
+            .expect("the pool lock was not held across the seed");
+        let busy: Vec<bool> = p.slots.iter().map(|s| s.busy).collect();
+        assert_eq!(busy, [false, false, false]);
+
+        // The ordinary return: the source is released, the target stays reserved for checkout.
+        drop(p);
+        let (p, r) = seed_unlocked(&pool, &freed, pool.lock().unwrap(), 2, 0, |_, _| Ok(()));
+        assert!(r.is_ok());
+        let busy: Vec<bool> = p.slots.iter().map(|s| s.busy).collect();
+        assert_eq!(busy, [true, false, false]);
+    }
 
     #[test]
     fn continuation_picks_longest_prefix_not_first() {

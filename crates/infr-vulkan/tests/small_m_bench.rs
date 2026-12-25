@@ -3,44 +3,65 @@
 //! n/64 workgroups at a single M-tile (underfills a 48-WGP GPU); the alternative GEMV re-streams
 //! the weight per row. This bench bounds the multi-row-GEMV opportunity: ideal mrv ≈ the m=1 GEMV
 //! cost (weights streamed once, grid stays out_f-wide).
-//! Run: cargo test -p infr-vulkan --test small_m_bench -- --ignored --nocapture
+//! Run: cargo test -p infr-vulkan --test small_m_bench -- --include-ignored --nocapture --test-threads=1
+mod bench_support;
+
 use infr_core::backend::{Backend, BufferUsage};
 use infr_vulkan::VulkanBackend;
 
 #[test]
 #[ignore = "requires a Vulkan GPU (perf micro-bench)"]
 fn small_m_linear_bench() {
-    let be = VulkanBackend::new().unwrap();
-    // Qwen3-8B Q4_K prefill shapes (the spec-decode verify target class).
-    let shapes = [
-        (4096usize, 6144usize, "qkv"),
-        (4096, 4096, "o"),
-        (4096, 24576, "gate+up"),
-        (12288, 4096, "down"),
-    ];
-    let reps = 50usize;
-    let a = be.alloc(16 * 12288 * 4, BufferUsage::Activations).unwrap();
-    let c = be.alloc(16 * 24576 * 4, BufferUsage::Activations).unwrap();
+    let be = bench_support::backend();
+    let caps = be.capabilities();
+    let shapes = if caps.integrated {
+        [
+            (512usize, 256usize, "qkv"),
+            (512, 512, "o"),
+            (512, 1024, "gate+up"),
+            (1024, 256, "down"),
+        ]
+    } else {
+        [
+            (4096, 6144, "qkv"),
+            (4096, 4096, "o"),
+            (4096, 24576, "gate+up"),
+            (12288, 4096, "down"),
+        ]
+    };
+    let reps = 8usize;
     for (k, n, label) in shapes {
-        let wbytes = n * k / 256 * 144; // Q4_K
+        let a = be.alloc(8 * k * 4, BufferUsage::Activations).unwrap();
+        be.upload(
+            a.as_ref(),
+            bytemuck::cast_slice(&infr_testkit::gen_f32(8 * k, 7)),
+        )
+        .unwrap();
+        // matmul_native writes a full padded M tile.
+        let c = be.alloc(64 * n * 4, BufferUsage::Activations).unwrap();
+        let weights = infr_testkit::synth_weight(infr_core::DType::Q4K, n * k, 42);
+        let wbytes = weights.len();
         let w = be.alloc(wbytes, BufferUsage::Weights).unwrap();
+        be.upload(w.as_ref(), &weights).unwrap();
         println!("--- {label} [k={k} n={n}] weight {} MiB ---", wbytes >> 20);
         for m in [1usize, 2, 4, 8] {
-            let time = |f: &dyn Fn(&infr_vulkan::Recorder)| -> f64 {
-                let rec = be.recorder().unwrap(); // warmup / pipeline compile
-                f(&rec);
-                rec.finish().unwrap();
-                let t0 = std::time::Instant::now();
-                let rec = be.recorder().unwrap();
-                for _ in 0..reps {
-                    f(&rec);
+            let time = |route: &str, f: &dyn Fn(&infr_vulkan::Recorder)| {
+                let timing =
+                    bench_support::time(&be, &format!("{label} m={m} {route}"), reps, f).unwrap();
+                match timing.mean_us() {
+                    Some(us) => format!(
+                        "{us:8.1} us ({:5.0} GB/s)",
+                        wbytes as f64 / (us * 1e-6) / 1e9
+                    ),
+                    None => format!("unavailable ({:?})", timing.outcome),
                 }
-                rec.finish().unwrap();
-                t0.elapsed().as_micros() as f64 / reps as f64
             };
-            // Current adapter route for m>1 (m=1 shown for reference as the GEMV ideal).
-            let gemm_us = if m > 1 {
-                time(&|rec| {
+            // Do not substitute a fallback and label it coopmat GEMM.
+            if m > 1 && !caps.f16_coopmat() {
+                println!("  m={m}: gemm unsupported (requires f16_coopmat)");
+            }
+            let gemm_us = if m > 1 && caps.f16_coopmat() {
+                time("gemm", &|rec| {
                     rec.matmul_native(
                         infr_core::DType::Q4K,
                         a.as_ref(),
@@ -52,10 +73,10 @@ fn small_m_linear_bench() {
                     )
                 })
             } else {
-                f64::NAN
+                "not applicable".to_owned()
             };
             // GEMV route (re-streams the weight per row at m>1).
-            let gemv_us = time(&|rec| {
+            let gemv_us = time("gemv", &|rec| {
                 rec.linear_native(
                     infr_core::DType::Q4K,
                     w.as_ref(),
@@ -69,7 +90,7 @@ fn small_m_linear_bench() {
             });
             // Multi-row GEMV (weight streamed once for all m rows).
             let mrow_us = if m > 1 {
-                time(&|rec| {
+                time("mrow", &|rec| {
                     rec.linear_native_mrow(
                         infr_core::DType::Q4K,
                         w.as_ref(),
@@ -82,16 +103,9 @@ fn small_m_linear_bench() {
                     )
                 })
             } else {
-                f64::NAN
+                "not applicable".to_owned()
             };
-            // Effective weight-stream bandwidth if the weight were read once.
-            let bw = |us: f64| wbytes as f64 / (us * 1e-6) / 1e9;
-            println!(
-                "  m={m}: gemm {gemm_us:8.1} us ({:5.0} GB/s)   gemv {gemv_us:8.1} us ({:5.0} GB/s)   mrow {mrow_us:8.1} us ({:5.0} GB/s)",
-                bw(gemm_us),
-                bw(gemv_us),
-                bw(mrow_us),
-            );
+            println!("  m={m}: gemm {gemm_us}   gemv {gemv_us}   mrow {mrow_us}");
         }
     }
 }
@@ -102,9 +116,9 @@ fn small_m_linear_bench() {
 /// chain. Same contract as the attention kernels ("reassociation-only vs the oracle") and Metal's
 /// spec-verify GEMMs.
 #[test]
+#[ignore = "requires a Vulkan GPU"]
 fn mrow_matches_single_row_gemv() {
-    let Ok(be) = VulkanBackend::new() else {
-        eprintln!("skip: no Vulkan device");
+    let Some(be) = bench_support::optional_backend() else {
         return;
     };
     // k=512 → 2 Q4_K super-blocks per row; n=192 not a multiple of 64 (mrow has no tile
@@ -119,7 +133,7 @@ fn mrow_matches_single_row_gemv() {
     let mut wsrc: Vec<u8> = (0..wbytes)
         .map(|i| ((i as u32).wrapping_mul(2654435761) >> 24) as u8)
         .collect();
-    for blk in wsrc.chunks_exact_mut(144) {
+    for blk in wsrc.as_chunks_mut::<144>().0.iter_mut() {
         blk[0..2].copy_from_slice(&[0x00, 0x1C]); // d    = 2^-8
         blk[2..4].copy_from_slice(&[0x00, 0x1C]); // dmin = 2^-8
     }
@@ -144,6 +158,8 @@ fn mrow_matches_single_row_gemv() {
             k,
             n,
         );
+        rec.finish().unwrap();
+        let rec = be.recorder().unwrap();
         rec.linear_native_mrow(
             infr_core::DType::Q4K,
             w.as_ref(),
@@ -179,7 +195,7 @@ fn mrow_matches_single_row_gemv() {
             );
         }
     }
-    eprintln!("mrow == single-row GEMV bit-exact for m=2..8");
+    eprintln!("mrow matches single-row GEMV at reassociation tolerance for m=2..8");
 }
 
 /// The multi-row int8 dp4a GEMV (`linear_mmv_mrow`, all layout variants: 2-out / OUTS4
@@ -194,9 +210,9 @@ fn mrow_matches_single_row_gemv() {
 /// MRV=16 tier — m>8 always takes the 2-output m16 variant regardless of in_f, so the k=1536
 /// OUTS4-shaped case covers that pairing too).
 #[test]
+#[ignore = "requires a Vulkan GPU"]
 fn mmv_mrow_matches_single_row_mmv() {
-    let Ok(be) = VulkanBackend::new() else {
-        eprintln!("skip: no Vulkan device");
+    let Some(be) = bench_support::optional_backend() else {
         return;
     };
     for (dt, blk_bytes, dpin) in [
@@ -295,24 +311,126 @@ fn mmv_mrow_matches_single_row_mmv() {
     eprintln!("mmv_mrow == m=1 mmv GEMV at reassociation tolerance (Q4K/Q6K, both layouts)");
 }
 
-/// The vec4 f32 prefill GEMV variants (`linear_f32r_mrow4_v4` rows<=4 / `linear_f32r_mrow8_v4`)
-/// must match a host f64 reference to f32 reassociation tolerance (vec4-lane accumulation +
-/// pairwise horizontal add reorders the K sum vs the scalar kernels — tolerance-level only).
-/// rows=1 (scalar 1-row kernel) and an in_f % 4 != 0 shape (scalar mrow8 fallback) ride along
-/// to pin the whole dispatch table.
+/// A backend on the test environment's device with the tuning parameter `gemv.kq_fma` forced:
+/// it decides whether a one-row f32 GEMV runs `native_gemv_f32_mo` or `native_gemv_f32_v4`, and
+/// each of the two needs a test that runs it on every device, whatever the device's default.
+fn backend_with_kq_fma(on: bool) -> Option<VulkanBackend> {
+    let value = if on { "true" } else { "false" };
+    let cfg = infr_testkit::gpu_env::env_config_with_tune(&[("gemv.kq_fma", value)]);
+    let be = infr_testkit::gpu_or_skip(VulkanBackend::new_with(std::sync::Arc::new(cfg)));
+    if be.is_none() {
+        eprintln!("skip: no Vulkan device");
+    }
+    be
+}
+
+/// Every f32 GEMV build must match a host f64 reference to f32 reassociation tolerance
+/// (vec4-lane accumulation + pairwise horizontal add reorders the K sum vs the scalar kernels —
+/// tolerance-level only): the `native_gemv_f32` family with `gemv.kq_fma` off (`native_gemv_f32_v4`
+/// rows=1, `native_gemv_f32_mrow4_v4` rows<=4, `native_gemv_f32_mrow8_v4`, and the in_f % 4 != 0
+/// scalar kernels, which pin the whole dispatch table), and with it on the one-row shapes again,
+/// now on `native_gemv_f32_mo` at both of its threads-per-output settings. Each side asserts the
+/// kernels it BUILT, so a shape that quietly took another kernel fails here.
 #[test]
+#[ignore = "requires a Vulkan GPU"]
 fn linear_f32_v4_matches_host() {
-    let Ok(be) = VulkanBackend::new() else {
+    // (rows, in_f, out_f, the kernel the shape must reach with `gemv.kq_fma` off).
+    let off: &[(usize, usize, usize, &str)] = &[
+        (4, 1536, 256, "native_gemv_f32_mrow4_v4"), // the E2B per-layer proj shape
+        (2, 256, 1536, "native_gemv_f32_mrow4_v4"), // transposed direction
+        (6, 1536, 256, "native_gemv_f32_mrow8_v4"),
+        (1, 1536, 256, "native_gemv_f32_v4"),
+        (1, 2560, 64, "native_gemv_f32_v4"), // the ERNIE-4.5 MoE router shape
+        (1, 1000, 96, "native_gemv_f32_v4"), // in_f/4 = 250: a ragged last 64-lane stride
+        (1, 250, 64, "native_gemv_f32"),     // in_f % 4 != 0 → 1-row scalar kernel
+        (4, 250, 64, "native_gemv_f32_mrow8"), // in_f % 4 != 0 → scalar mrow8 fallback
+    ];
+    // ... and with it on: 64 threads per output, 32 for a short row, a ragged last stride, and
+    // the shapes the parameter leaves alone.
+    let on: &[(usize, usize, usize, &str)] = &[
+        (1, 1536, 256, "native_gemv_f32_mo"),
+        (1, 2560, 64, "native_gemv_f32_mo"),
+        (1, 256, 1536, "native_gemv_f32_mo"), // in_f/4 = 64: 32 threads per output
+        (1, 1000, 97, "native_gemv_f32_mo"),  // ragged stride, and a ragged last workgroup
+        (1, 250, 64, "native_gemv_f32"),
+        (4, 1536, 256, "native_gemv_f32_mrow4_v4"),
+    ];
+    for (kq_fma, cases) in [(false, off), (true, on)] {
+        let Some(be) = backend_with_kq_fma(kq_fma) else {
+            return;
+        };
+        f32_gemv_cases_match_host(&be, cases);
+        let built = be.built_kernel_names();
+        for (.., kernel) in cases {
+            assert!(
+                built.contains(kernel),
+                "gemv.kq_fma={kq_fma}: `{kernel}` was never built ({built:?})"
+            );
+        }
+        let other = if kq_fma {
+            "native_gemv_f32_v4"
+        } else {
+            "native_gemv_f32_mo"
+        };
+        assert!(
+            !built.contains(&other),
+            "gemv.kq_fma={kq_fma}: `{other}` was built too ({built:?})"
+        );
+    }
+    eprintln!("linear_f32 (mo, v4 and scalar variants) == host reference");
+}
+
+/// `native_gemv_f32_mo` at a vocabulary-sized output: 262144 outputs at 4 per workgroup is one more
+/// workgroup than the guaranteed grid width holds in one dimension, so the dispatch must split
+/// (`Recorder::dispatch_wide`) and the kernel recover its flat index. Every output is checked.
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn linear_f32_mo_covers_a_vocabulary_wide_output() {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
-    for (rows, in_f, out_f) in [
-        (4usize, 1536usize, 256usize), // mrow4_v4 (the E2B per-layer proj shape)
-        (2, 256, 1536),                // mrow4_v4, transposed direction
-        (6, 1536, 256),                // mrow8_v4
-        (1, 1536, 256),                // 1-row scalar kernel
-        (4, 252, 64),                  // in_f % 4 != 0 → scalar mrow8 fallback
-    ] {
+    const IN_F: usize = 8;
+    const OUT_F: usize = 262_144;
+    let ws: Vec<f32> = (0..OUT_F * IN_F)
+        .map(|i| ((i % 113) as f32 - 56.0) * 0.017)
+        .collect();
+    let xs: Vec<f32> = (0..IN_F).map(|i| (i as f32 - 3.0) * 0.23).collect();
+    let w = be.alloc(OUT_F * IN_F * 4, BufferUsage::Weights).unwrap();
+    be.upload(w.as_ref(), bytemuck::cast_slice(&ws)).unwrap();
+    let x = be.alloc(IN_F * 4, BufferUsage::Activations).unwrap();
+    be.upload(x.as_ref(), bytemuck::cast_slice(&xs)).unwrap();
+    let addr = w.device_addr().expect("weight device address");
+    // 64 threads per output (4 outputs per workgroup, 65536 workgroups), and one output per
+    // workgroup (262144 workgroups).
+    for tpo_log2 in [6u32, 8] {
+        let y = be.alloc(OUT_F * 4, BufferUsage::Activations).unwrap();
+        be.upload(y.as_ref(), bytemuck::cast_slice(&vec![f32::NAN; OUT_F]))
+            .unwrap();
+        let rec = be.recorder().unwrap();
+        rec.linear_f32_mo_at(addr, x.as_ref(), y.as_ref(), IN_F, OUT_F, tpo_log2);
+        rec.finish().unwrap();
+        let mut got = vec![0f32; OUT_F];
+        be.download(y.as_ref(), bytemuck::cast_slice_mut(&mut got))
+            .unwrap();
+        for o in 0..OUT_F {
+            let want: f64 = (0..IN_F)
+                .map(|i| ws[o * IN_F + i] as f64 * xs[i] as f64)
+                .sum();
+            let want = want as f32;
+            assert!(
+                (want - got[o]).abs() <= 1e-4 * want.abs().max(1.0),
+                "tpo_log2={tpo_log2} output {o} of {OUT_F}: host {want} vs gpu {}",
+                got[o]
+            );
+        }
+    }
+}
+
+/// Run each `(rows, in_f, out_f, kernel)` f32 GEMV on `be`, assert it is the kernel the recorder
+/// names for the shape, and compare every output with a host f64 reference.
+fn f32_gemv_cases_match_host(be: &VulkanBackend, cases: &[(usize, usize, usize, &str)]) {
+    for &(rows, in_f, out_f, kernel) in cases {
         let ws: Vec<f32> = (0..out_f * in_f)
             .map(|i| ((i % 113) as f32 - 56.0) * 0.017)
             .collect();
@@ -327,6 +445,11 @@ fn linear_f32_v4_matches_host() {
             .alloc(rows * out_f * 4, BufferUsage::Activations)
             .unwrap();
         let rec = be.recorder().unwrap();
+        assert_eq!(
+            rec.linear_f32_kernel(rows, in_f),
+            kernel,
+            "rows={rows} in_f={in_f} did not reach the kernel it covers"
+        );
         rec.linear_f32(w.as_ref(), x.as_ref(), y.as_ref(), rows, in_f, out_f);
         rec.finish().unwrap();
         let mut out = vec![0u8; rows * out_f * 4];
@@ -348,5 +471,4 @@ fn linear_f32_v4_matches_host() {
             }
         }
     }
-    eprintln!("linear_f32 (v4 + scalar variants) == host reference");
 }

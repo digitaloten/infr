@@ -5,8 +5,9 @@ use infr_core::backend::{Backend, BufferUsage};
 use infr_vulkan::VulkanBackend;
 
 #[test]
+#[ignore = "requires a Vulkan GPU"]
 fn planar_q8_store_dequant_roundtrip() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -53,8 +54,9 @@ fn planar_q8_store_dequant_roundtrip() {
 /// The record-once dynamic write (store_q8_dyn: off = p_pos*n) must land the same planar bytes as the
 /// static store. Writes a row at pos=3 via store_q8_dyn, dequants the prefix, checks that row.
 #[test]
+#[ignore = "requires a Vulkan GPU"]
 fn planar_q8_store_dyn_roundtrip() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -116,8 +118,9 @@ fn to_f16_bytes(v: &[f32]) -> Vec<u8> {
 /// The planar-Q8 split-K decode kernel (attn_partial_q8) must match the f16 attn_partial on the same
 /// logical KV within Q8 tolerance. Isolates the decode read from the full model path.
 #[test]
+#[ignore = "requires a Vulkan GPU"]
 fn planar_q8_attn_partial_matches_f16() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -154,7 +157,7 @@ fn planar_q8_attn_partial_matches_f16() {
     let of = be.alloc(nh * hd * 4, BufferUsage::Activations).unwrap();
     let (pm, pl, pacc) = mk();
     let rec = be.recorder().unwrap();
-    rec.attention_kv_split(
+    rec.attn_kv_split(
         qb.as_ref(),
         kf.as_ref(),
         vf.as_ref(),
@@ -195,7 +198,7 @@ fn planar_q8_attn_partial_matches_f16() {
     let rec = be.recorder().unwrap();
     rec.store_q8(kf.as_ref(), kq.as_ref(), n, 0, cap, true, 0);
     rec.store_q8(vf.as_ref(), vq.as_ref(), n, 0, cap, true, 0);
-    rec.attention_kv_split(
+    rec.attn_kv_split(
         qb.as_ref(),
         kq.as_ref(),
         vq.as_ref(),
@@ -238,8 +241,9 @@ fn planar_q8_attn_partial_matches_f16() {
 /// DECOUPLED K/V: mixed caches (K=q8 V=f16, and K=f16 V=q8) via the per-side attn_partial variants
 /// must match the all-f16 split within Q8 tolerance. Proves KQ8 and VQ8 are independent.
 #[test]
+#[ignore = "requires a Vulkan GPU"]
 fn planar_q8_attn_partial_mixed_kv() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -285,7 +289,7 @@ fn planar_q8_attn_partial_mixed_kv() {
         if v_q8 {
             rec.store_q8(vf.as_ref(), vq.as_ref(), n, 0, cap, true, 0);
         }
-        rec.attention_kv_split(
+        rec.attn_kv_split(
             qb.as_ref(),
             k,
             v,
@@ -333,8 +337,9 @@ fn planar_q8_attn_partial_mixed_kv() {
 
 /// The record-once self-chunking planar-Q8 decode (attn_partial_dynac_q8) must match the f16 dynac.
 #[test]
+#[ignore = "requires a Vulkan GPU"]
 fn planar_q8_dynac_matches_f16() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -375,27 +380,33 @@ fn planar_q8_dynac_matches_f16() {
     let of = be.alloc(nh * hd * 4, BufferUsage::Activations).unwrap();
     let (pm, pl, pacc, args) = mk();
     let rec = be.recorder().unwrap();
-    rec.attn_live_prologue(params.as_ref(), args.as_ref(), nh, chunk, 0);
-    rec.attention_kv_split_dynac(
-        qb.as_ref(),
-        kf.as_ref(),
-        vf.as_ref(),
-        of.as_ref(),
-        pm.as_ref(),
-        pl.as_ref(),
-        pacc.as_ref(),
-        params.as_ref(),
-        args.as_ref(),
-        nh,
-        nkv,
-        hd,
-        chunk,
-        n_chunks,
-        0.0,
-        0,
-        false,
-        0,
-    );
+    let gqa = rec.attn_split_replay_gqa_heads(kv_len, nh, nkv, hd, chunk, 0, false, false);
+    rec.attn_live_prologue(params.as_ref(), args.as_ref(), nh / gqa, chunk, 0);
+    // SAFETY: the prologue above wrote `args` for this call, `kv_len` is within `n_chunks * chunk`,
+    // and `finish` waits while the buffers are held.
+    unsafe {
+        rec.attn_kv_split_dynac(
+            qb.as_ref(),
+            kf.as_ref(),
+            vf.as_ref(),
+            of.as_ref(),
+            pm.as_ref(),
+            pl.as_ref(),
+            pacc.as_ref(),
+            params.as_ref(),
+            args.as_ref(),
+            kv_len,
+            nh,
+            nkv,
+            hd,
+            chunk,
+            n_chunks,
+            0.0,
+            0,
+            false,
+            0,
+        )
+    };
     rec.finish().unwrap();
     let mut ofb = vec![0u8; nh * hd * 4];
     be.download(of.as_ref(), &mut ofb).unwrap();
@@ -410,27 +421,33 @@ fn planar_q8_dynac_matches_f16() {
     let rec = be.recorder().unwrap();
     rec.store_q8(kf.as_ref(), kq.as_ref(), n, 0, cap, true, 0);
     rec.store_q8(vf.as_ref(), vq.as_ref(), n, 0, cap, true, 0);
-    rec.attn_live_prologue(params.as_ref(), args2.as_ref(), nh, chunk, 0);
-    rec.attention_kv_split_dynac(
-        qb.as_ref(),
-        kq.as_ref(),
-        vq.as_ref(),
-        oq.as_ref(),
-        pm2.as_ref(),
-        pl2.as_ref(),
-        pacc2.as_ref(),
-        params.as_ref(),
-        args2.as_ref(),
-        nh,
-        nkv,
-        hd,
-        chunk,
-        n_chunks,
-        0.0,
-        0,
-        true,
-        cap,
-    );
+    let gqa = rec.attn_split_replay_gqa_heads(kv_len, nh, nkv, hd, chunk, 0, true, false);
+    rec.attn_live_prologue(params.as_ref(), args2.as_ref(), nh / gqa, chunk, 0);
+    // SAFETY: the prologue above wrote `args2` for this call, `kv_len` is within
+    // `n_chunks * chunk`, and `finish` waits while the buffers are held.
+    unsafe {
+        rec.attn_kv_split_dynac(
+            qb.as_ref(),
+            kq.as_ref(),
+            vq.as_ref(),
+            oq.as_ref(),
+            pm2.as_ref(),
+            pl2.as_ref(),
+            pacc2.as_ref(),
+            params.as_ref(),
+            args2.as_ref(),
+            kv_len,
+            nh,
+            nkv,
+            hd,
+            chunk,
+            n_chunks,
+            0.0,
+            0,
+            true,
+            cap,
+        )
+    };
     rec.finish().unwrap();
     let mut oqb = vec![0u8; nh * hd * 4];
     be.download(oq.as_ref(), &mut oqb).unwrap();
@@ -456,8 +473,9 @@ fn planar_q8_dynac_matches_f16() {
 /// ROW capacity as the planar scales base (`cap`); this test pins the write path itself so a real
 /// regression can't hide behind that story again.
 #[test]
+#[ignore = "requires a Vulkan GPU"]
 fn planar_q8_store_replay_tape_matches_static() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };

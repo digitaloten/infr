@@ -4,17 +4,27 @@
 //! `cargo test` and is the thing that proves the harness itself (synth → oracle → seam → score)
 //! before any GPU test relies on it.
 //!
-//! Why it is not redundant with the oracle it compares against: `infr-cpu`'s quant `Linear` does
-//! NOT call `dequant_block`. It quantizes the activation row to int8 and runs a per-format
-//! `vec_dot_*` kernel (`infr_cpu::kernels`) that decodes the weight bytes itself — an INDEPENDENT
-//! decoder from `infr_gguf::dequant`. So this sweep is a genuine two-implementation cross-check of
-//! all 24 weight formats, not a tautology.
+//! What it does and does not prove. `infr-cpu`'s production quant `Linear` does not call
+//! `dequant_block`: it quantizes the activation row to int8 and runs a per-format `vec_dot_*`
+//! kernel (`infr_cpu::kernels`) that walks the weight bytes itself. So the production sweeps check
+//! those kernels — their bit walking, their batched and single-row forms, their int8 dot — against
+//! the host decoder. They are NOT an independent check of the FORMAT: the kernels share
+//! `infr_gguf::dequant`'s helpers (the K-quant scale unpacking `k4`, the codebook tables), so a
+//! slip in a shared helper, or a misreading of the format both sides copied, moves the kernel and
+//! the oracle together and every sweep here stays green. The reference-mode sweep decodes through
+//! `dequant_block` itself and checks only the GEMV around it.
+//!
+//! Decoding against the FORMAT is pinned in `infr-gguf`'s `dequant_tests`: known-answer blocks
+//! for the legacy formats (`q4_0_single_block` … `q5_1_single_block`, `q8_0_known_answer`), the
+//! K-quants (`q2k_single_block`, `q3_k_known_answer_with_distinct_scales`, `q4_k_known_answer`,
+//! `q5_k_known_answer`, `q6_k_known_answer`) and the codebook formats (`iq*`, `tq*`, `mxfp4`,
+//! `nvfp4` `_single_block`), each scored against values transcribed from `ggml-quants.c`.
 //!
 //! Run: `cargo test -p infr-cpu --test decode_parity -- --nocapture`
 
-use infr_core::config::{Config, CpuCfg, KernelCfg};
 use infr_core::DType;
-use infr_testkit::{sweep_linear_on, weight_quant_cases, LinearCase};
+use infr_core::config::{Config, CpuCfg, KernelCfg};
+use infr_testkit::{LinearCase, sweep_linear_on, weight_quant_cases};
 use std::sync::Arc;
 
 /// A reference-mode backend built the way the config campaign says a mode is chosen: a typed field
@@ -51,17 +61,19 @@ fn reference_backend() -> infr_cpu::CpuBackend {
 /// The one exception is Q8_0, whose weight codes are already int8: nothing about it is tighter on
 /// the CPU path (the activation quant dominates), so it takes the same bound.
 ///
-/// Measured worst case over all 24 formats at both `m=1` and `m=2`: `7.6e-3` (Q2_K), i.e. this
-/// bound carries ~2.6x headroom — enough that a different host/opt-level cannot flake it, tight
-/// enough that a mis-decoded format (which lands at O(1) relative) cannot hide under it.
+/// Measured worst case at both `m=1` and `m=2`, PQ2_0 not among the formats measured:
+/// `7.6e-3` (Q2_K), i.e. this bound carries ~2.6x headroom — enough that a different host/opt-level
+/// cannot flake it, tight enough that a mis-decoded format (which lands at O(1) relative) cannot
+/// hide under it.
 const CPU_INT8_ACT_TOL: f32 = 2e-2;
 
-/// Every real GGUF weight quant (24) through a one-`Op::Linear` graph on `CpuBackend`, scored
-/// against `dequant_block` + a f64-accumulated reference GEMV.
+/// Every real GGUF weight quant through a one-`Op::Linear` graph on `CpuBackend`, scored
+/// against `dequant_block` + a f64-accumulated reference GEMV: the production `vec_dot_*` kernels
+/// against the host decoder (see the module docs for what that cannot catch).
 #[test]
 fn cpu_linear_all_weight_quants_match_the_host_oracle() {
     let be = infr_cpu::CpuBackend::new();
-    // in_f=256 is divisible by every block size (32/64/256), so one shape covers all 24 formats;
+    // in_f=256 is divisible by every block size (32/64/128/256), so one shape covers every format;
     // m=2 exercises the batched (multi-row) dot path.
     let cases = weight_quant_cases(2, 256, 8);
     sweep_linear_on("cpu Linear m=2", &be, &cases, |_| CPU_INT8_ACT_TOL).assert_ok();
@@ -69,7 +81,7 @@ fn cpu_linear_all_weight_quants_match_the_host_oracle() {
 
 /// The same sweep at `m=1` — the DECODE shape, which routes through the single-row `vec_dot_*`
 /// kernels rather than the `*_batch` ones. A format whose batched and single-row decoders disagree
-/// (the bug class that broke Q5_K MTP token identity on Vulkan) shows up as one of these failing.
+/// shows up as one of these failing.
 #[test]
 fn cpu_linear_all_weight_quants_match_the_host_oracle_at_m1() {
     let be = infr_cpu::CpuBackend::new();
@@ -77,20 +89,21 @@ fn cpu_linear_all_weight_quants_match_the_host_oracle_at_m1() {
     sweep_linear_on("cpu Linear m=1", &be, &cases, |_| CPU_INT8_ACT_TOL).assert_ok();
 }
 
-/// A backend with `kernels.cpu.reference` SET, on the SAME sweep: it decodes the weight to f32 and
-/// takes an f32 dot, so the int8-activation term above is gone entirely and only summation order is
-/// left. That is what makes it usable as the oracle a GPU-vs-CPU token comparison is scored against
-/// (`gpu_seam_matches_cpu_qwen3_q2k` failed for exactly this reason: the production CPU leg's ~4e-3
-/// moved a greedy token at Q2_K while the GPU sat at ~1e-7).
+/// A backend with `kernels.cpu.reference` SET, on the SAME sweep: it decodes the weight to f32
+/// through `dequant_block` — the very decoder the oracle uses — and takes an f32 dot, so the
+/// int8-activation term above is gone entirely and only summation order is left. What this pins is
+/// the reference GEMV and the mode selection, never the decode: a format bug in `dequant_block`
+/// lands on both sides and passes here. That is what makes it usable as the oracle a GPU-vs-CPU
+/// token comparison is scored against (`gpu_seam_matches_cpu_qwen3_q2k` failed for exactly this
+/// reason: the production CPU leg's ~4e-3 moved a greedy token at Q2_K while the GPU sat at ~1e-7).
 ///
-/// This is also the `kernels.cpu.reference` knob's behaviour test (`docs/config-plan.md` §8): the
-/// mode is selected purely by the `Config` handed to the backend, and the assertion is the numeric
-/// consequence of picking it.
+/// This is also the `kernels.cpu.reference` knob's behaviour test: the mode is selected purely by
+/// the `Config` handed to the backend, and the assertion is the numeric consequence of picking it.
 ///
 /// The `1e-5` bound is ~3 orders tighter than [`CPU_INT8_ACT_TOL`] — if reference mode ever silently
 /// falls back to an int8 kernel, this test fails while the production sweeps stay green.
 #[test]
-fn cpu_reference_mode_is_exact_for_every_weight_quant() {
+fn cpu_reference_gemv_matches_the_shared_decoder_for_every_weight_quant() {
     let be = reference_backend();
     for m in [1usize, 2] {
         let cases = weight_quant_cases(m, 256, 8);
@@ -128,7 +141,8 @@ fn reference_shorthand_is_the_config_field() {
 /// one (~4e-3). So this test states the production path's error BUDGET against the accurate path:
 /// inside `CPU_INT8_ACT_TOL` is rounding, outside it is a kernel bug — including a SIMD kernel that
 /// decodes a format wrongly on one machine's tier and not another's (see
-/// `kernels::kernel_tests::simd_tiers_match_the_scalar_kernel` for the per-tier version).
+/// `kernels::tier_tests::every_kernel_family_gives_the_scalar_bits_at_every_tier` for the per-tier
+/// version).
 #[test]
 fn cpu_production_matches_the_reference_backend() {
     let prod = infr_cpu::CpuBackend::new();
@@ -137,7 +151,10 @@ fn cpu_production_matches_the_reference_backend() {
         for case in weight_quant_cases(m, 256, 8) {
             let got = infr_testkit::run_linear(&prod, case);
             let want = infr_testkit::run_linear(&refb, case);
-            let mag = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let mag = want
+                .iter()
+                .map(|v| v.abs())
+                .fold(0f32, infr_testkit::nan_max);
             assert!(
                 mag > 1e-3,
                 "{:?} m={m}: reference output is all-zero",
@@ -146,7 +163,7 @@ fn cpu_production_matches_the_reference_backend() {
             let rel = got
                 .iter()
                 .zip(&want)
-                .fold(0f32, |a, (g, w)| a.max((g - w).abs()))
+                .fold(0f32, |a, (g, w)| infr_testkit::nan_max(a, (g - w).abs()))
                 / mag;
             assert!(
                 rel < CPU_INT8_ACT_TOL,

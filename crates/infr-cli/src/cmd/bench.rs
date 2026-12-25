@@ -1,0 +1,495 @@
+//! `infr bench`.
+
+use crate::*;
+
+mod diffusion;
+mod report;
+
+use diffusion::cmd_bench_diffusion_gemma;
+pub use diffusion::{DgBenchResult, dg_bench_run};
+use report::{print_bench_avg, print_bench_avg_mtp};
+
+/// The most tokens `infr bench`'s sizes may add up to: far past any context, and small enough that
+/// the sums its arms make of them cannot overflow.
+const MAX_BENCH_TOKENS: usize = u32::MAX as usize;
+
+/// Refuse sizes (`-p`, `-n`, `-d`, `--pg`) that add up past [`MAX_BENCH_TOKENS`].
+fn check_bench_sizes(
+    n_prompt: usize,
+    n_gen: usize,
+    depth: usize,
+    pg: Option<(usize, usize)>,
+) -> anyhow::Result<()> {
+    let (p, g) = pg.unwrap_or_default();
+    [n_prompt, n_gen, depth, p, g]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .filter(|&tokens| tokens <= MAX_BENCH_TOKENS)
+        .map(drop)
+        .context("`-p`, `-n`, `-d` and `--pg` ask for more tokens than any context holds")
+}
+
+/// Benchmark prefill (pp) or decode (tg) tok/s with the same -p/-n/-d/-r interface as
+/// `llama-bench`, so `infr bench` and `llama-bench` are directly comparable: by default it feeds
+/// `llama-bench`'s workload (random ids everywhere, the decode included), which matters on a
+/// routed-expert model, where the ids choose the experts (`infr_llama::BenchWorkload`).
+/// `prefill_chunk` policy for the prefill batching (the engine's real path).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one parameter per `infr bench` flag"
+)]
+pub fn cmd_bench(
+    model: &str,
+    n_prompt: usize,
+    n_gen: usize,
+    depth: usize,
+    pg: Option<String>,
+    reps: usize,
+    ngl: usize,
+    json: bool,
+    workload: Option<String>,
+    cfg: &Arc<Config>,
+) -> anyhow::Result<()> {
+    // `--dev`/`-u`/`-t` reached the engine before the model loads: `--dev` and `-u` through this
+    // `cfg` (which `VulkanBackend::new_with` reads its device pick off), `-t` through rayon's
+    // global thread pool. So `--dev metal`/`--dev cpu` route here exactly like a raw
+    // `INFR_DEV=metal`/`INFR_DEV=cpu` invocation.
+    // Bench also pins `sampling.ignore_eos` (see `cli_flag_layer`): benchmarks decode a FIXED token
+    // count (llama-bench semantics) and never stop at EOS — a model that emits EOS instantly on the
+    // dummy context would otherwise report fictional tok/s.
+    // -pg "P,G": a coding-agent turn (ingest P then generate G); throughput = (P+G)/time.
+    let pg = pg
+        .map(|s| -> anyhow::Result<(usize, usize)> {
+            let (p, g) = s.split_once(',').context("--pg expects `P,G`")?;
+            Ok((p.trim().parse()?, g.trim().parse()?))
+        })
+        .transpose()?;
+    check_bench_sizes(n_prompt, n_gen, depth, pg)?;
+    let workload_arg = workload
+        .as_deref()
+        .map(WorkloadArg::parse)
+        .transpose()?
+        .unwrap_or(WorkloadArg::LlamaBench);
+    // ONE backend reader shared with `cmd_run`/`cmd_serve` ([`selected_backend`], METAL > CPU >
+    // Vulkan) — bench used to read CPU before METAL, disagreeing with run/serve. `-ngl 0` is
+    // bench's own extra "force the CPU reference backend" gate (llama-bench semantics), so it wins
+    // first.
+    let backend = if ngl == 0 {
+        Backend::Cpu
+    } else {
+        selected_backend(cfg)?
+    };
+    // Refused as soon as the device is chosen, before any model file is looked for.
+    if cfg!(not(target_os = "macos")) && matches!(backend, Backend::Metal) {
+        return Err(metal_unavailable());
+    }
+    let (gguf, tok) = resolve(model, cfg)?;
+    // Stamped before the model loads and checked before any arm reports, so the timed window is
+    // covered end to end. Each sub-bench arm below stamps its own for the same reason.
+    let watch = infr_llama::WeightWatch::open_model(&gguf)?;
+    // diffusion-gemma (docs/models/diffusion-gemma.md): llama-bench has no diffusion mode, so
+    // `infr bench` measures infr's OWN decode shape (block prefill + canvas denoise, see
+    // `cmd_bench_diffusion_gemma`'s doc) instead of routing through the AR pp/tg arms below.
+    if infr_llama::diffusion::is_diffusion_gemma(&gguf)? {
+        if let Some(w) = &workload {
+            anyhow::bail!(
+                "diffusion-gemma bench feeds its own repeated sentence (its sampler needs real \
+                 text); --workload {w} does not apply to it"
+            );
+        }
+        let metal = matches!(backend, Backend::Metal);
+        let cpu = matches!(backend, Backend::Cpu);
+        return cmd_bench_diffusion_gemma(
+            &gguf,
+            tok.as_deref(),
+            n_prompt,
+            n_gen,
+            depth,
+            pg,
+            reps,
+            cpu,
+            metal,
+            json,
+            cfg,
+        );
+    }
+    // qwen35 (Qwen3.5) benches through the STANDARD arms below (`cmd_bench_cpu` / the seam's
+    // `bench_vulkan` / `cmd_bench_metal`) — `SeamModel::load` drives it through the unified runner
+    // (`Config::from_gguf` + `MixerW::DeltaNet`), reusing the exact same pp/tg/depth methodology
+    // every other arch gets (no more qwen35-only bench arm or depth-accounting artifacts).
+    // -ngl 0 (or `--dev cpu` → INFR_DEV=cpu): run on the CPU reference backend (no GPU), comparable
+    // to `llama-bench -ngl 0`. llama4 benches through the standard Vulkan arm below like every
+    // other model now (the paged expert cache) — only these force it onto this CPU arm.
+    if matches!(backend, Backend::Cpu) {
+        return cmd_bench_cpu(
+            &gguf,
+            tok.as_deref(),
+            n_prompt,
+            n_gen,
+            depth,
+            pg,
+            reps,
+            json,
+            &workload_arg,
+            cfg,
+        );
+    }
+    // Metal (set by `--dev metal` or `INFR_DEV=metal`): bench the dense forward on the Metal
+    // backend through the agnostic seam — same pp/tg/pg + depth methodology as the CPU arm,
+    // directly comparable to `llama-bench` on the Metal build.
+    if matches!(backend, Backend::Metal) {
+        return cmd_bench_metal(
+            &gguf,
+            tok.as_deref(),
+            n_prompt,
+            n_gen,
+            depth,
+            pg,
+            reps,
+            json,
+            &workload_arg,
+            cfg,
+        );
+    }
+    // `--dev VulkanN` is `device.dev` on this `cfg`, which the seam hands to
+    // `VulkanBackend::new_with` when it picks the physical device; the prefill chunk
+    // (`-u`/`device.ubatch`) rides the same config. Nothing to set here — straight to the seam.
+    let model = infr_llama::SeamModel::load_with(&gguf, tok.as_deref(), cfg.clone())?;
+    let workload = workload_arg.load(&model)?;
+    let (samples, placement) = model.bench_vulkan(&workload, n_prompt, n_gen, depth, pg, reps)?;
+    let label = if let Some((p, g)) = pg {
+        format!("pg{p}+{g}")
+    } else if n_gen > 0 {
+        format!("tg{n_gen}")
+    } else {
+        format!("pp{n_prompt}")
+    };
+    // MTP arm: a model that ships an MTP head gets its self-speculative decode measured
+    // ADDITIONALLY alongside the baseline tg above (not instead: seeing the two side by side in one
+    // run is the point). Only when there's a decode length to measure (`-n > 0`) and no `--pg`
+    // (that's a combined ingest+reply shape the MTP arm doesn't have an equivalent for). Models
+    // without a head take the exact path above unchanged — `mtp` stays `None`,
+    // `print_bench_avg_mtp` falls straight through to the pre-existing `print_bench_avg` line.
+    let mtp = if infr_llama::mtp::mtp_enabled()
+        && pg.is_none()
+        && n_gen > 0
+        && model.config().n_layer_nextn > 0
+    {
+        Some(bench_mtp_tg(&model, n_prompt, depth, n_gen, reps, cfg)?)
+    } else {
+        None
+    };
+    // Numbers measured against a mapping whose file moved under it are not numbers. Checked
+    // before REPORTING rather than before running, so the whole timed window is covered.
+    watch.check()?;
+    print_bench_avg_mtp(
+        &samples,
+        &label,
+        depth,
+        "",
+        reps,
+        json,
+        workload.label(),
+        mtp.as_ref(),
+        Some(&placement),
+    );
+    Ok(())
+}
+
+/// What [`bench_mtp_tg`] measured.
+struct MtpBenchStats {
+    n_gen: usize,
+    ts: f64,
+    alpha: f64,
+    draft_pct: f64,
+    verify_pct: f64,
+    catchup_pct: f64,
+}
+
+/// The one sentence (~10 tokens/rep) every MTP measurement decodes from, on BOTH engines
+/// ([`bench_mtp_tg`] for infr, `ModelBench::MTP_PROMPT` → llama-cli `-no-cnv` for the oracle) —
+/// α is content-sensitive, so cross-engine mtp ratios are only meaningful on shared
+/// un-templated content. [`dg_bench_run`] builds its synthetic prompt from it too.
+pub const MTP_SENTENCE: &str = "The quick brown fox jumps over the lazy dog. ";
+
+/// The workload a bench reports for a decode of [`MTP_SENTENCE`] repeated: the MTP segment of a
+/// result line, and a diffusion-gemma bench ([`dg_bench_run`]).
+const SENTENCE_WORKLOAD: &str = "sentence";
+
+/// The MTP-spec-decode measurement `infr bench` reports alongside the baseline tg rate — for models
+/// whose GGUF ships an MTP head. Runs [`infr_llama::mtp::generate_mtp_spec_vulkan_timed`] on a
+/// synthetic text prompt sized to match `-p`/`-d` (the same "repeat a fixed sentence to ~N tokens"
+/// convention `dg_bench_run` follows — the MTP driver takes a rendered PROMPT, not raw token ids,
+/// unlike `bench_vulkan`'s dummy-id arm), once per rep (no persistent MTP session yet —
+/// `docs/models/mtp.md`'s "No cross-turn reuse" limit: `generate_mtp_spec_vulkan`'s per-call fresh
+/// trunk+head — so each rep re-pays the full weight upload; keep `-r` small for this arm), and
+/// aggregates the per-cycle draft/verify/catchup wall time into phase shares + the accept rate
+/// (alpha) via [`infr_llama::mtp::MtpTiming`].
+fn bench_mtp_tg(
+    model: &infr_llama::SeamModel,
+    n_prompt: usize,
+    depth: usize,
+    n_gen: usize,
+    reps: usize,
+    cfg: &Config,
+) -> anyhow::Result<MtpBenchStats> {
+    let head = infr_llama::mtp::load_mtp_head(model.gguf(), model.config())?;
+    let want = (n_prompt + depth).max(1);
+    let prompt = MTP_SENTENCE.repeat(want.div_ceil(10));
+    let mut samples = Vec::with_capacity(reps.max(1));
+    let mut timing = infr_llama::mtp::MtpTiming::default();
+    // Backend selection mirrors the rest of the CLI: a Metal pick (`--dev metal` /
+    // `INFR_DEV=metal`) routes the MTP driver onto the Apple-GPU trunk+head (issue #39 — measuring
+    // Metal's accept rate needs the Metal timed path, not Vulkan's), everything else stays on
+    // Vulkan. Timed fns share a signature.
+    let use_metal = matches!(selected_backend(cfg)?, Backend::Metal);
+    for _ in 0..reps.max(1) {
+        let (stats, t) = if use_metal {
+            #[cfg(target_os = "macos")]
+            {
+                infr_llama::mtp::generate_mtp_spec_metal_timed(
+                    model,
+                    &head,
+                    &prompt,
+                    n_gen,
+                    None,
+                    |_| {},
+                )?
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return Err(metal_unavailable());
+            }
+        } else {
+            infr_llama::mtp::generate_mtp_spec_vulkan_timed(
+                model,
+                &head,
+                &prompt,
+                n_gen,
+                None,
+                |_| {},
+            )?
+        };
+        samples.push(stats.n_gen as f64 / stats.decode_secs.max(1e-9));
+        timing.add(&t);
+    }
+    let ts = samples.iter().sum::<f64>() / samples.len().max(1) as f64;
+    let (draft_pct, verify_pct, catchup_pct) = timing.phase_shares();
+    Ok(MtpBenchStats {
+        n_gen,
+        ts,
+        alpha: timing.alpha(),
+        draft_pct,
+        verify_pct,
+        catchup_pct,
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MetalBenchMetric {
+    Prompt,
+    Decode,
+    Turn,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MetalBenchShape {
+    max_ctx: usize,
+    depth_warm_prompt: Option<usize>,
+    measured_prompt: usize,
+    measured_gen: usize,
+    tokens: usize,
+    metric: MetalBenchMetric,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn metal_bench_shape(
+    n_prompt: usize,
+    n_gen: usize,
+    depth: usize,
+    pg: Option<(usize, usize)>,
+) -> MetalBenchShape {
+    let (p_eff, g_eff) = pg.unwrap_or((n_prompt, n_gen));
+    let depth_warm_prompt = (depth > 0).then_some(depth + 1);
+    let (measured_prompt, measured_gen, tokens, metric) = if let Some((p, g)) = pg {
+        (depth + p, g, p + g, MetalBenchMetric::Turn)
+    } else if n_gen > 0 {
+        (depth + 1, n_gen, n_gen, MetalBenchMetric::Decode)
+    } else {
+        // The runner batches all but the final prompt token. Include that frontier token so the
+        // timed graph contains exactly `n_prompt` rows.
+        (depth + n_prompt + 1, 0, n_prompt, MetalBenchMetric::Prompt)
+    };
+    MetalBenchShape {
+        max_ctx: depth + p_eff.max(1) + g_eff + 16,
+        depth_warm_prompt,
+        measured_prompt,
+        measured_gen,
+        tokens,
+        metric,
+    }
+}
+
+/// Metal twin of [`cmd_bench_cpu`]: same pp/tg/pg + depth methodology on the Apple-GPU seam
+/// backend (`SeamModel::bench_metal`). On non-macOS this arm is unreachable (the backend crate
+/// compiles to nothing), so the whole body is cfg-gated.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the shape of one bench and how to report it"
+)]
+fn cmd_bench_metal(
+    gguf: &Path,
+    tok: Option<&Path>,
+    n_prompt: usize,
+    n_gen: usize,
+    depth: usize,
+    pg: Option<(usize, usize)>,
+    reps: usize,
+    json: bool,
+    workload: &WorkloadArg,
+    cfg: &Arc<Config>,
+) -> anyhow::Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (
+            gguf, tok, n_prompt, n_gen, depth, pg, reps, json, workload, cfg,
+        );
+        Err(metal_unavailable())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let watch = infr_llama::WeightWatch::open_model(gguf)?;
+        let model = infr_llama::SeamModel::load_with(gguf, tok, cfg.clone())?;
+        let workload = workload.load(&model)?;
+        let shape = metal_bench_shape(n_prompt, n_gen, depth, pg);
+        // ONE session for warmup + every rep: backend, uploaded weights, compiled pipelines and
+        // the dequant/repack weight caches persist (each rep still measures a full prefill —
+        // the depth warm resets the materialized tokens). A fresh backend per rep re-paid those
+        // one-time costs inside the measurement.
+        let mut sess = model.metal_session(shape.max_ctx)?;
+        // One untimed warmup: build the weight caches and compile pipelines.
+        let _ = model.bench_metal(&mut sess, &workload, 8, 2, true, false);
+        let reuse_depth =
+            depth > 0 && model.config().can_truncate_to_depth() && pg.is_none_or(|(p, _)| p > 0);
+        if reuse_depth && let Some(warm_prompt) = shape.depth_warm_prompt {
+            let _ = model.bench_metal(&mut sess, &workload, warm_prompt, 0, true, false)?;
+        }
+        let mut samples = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            let reset_measured = if let Some(warm_prompt) = shape.depth_warm_prompt {
+                if !(reuse_depth && model.bench_metal_truncate_depth(&mut sess, depth)) {
+                    let _ = model.bench_metal(&mut sess, &workload, warm_prompt, 0, true, false)?;
+                }
+                false
+            } else {
+                true
+            };
+            let s = model.bench_metal(
+                &mut sess,
+                &workload,
+                shape.measured_prompt,
+                shape.measured_gen,
+                reset_measured,
+                true,
+            )?;
+            let secs = match shape.metric {
+                MetalBenchMetric::Prompt => s.prompt_secs,
+                MetalBenchMetric::Decode => s.decode_secs,
+                MetalBenchMetric::Turn => s.prompt_secs + s.decode_secs,
+            };
+            let ts = shape.tokens as f64 / secs.max(1e-9);
+            samples.push(ts);
+        }
+        let label = if let Some((p, g)) = pg {
+            format!("pg{p}+{g}")
+        } else if shape.metric == MetalBenchMetric::Decode {
+            format!("tg{n_gen}")
+        } else {
+            format!("pp{n_prompt}")
+        };
+        // MTP arm: twin of the Vulkan path's arm — a model shipping an MTP head gets its
+        // self-speculative Metal decode (accept rate + phase split) measured alongside the baseline
+        // tg above. `bench_mtp_tg` reads the resolved backend (Metal here, via INFR_DEV) to route
+        // onto the Metal timed driver. Models without a head keep `mtp = None` → byte-identical.
+        let mtp = if infr_llama::mtp::mtp_enabled()
+            && pg.is_none()
+            && n_gen > 0
+            && model.config().n_layer_nextn > 0
+        {
+            Some(bench_mtp_tg(&model, n_prompt, depth, n_gen, reps, cfg)?)
+        } else {
+            None
+        };
+        // Numbers measured against a mapping whose file moved under it are not numbers. Checked
+        // before REPORTING rather than before running, so the whole timed window is covered.
+        watch.check()?;
+        print_bench_avg_mtp(
+            &samples,
+            &label,
+            depth,
+            " [metal]",
+            reps,
+            json,
+            workload.label(),
+            mtp.as_ref(),
+            None, // Metal has no Vulkan placement ladder / submit splitter to report.
+        );
+        Ok(())
+    }
+}
+
+/// CPU-backend bench (`infr bench -ngl 0`): the GPU bench's pp/tg/pg metrics on the agnostic CPU
+/// reference path, using `SeamModel`'s token-level timing — directly comparable to `llama-bench
+/// -ngl 0`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the shape of one bench and how to report it"
+)]
+fn cmd_bench_cpu(
+    gguf: &Path,
+    tok: Option<&Path>,
+    n_prompt: usize,
+    n_gen: usize,
+    depth: usize,
+    pg: Option<(usize, usize)>,
+    reps: usize,
+    json: bool,
+    workload: &WorkloadArg,
+    cfg: &Arc<Config>,
+) -> anyhow::Result<()> {
+    let watch = infr_llama::WeightWatch::open_model(gguf)?;
+    let model = infr_llama::SeamModel::load_with(gguf, tok, cfg.clone())?;
+    let workload = workload.load(&model)?;
+    let measure_tg = pg.is_none() && n_gen > 0;
+    // Each rep warms the KV to `depth` untimed and times only what follows; `bench_cpu` runs one
+    // discarded warm rep first, which builds the model's CPU resident (backend, bound weights,
+    // their caches and any paged arena) that every timed rep then reuses, as llama-bench's warmup.
+    let samples = model.bench_cpu(&workload, n_prompt, n_gen, depth, pg, reps)?;
+    let label = if let Some((p, g)) = pg {
+        format!("pg{p}+{g}")
+    } else if measure_tg {
+        format!("tg{n_gen}")
+    } else {
+        format!("pp{n_prompt}")
+    };
+    // Numbers measured against a mapping whose file moved under it are not numbers. Checked
+    // before REPORTING rather than before running, so the whole timed window is covered.
+    watch.check()?;
+    print_bench_avg(
+        &samples,
+        &label,
+        depth,
+        " [cpu]",
+        reps,
+        json,
+        workload.label(),
+        None,
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "bench_tests.rs"]
+mod tests;

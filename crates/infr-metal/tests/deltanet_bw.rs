@@ -1,5 +1,5 @@
 //! Probe: device vs host DeltaNet + Conv1dSilu at qwen35 layer shapes (one linear-attention
-//! sublayer). `INFR_METAL_NODELTA=1` forces the host path for the comparison:
+//! sublayer). `INFR_METAL_DELTANET=0` forces the host path for the comparison:
 //! `cargo test -p infr-metal --release --test deltanet_bw -- --ignored --nocapture`.
 #![cfg(target_os = "macos")]
 
@@ -8,14 +8,10 @@ use infr_core::graph::{Graph, Op};
 use infr_core::tensor::{DType, TensorDesc};
 use infr_metal::MetalBackend;
 
-fn randv(n: usize, mut seed: u64) -> Vec<f32> {
+fn randv(n: usize, seed: u64) -> Vec<f32> {
+    let mut rng = rngr::Lcg64::new(seed);
     (0..n)
-        .map(|_| {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((seed >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-        })
+        .map(|_| ((rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32) - 0.5)
         .collect()
 }
 
@@ -94,9 +90,9 @@ fn deltanet_layer_wall() {
         }
         be.sync().unwrap();
         let per = t0.elapsed().as_secs_f64() / reps as f64;
-        // S6: read the label off the backend's OWN config (`kernels.metal.deltanet`) so it cannot
+        // Read the label off the backend's OWN config (`kernels.metal.deltanet`) so it cannot
         // disagree with the arm that ran. `MetalBackend::new()` still folds the environment, so
-        // `INFR_METAL_NODELTA=1 cargo test …` drives this exactly as before.
+        // `INFR_METAL_DELTANET=0 cargo test …` drives this exactly as before.
         let path = if be.cfg().kernels.metal.deltanet {
             "device"
         } else {

@@ -5,24 +5,26 @@
 // (q-tile, head, split) emits an UN-normalized online-softmax partial: Os (running Σ exp(s-m)·v),
 // m (running max), l (running sum). attn_flash_combine merges splits per (row,head). No race: each
 // partial writes a disjoint [split] slice; combine only reads. Q/K/V f16, partials f32. hd%16,hd<=128.
-// BM_TILE (query rows/tile) is a build knob: shared scratch = BM*908 B. BM=64 → 58112 B (64 KB
-// device); BM=32 → 29056 B (NVIDIA 48 KB / MoltenVK 32 KB). Recorder picks the tile from
+// BM_TILE (query rows/tile) is a build knob: shared scratch = BM*940 B (with the masked V tiles,
+// attn_flash_vtile.glsl; the -DSTAGE builds have the slab below instead). BM=64 → 60160 B (64 KB
+// device); BM=32 → 30080 B (NVIDIA 48 KB / MoltenVK 32 KB). Recorder picks the tile from
 // maxComputeSharedMemorySize; workgroup = (BM/16) subgroups of 32. (See attn_flash_warp.comp.)
 //
 // SHMEM STAGING (Levers 2 & 5, kv-decode-perf-levers). Two opt-in build variants stage the K/V tile
 // into a shared `KVstg` slab and `coopMatLoad` FROM shmem (ds_load) instead of direct-from-descriptor:
-//   -DSTAGE            (INFR_FLASH_STAGE=1): f16 K/V copied into KVstg, then coopMatLoad from shmem.
+//   -DSTAGE            (`attn_flash.stage`): f16 K/V copied into KVstg, then coopMatLoad from shmem.
 //                      The reuse experiment (Lever 5).
-//   -DSTAGE -DDEQUANT -DFMT_* (INFR_FLASH_DEQUANT=1): the K/V cache is a quantized GGUF block cache
+//   -DSTAGE -DDEQUANT -DFMT_* (`attn_flash.dequant`): the K/V cache is a quantized GGUF block cache
 //                      (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0); each 32-elem sub-block is decoded to f16 IN the
 //                      stage via native_decode's coalesced scale-once `dqblk` (Lever 2), so quantized
 //                      KV prefill SKIPS the separate dequant_kv_f16 prepass + its f16 scratch.
 // OCCUPANCY: the slab is a 32-WIDE COLUMN BLOCK (KVstg[BN*32], 4096 B), ONE buffer REUSED for K then
 // V — mirrors llama.cpp flash_attn_cm1's single `kvsh` sub-tile rather than a full Bc×hd K+V stage
-// (which halved occupancy → 2x slower, kv-u64-campaign slice-4). BM=64 default 58112 B → staged
-// 62208 B (still 1 stage-slab under the 64 KB cap). The stage is 32-wide because native_decode's
-// `dqblk` decodes 32 contiguous elements per call (one GGUF sub-block, scale decoded once); each slab
-// feeds two coopmat 16-wide kf/ct tiles. Q stays direct (query tile, small, always f16).
+// (which halved occupancy → 2x slower, kv-u64-campaign slice-4). BM=64: 58112 B of tile scratch →
+// staged 62208 B (still 1 stage-slab under the 64 KB cap). The stage is 32-wide because
+// native_decode's `dqblk` decodes 32 contiguous elements per call (one GGUF sub-block, scale
+// decoded once); each slab feeds two coopmat 16-wide kf/ct tiles. Q stays direct (query tile,
+// small, always f16).
 #ifndef BM_TILE
 #define BM_TILE 64
 #endif
@@ -31,6 +33,13 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : require
+#include "wave64.glsl"
+#extension GL_GOOGLE_include_directive : require
+#include "shared_limits.glsl"
+#include "attn_flash_vtile.glsl"
+#include "attn_flash_rescale.glsl"
+#include "attn_flash_softmax.glsl"
+#include "attn_flash_thread_row.glsl"
 
 layout(local_size_x = (BM_TILE * 2), local_size_y = 1, local_size_z = 1) in;
 
@@ -46,6 +55,7 @@ layout(push_constant) uniform PC {
     uint pos_offset;
     uint n_splits;
     uint ksplit;    // kv elements per split (multiple of BN)
+    float scale;    // score scale; 0 -> 1/sqrt(hd)
 #ifdef KV_COOPMAT_BDA
     // -DKV_COOPMAT_BDA build (#74 slice 4 resurrection): K/V cache base device addresses, uvec2-split
     // (avoids 8-byte push align) — see kv_addr.glsl. K binding 1 / V binding 2 become INERT (bound
@@ -89,13 +99,15 @@ layout(binding = 5) writeonly buffer PLB { float pl[]; };   // [n_splits, mpad, 
 
 shared float Ss[BM * BN];
 shared float16_t Ps[BM * BN];
-shared float Os[BM * 128u];
+shared float Os[BM * ATTN_FLASH_MAX_HD];
 shared float mrow[BM];
 shared float lrow[BM];
 shared float corr[BM];
 #if defined(STAGE)
 // 32-wide K-or-V column slab, reused K→V within a kv0 block. 4096 B (BN*32*2).
 shared float16_t KVstg[BN * 32u];
+#else
+shared float16_t Vt[(BM / 16u) * 256u]; // a masked V tile per subgroup (attn_flash_vtile.glsl)
 #endif
 
 void main() {
@@ -107,7 +119,7 @@ void main() {
     uint li = gl_LocalInvocationIndex;
     uint sg = gl_SubgroupID;
     uint hd = pc.hd;
-    float scale = 1.0 / sqrt(float(hd));
+    float scale = pc.scale > 0.0 ? pc.scale : 1.0 / sqrt(float(hd));
 #ifdef KV_COOPMAT_BDA
     // Wave-uniform K/V cache base pointers, set ONCE (kv_addr.glsl). coopMatLoad adds the u32
     // element offset + row stride below → the base stays scalar-uniform (the slice-4 spelling).
@@ -196,40 +208,22 @@ void main() {
         barrier();
 #endif
 
-        if (li < BM) {
-            uint r = li;
-            uint qpos = pc.pos_offset + qr0 + r;
-            float rmax = mrow[r];
-            for (uint j = 0u; j < BN; j++) {
-                uint kpos = kv0 + j;
-                float s = (kpos > qpos || kpos >= pc.kv_len) ? -1e30 : Ss[r * BN + j] * scale;
-                Ss[r * BN + j] = s;
-                rmax = max(rmax, s);
-            }
-            float cf = exp(mrow[r] - rmax);
-            float rsum = 0.0;
-            for (uint j = 0u; j < BN; j++) {
-                float p = exp(Ss[r * BN + j] - rmax);
-                Ps[r * BN + j] = float16_t(p);
-                rsum += p;
-            }
-            lrow[r] = lrow[r] * cf + rsum;
-            mrow[r] = rmax;
-            corr[r] = cf;
-        }
+        FLASH_THREAD_ROW_SOFTMAX
         barrier();
 
-        for (uint i = li; i < BM * hd; i += gl_WorkGroupSize.x) { Os[i] *= corr[i / hd]; }
-        barrier();
+        FLASH_RESCALE_O(hd)
 
 #if defined(STAGE)
         // ---- PV (staged): O += P·V. Stage a 32-wide V out-dim slab; two out-dim tiles per slab. ----
+        // Keys from vlim on are masked for every row of the tile: staged as 0, since 0·V is NaN
+        // where V is not finite (attn_flash_vtile.glsl).
+        uint vlim = min(pc.kv_len, qmax + 1u);
         for (uint dcol = 0u; dcol < hd; dcol += 32u) {
 #if defined(DEQUANT)
             g_kv_sel = 1u;
             for (uint kvl = li; kvl < BN; kvl += gl_WorkGroupSize.x) {
                 float vv[32];
-                if (kv0 + kvl < pc.kv_len) {
+                if (kv0 + kvl < vlim) {
                     dqblk((kv0 + kvl) * pc.nkv * hd + kvh * hd + dcol, vv);
                     for (uint w = 0u; w < 32u; w++) { KVstg[kvl * 32u + w] = float16_t(vv[w]); }
                 } else {
@@ -240,7 +234,7 @@ void main() {
             for (uint i = li; i < BN * 32u; i += gl_WorkGroupSize.x) {
                 uint kvl = i / 32u;
                 uint dl = i % 32u;
-                KVstg[i] = (kv0 + kvl < pc.kv_len)
+                KVstg[i] = (kv0 + kvl < vlim)
                     ? v[(kv0 + kvl) * pc.nkv * hd + kvh * hd + dcol + dl]
                     : float16_t(0.0);
             }
@@ -265,19 +259,40 @@ void main() {
             barrier();
         }
 #else
+        // Keys from vlim on are masked for all 16 rows of this subgroup.
+        uint vlim = min(pc.kv_len, pc.pos_offset + qr0 + sg * 16u + 16u);
         for (uint ct = 0u; ct < hd; ct += 16u) {
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
             coopMatLoad(acc, Os, (sg * 16u) * hd + ct, hd, gl_CooperativeMatrixLayoutRowMajor);
-            for (uint kf = 0u; kf < BN; kf += 16u) {
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
-                coopMatLoad(A, Ps, (sg * 16u) * BN + kf, BN,
-                            gl_CooperativeMatrixLayoutRowMajor);
-                // Direct global V read (default arm): same bounded over-read as the K load above —
-                // rows past kv_len stay inside the row-capacity allocation and carry a 0 P weight.
-                coopMatLoad(B, VMAT, (kv0 + kf) * pc.nkv * hd + kvh * hd + ct,
-                            pc.nkv * hd, gl_CooperativeMatrixLayoutRowMajor);
-                acc = coopMatMulAdd(A, B, acc);
+            if (kv0 + BN <= vlim) {
+                for (uint kf = 0u; kf < BN; kf += 16u) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+                    coopMatLoad(A, Ps, (sg * 16u) * BN + kf, BN,
+                                gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(B, VMAT, (kv0 + kf) * pc.nkv * hd + kvh * hd + ct,
+                                pc.nkv * hd, gl_CooperativeMatrixLayoutRowMajor);
+                    acc = coopMatMulAdd(A, B, acc);
+                }
+            } else {
+                // A block holding keys masked for every row of this subgroup (past kv_len, or
+                // past its rows' causal ends): their P is 0, but their V must not be read in.
+                // The same sums in the same order, with the tile straddling vlim staged and the
+                // tiles past it skipped (attn_flash_vtile.glsl).
+                for (uint kf = 0u; kf < BN && kv0 + kf < vlim; kf += 16u) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+                    coopMatLoad(A, Ps, (sg * 16u) * BN + kf, BN,
+                                gl_CooperativeMatrixLayoutRowMajor);
+                    if (kv0 + kf + 16u > vlim) {
+                        VT_STAGE(VMAT, kv0 + kf, vlim, kvh * hd + ct, pc.nkv * hd)
+                        coopMatLoad(B, Vt, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                    } else {
+                        coopMatLoad(B, VMAT, (kv0 + kf) * pc.nkv * hd + kvh * hd + ct,
+                                    pc.nkv * hd, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                    acc = coopMatMulAdd(A, B, acc);
+                }
             }
             coopMatStore(acc, Os, (sg * 16u) * hd + ct, hd,
                          gl_CooperativeMatrixLayoutRowMajor);
@@ -286,15 +301,25 @@ void main() {
 #endif
     }
 
-    // Emit UN-normalized partial for this split (combine merges + normalizes).
-    for (uint i = li; i < BM * hd; i += gl_WorkGroupSize.x) {
-        uint r = i / hd;
-        uint d = i % hd;
-        po[(split * pc.q_len + (qr0 + r)) * pc.nh * hd + h * hd + d] = Os[i];
-    }
-    if (li < BM) {
-        uint idx = (split * pc.q_len + (qr0 + li)) * pc.nh + h;
-        pm[idx] = mrow[li];
-        pl[idx] = lrow[li];
+    if (pc.n_splits == 1u) {
+        // Single split: normalize directly into `po` (bound to the final output) and skip pm/pl.
+        for (uint i = li; i < BM * hd; i += gl_WorkGroupSize.x) {
+            uint r = i / hd;
+            uint d = i % hd;
+            float l = lrow[r];
+            po[(qr0 + r) * pc.nh * hd + h * hd + d] = (l > 0.0) ? Os[i] / l : 0.0;
+        }
+    } else {
+        // Emit UN-normalized partial for this split (combine merges + normalizes).
+        for (uint i = li; i < BM * hd; i += gl_WorkGroupSize.x) {
+            uint r = i / hd;
+            uint d = i % hd;
+            po[(split * pc.q_len + (qr0 + r)) * pc.nh * hd + h * hd + d] = Os[i];
+        }
+        if (li < BM) {
+            uint idx = (split * pc.q_len + (qr0 + li)) * pc.nh + h;
+            pm[idx] = mrow[li];
+            pl[idx] = lrow[li];
+        }
     }
 }

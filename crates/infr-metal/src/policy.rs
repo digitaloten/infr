@@ -1,0 +1,431 @@
+//! The pure selection and refusal logic the executor calls, free of Metal types so it also builds
+//! and is tested off macOS: `tests/policy.rs` includes this file by path, which is how a Linux run
+//! checks it.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The key entries per lane (`KPL`) the DeltaNet kernels are instantiated for, in the order of
+/// the executor's per-variant kernel name lists. The 32 lanes of a simdgroup split a key head, so
+/// a head runs only on the instantiation whose `KPL * 32` is exactly its width.
+pub const DELTANET_KPL: [usize; 4] = [1, 2, 4, 8];
+
+/// Index into [`DELTANET_KPL`] of the DeltaNet kernel instantiation for key-head width `kd`, or
+/// `None` when no instantiation fits it and the op must take the host path. A wider instantiation
+/// is never a fallback: its lanes would walk `lane * KPL + j` past `kd`, into the next head's
+/// state.
+pub fn deltanet_kpl_index(kd: usize) -> Option<usize> {
+    DELTANET_KPL.iter().position(|&kpl| kpl * 32 == kd)
+}
+
+/// The two f16 flash prefill kernel shapes, which read the KV cache in different block sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlashKernel {
+    /// `attnflash_f16kv`: one simdgroup per 8-query tile, two 8-row score fragments per step.
+    Single,
+    /// `attnflash2_f16kv_*` / `attnflash2_c128_*`: cooperative, 8-row KV fragments.
+    Coop,
+}
+
+/// KV rows a causal f16 flash prefill kernel reads for `rows` queries starting at position `pos`
+/// — exactly, from the kernels' loops. The extra rows past the newest key are multiplied by P = 0
+/// for their V only after `flash_v_frag` stages that V as zero, so they need not hold finite V
+/// values; they must still EXIST in the bound buffer, because it is the K fragment loads (the score
+/// stage) that read them, and a K row is read before any masking applies.
+///
+/// - `Single`: each full 8-query tile loads 16-row blocks from a 16-aligned start while the block
+///   start is at or before the tile's newest key, so the last full tile (newest key
+///   `pos + floor8(rows) - 1`) reads to the 16-row boundary past it. A partial last tile runs a
+///   serial per-query loop that stops at its own newest key, `pos + rows - 1`.
+/// - `Coop`: 8-row fragments from a block-aligned start, skipped once they begin past the
+///   newest key, so reads end at the 8-row boundary past `pos + rows - 1`.
+pub fn flash_kv_rows_read(kernel: FlashKernel, pos: usize, rows: usize) -> usize {
+    match kernel {
+        FlashKernel::Single => {
+            let full = rows / 8 * 8;
+            let tiles = if full > 0 {
+                (pos + full).next_multiple_of(16)
+            } else {
+                0
+            };
+            tiles.max(pos + rows)
+        }
+        FlashKernel::Coop => (pos + rows).next_multiple_of(8),
+    }
+}
+
+/// Can `kernel` run `rows` queries at `pos` over K/V buffers holding `cap_rows` rows?
+pub fn flash_kv_reads_fit(kernel: FlashKernel, pos: usize, rows: usize, cap_rows: usize) -> bool {
+    flash_kv_rows_read(kernel, pos, rows) <= cap_rows
+}
+
+/// The multiple Metal's KV caches (and the f16 dequant scratch) round their row capacity up to:
+/// the largest flash block, so a cache holding the context rounded up to it holds every row
+/// either flash kernel reads for any prefill that fits the context.
+pub const KV_ROW_ALIGN: usize = 16;
+
+/// The attention kernel families the executor chooses between for a cache read as f16 (natively
+/// or through the dequant scratch) or f32. The q8, native-q4 and canvas paths are decided before
+/// this; the executor maps each family to its kernel name for the head size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttnKernel {
+    /// Cooperative flash at 128 KV positions per step (the 4-row, many-head, hd 128 shape).
+    Flash2C128,
+    /// Cooperative flash, per head-size instantiation (hd 64/128/256).
+    Flash2,
+    /// Single-simdgroup flash (any hd % 8 == 0 up to 128).
+    Flash,
+    /// Vector flash for long-context decode (hd 64/128/256).
+    Vec,
+    /// 32-way split-KV.
+    Split32,
+    /// 8-way split-KV.
+    Split,
+    /// One simdgroup per (query, head).
+    Plain,
+}
+
+/// A pipeline [`select_attention`] asks the device about: does it exist and take the threadgroup
+/// width its kernel needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttnPipe {
+    Flash2C128,
+    Flash2,
+    Vec,
+    Split32,
+    Split,
+}
+
+/// The launch shape [`select_attention`] routes on.
+#[derive(Clone, Copy, Debug)]
+pub struct AttnShape {
+    /// The kernels read f16 K/V (an f16 cache or the dequant scratch); f32 otherwise.
+    pub(crate) f16: bool,
+    pub(crate) rows: usize,
+    pub(crate) n_head: usize,
+    pub(crate) kv_len: usize,
+    pub(crate) head_dim: usize,
+    /// Position of the first query row.
+    pub(crate) pos: usize,
+    /// Rows the bound K and V buffers both hold.
+    pub(crate) kv_cap_rows: usize,
+}
+
+/// The attention kernel family for `s`. `usable` answers whether a pipeline can run; it is asked
+/// in routing order. The four-row cooperative pipeline is asked about only once its shape
+/// conditions hold; the standard cooperative one is asked about for every head size it is
+/// instantiated for, whatever the launch.
+///
+/// Wide launches on an f16 cache take flash: cooperative where its head size is instantiated and
+/// its pipeline fits, else single-simdgroup (which tops out at hd 128) — each only when the bound
+/// buffers hold every row it reads ([`flash_kv_reads_fit`]). Otherwise the split-KV family serves
+/// short-launch or long-context shapes (vector flash first on f16, then 32-way, then 8-way, each
+/// gated on its pipeline) and the plain kernel the rest.
+pub fn select_attention<E>(
+    s: &AttnShape,
+    mut usable: impl FnMut(AttnPipe) -> Result<bool, E>,
+) -> Result<AttnKernel, E> {
+    let (rows, nh, kv_len, hd) = (s.rows, s.n_head, s.kv_len, s.head_dim);
+    let fits = |k| flash_kv_reads_fit(k, s.pos, rows, s.kv_cap_rows);
+    let instantiated = matches!(hd, 64 | 128 | 256);
+    let flash2 = if s.f16
+        && rows == 4
+        && nh >= 16
+        && kv_len >= 64
+        && hd == 128
+        && usable(AttnPipe::Flash2C128)?
+    {
+        Some(AttnKernel::Flash2C128)
+    } else if instantiated && usable(AttnPipe::Flash2)? {
+        Some(AttnKernel::Flash2)
+    } else {
+        None
+    };
+    let flash2 = flash2.filter(|_| fits(FlashKernel::Coop));
+    let launch_wide = rows * nh >= 128;
+    let launch_four = rows == 4 && rows * nh >= 64 && flash2.is_some();
+    let prefer_flash = s.f16
+        && (launch_wide || launch_four)
+        && kv_len >= 64
+        && hd.is_multiple_of(8)
+        && (hd <= 128 || flash2.is_some());
+    if prefer_flash {
+        if let Some(k) = flash2 {
+            return Ok(k);
+        }
+        if fits(FlashKernel::Single) {
+            return Ok(AttnKernel::Flash);
+        }
+    }
+    let split = rows * nh < 128 || kv_len >= 128;
+    if s.f16 && split && kv_len >= 128 && instantiated && usable(AttnPipe::Vec)? {
+        return Ok(AttnKernel::Vec);
+    }
+    if split && kv_len >= 128 && hd <= 128 && usable(AttnPipe::Split32)? {
+        return Ok(AttnKernel::Split32);
+    }
+    if split && usable(AttnPipe::Split)? {
+        return Ok(AttnKernel::Split);
+    }
+    Ok(AttnKernel::Plain)
+}
+
+/// The capacity, in elements, to allocate for a pooled scratch buffer that holds `have` elements
+/// (`None`: nothing pooled yet) when an op needs `need`, on a device whose largest buffer holds
+/// `max` elements; `None` means the pooled buffer already fits and is reused. Growth at least
+/// doubles, so a request that grows by a little per call (the KV dequant prepass grows by one row
+/// per decode token) reallocates a logarithmic number of times over a generation rather than on
+/// every token; a first request, or a jump past double, gets exactly what it asked for. Doubling
+/// never takes a request that fits the device past `max`; one that does not fit is asked for as
+/// is, so the allocation error names its size.
+pub fn scratch_capacity(have: Option<usize>, need: usize, max: usize) -> Option<usize> {
+    match have {
+        Some(cap) if cap >= need => None,
+        Some(cap) => {
+            let grown = need.max(cap.saturating_mul(2));
+            Some(if need <= max { grown.min(max) } else { grown })
+        }
+        None => Some(need),
+    }
+}
+
+/// Can the executor's STATIC walk run `g` once per token, with only the bound positions buffer
+/// advanced, and decode each position correctly? `Ok` names the positions tensor the walk takes
+/// the live position from (it must be bound); `Err` says why not.
+///
+/// The walk patches a decode-shaped graph (one with a single-row `Attention`) from live state:
+/// it reads the position off the buffer bound to the first `QkNormRope`/`Rope`'s `positions`
+/// (`run_graph`'s `dynpos`) and overrides the baked `pos` of every single-row `WriteKv` and the
+/// baked `pos`/`kv_len` of every single-row `Attention` with it. Every other op either reads no
+/// position or reads one this override does not reach, and the match below decides each op by
+/// name, with no catch-all arm, so a new `Op` cannot be admitted without a decision here.
+pub fn static_walk_live_positions(
+    g: &infr_core::graph::Graph,
+) -> Result<infr_core::tensor::TensorId, &'static str> {
+    use infr_core::graph::{AttnMask, Op};
+    let positions = g
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            Op::QkNormRope { positions, .. } | Op::Rope { positions, .. } => Some(*positions),
+            _ => None,
+        })
+        .ok_or("no rope op names a positions buffer for the walk to read the live position from")?;
+    if !g
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::Attention { rows: 1, .. }))
+    {
+        return Err("no single-row attention, so the walk does not take the live position");
+    }
+    for op in &g.ops {
+        match op {
+            // Rope reads its positions per execute: the walk loads every bound Input afresh, and
+            // `ensure_device` uploads that load. QkNormRope's kernel reads the bound buffer
+            // itself. `neox`, `backward` and the frequency factors change the rotation, not where
+            // its position comes from.
+            Op::Rope { .. } | Op::QkNormRope { .. } => {}
+            // The walk overrides a single-row write's `pos`; a multi-row write keeps its baked
+            // rows.
+            Op::WriteKv { rows, .. } => {
+                if *rows != 1 {
+                    return Err("a multi-row WriteKv keeps its baked position");
+                }
+            }
+            Op::Attention {
+                rows,
+                mask,
+                key_bias,
+                comp,
+                ..
+            } => {
+                if *rows != 1 {
+                    return Err("a multi-row Attention keeps its baked position and length");
+                }
+                // A causal or sliding window is measured from the overridden `pos`; a canvas
+                // window's `lo` is a baked position.
+                if matches!(mask, AttnMask::Canvas { .. }) {
+                    return Err("a canvas Attention's window starts at a baked position");
+                }
+                // The score bias is `[rows, kv_len]` at the baked length (`TopkMask` makes it).
+                // Sinks are a per-head weight and read no position.
+                if key_bias.is_some() {
+                    return Err("an Attention key_bias is sized for the baked length");
+                }
+                // A compressed segment's committed length and bias are the baked step's.
+                if comp.is_some() {
+                    return Err("an Attention comp segment keeps its baked length");
+                }
+            }
+            // Each bakes a position or a length the walk does not override.
+            Op::Mla { .. } => return Err("Mla keeps its baked position and length"),
+            Op::TopkMask { .. } => return Err("TopkMask keeps its baked length"),
+            Op::LightningIndexer { .. } => {
+                return Err("LightningIndexer keeps its baked position and length");
+            }
+            Op::CompressPool { .. } => return Err("CompressPool pools a baked number of rows"),
+            Op::GatherRows { .. } => return Err("GatherRows gathers a baked number of rows"),
+            Op::AttnTemp { .. } => return Err("AttnTemp scales by its baked position"),
+            Op::Penalties { .. } => return Err("Penalties reads its baked position"),
+            // No position: elementwise, norms, projections, sampling, gathers, copies, MoE and
+            // the recurrent ops (whose state is the bound buffer, read and written in place).
+            Op::ActQuant { .. }
+            | Op::RmsNorm { .. }
+            | Op::RmsNormAdd { .. }
+            | Op::LayerNorm { .. }
+            | Op::Linear { .. }
+            | Op::Softmax { .. }
+            | Op::QkNorm { .. }
+            | Op::GatedRmsNorm { .. }
+            | Op::HyperConnectMix { .. }
+            | Op::HyperConnectPre { .. }
+            | Op::HyperConnectPost { .. }
+            | Op::GatedAct { .. }
+            | Op::GatedActFused { .. }
+            | Op::Add { .. }
+            | Op::AddBias { .. }
+            | Op::Scale { .. }
+            | Op::MulVec { .. }
+            | Op::Hadamard { .. }
+            | Op::Softcap { .. }
+            | Op::Argmax { .. }
+            | Op::ArgmaxProb { .. }
+            | Op::Sample { .. }
+            | Op::EbSample { .. }
+            | Op::EmbedGather { .. }
+            | Op::GatherI32 { .. }
+            | Op::Copy { .. }
+            | Op::CopyStrided { .. }
+            | Op::MoeFfn { .. }
+            | Op::MoeRoute { .. }
+            | Op::Conv1dSilu { .. }
+            | Op::ShortConv { .. }
+            | Op::HeadGate { .. }
+            | Op::DeltaNet { .. }
+            | Op::MoeSharedExpertAdd { .. } => {}
+        }
+    }
+    Ok(positions)
+}
+
+/// Is `op`'s routing one the MoE kernels and the host path implement? `Err` says what is missing.
+///
+/// Both paths select by softmax, renormalize the top-k and weight the expert outputs. A graph
+/// routed any other way would get the wrong experts or weights, so it is refused.
+pub fn check_moe_routing(op: &infr_core::graph::Op) -> Result<(), String> {
+    use infr_core::graph::{MoeGating, Op};
+    let Op::MoeFfn {
+        gating,
+        norm_w,
+        weight_before,
+        exp_probs_b,
+        n_expert_groups,
+        n_expert_groups_used,
+        expert_ids,
+        ..
+    } = *op
+    else {
+        return Ok(());
+    };
+    if !matches!(gating, MoeGating::Softmax) || !norm_w || weight_before {
+        return Err(
+            "Metal MoeFfn: only softmax + renorm + output-weighting supported (this model's MoE \
+             routing runs on the Vulkan or CPU backend)"
+                .into(),
+        );
+    }
+    // Sigmoid-gated DeepSeek V3 fails the gating check, but softmax with expert groups is a
+    // legal deepseek2 config that would otherwise route without the group mask.
+    if n_expert_groups > 1 {
+        return Err(format!(
+            "Metal MoeFfn: group-limited routing is unimplemented here (expert groups: \
+             {n_expert_groups}, used: {n_expert_groups_used}) — run this model on the CPU or \
+             Vulkan backend"
+        ));
+    }
+    // Hash routing supplies the selection outright, so the selection-only bias has nothing to
+    // act on: the same exclusion the CPU reference enforces.
+    if expert_ids.is_some() && exp_probs_b.is_some() {
+        return Err(
+            "Metal MoeFfn: expert_ids (hash routing) supplies the selection — exp_probs_b has \
+             nothing to select"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// The op fields the Vulkan or CPU backend reads and no Metal kernel does: strided inputs and
+/// the softmax's scale buffer. The runner does not set them on a Metal graph, and ignoring one
+/// would give wrong values, so it is refused.
+pub fn check_implemented_fields(op: &infr_core::graph::Op) -> Result<(), String> {
+    use infr_core::graph::Op;
+    let why = match *op {
+        Op::QkNorm { x_stride, .. } if x_stride != 0 => {
+            "Metal QkNorm: x_stride is not supported (the runner emits packed rows)"
+        }
+        Op::Rope { x_stride, .. } if x_stride != 0 => {
+            "Metal Rope: x_stride is not supported (the runner emits packed rows)"
+        }
+        Op::DeltaNet { src_stride, .. } if src_stride != 0 => {
+            "Metal DeltaNet: src_stride is not supported (the runner emits packed q/k/v buffers)"
+        }
+        Op::Softmax {
+            scale_buf: Some(_), ..
+        } => "Metal Softmax: scale_buf is Vulkan-only, unimplemented here",
+        _ => return Ok(()),
+    };
+    Err(why.into())
+}
+
+/// The code `gated_act` in `shaders/rope_ffn.metal` switches on to pick `act`'s arm.
+pub fn gated_act_code(act: infr_core::graph::Activation) -> u32 {
+    use infr_core::graph::Activation;
+    match act {
+        Activation::Silu => 0,
+        Activation::Gelu => 1,
+        Activation::Sigmoid => 2,
+        Activation::ReluSquared => 3,
+    }
+}
+
+/// Refuses a SwiGLU clamp on an activation that defines none, as the CPU backend does. `op` names
+/// the op in the message.
+pub fn check_gated_clamp(
+    op: &str,
+    act: infr_core::graph::Activation,
+    swiglu_clamp: Option<f32>,
+) -> Result<(), String> {
+    use infr_core::graph::Activation;
+    if swiglu_clamp.is_some() && matches!(act, Activation::Sigmoid | Activation::ReluSquared) {
+        return Err(format!(
+            "metal Op::{op}: swiglu_clamp is defined for the gated SiLU/GELU forms only \
+             (llama.cpp clamps in its LLM_FFN_SILU arm); got {act:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// The identity of one `MetalBackend`, which every buffer it allocates carries. A backend answers
+/// for its own buffers only, so it refuses any other's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackendId(u64);
+
+impl BackendId {
+    /// An identity no other backend of this process has.
+    pub fn fresh() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Refuses a buffer that `owner` allocated, when that is not this backend.
+    pub fn check_owns(self, owner: Self) -> Result<(), String> {
+        if self == owner {
+            return Ok(());
+        }
+        Err("metal backend: the buffer belongs to another MetalBackend".into())
+    }
+}
+
+#[cfg(test)]
+#[path = "policy/policy_tests.rs"]
+mod tests;

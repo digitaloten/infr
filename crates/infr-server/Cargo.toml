@@ -1,15 +1,21 @@
 [package]
 name = "infr-server"
+description = "OpenAI-compatible HTTP server for the infr LLM inference engine"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+authors.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 infr-core.workspace = true
-infr-engine.workspace = true
+infr-chat.workspace = true
 axum.workspace = true
-tower-http.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

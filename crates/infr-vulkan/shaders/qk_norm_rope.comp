@@ -6,6 +6,7 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PC {
+    // `theta` is unused here: the frequencies come from the bound `rf` table.
     uint rows; uint nheads; uint hd; uint rope_dim; float theta; uint rope_pos; uint out_base; float eps;
     // Fused-K cache write, dyn mode only: the cache's ROW capacity (an SWA ring cache recycles
     // rows the window mask already excludes — the write row is pos % kcap, identity on a
@@ -23,14 +24,30 @@ layout(push_constant) uniform PC {
 } pc;
 layout(binding = 0) readonly buffer XB { float x[]; };
 layout(binding = 1) readonly buffer NB { float nw[]; };
+// The per-pair frequencies (`rope_dim/2` floats, `rf`): the CPU reference's `rope_freqs` table for
+// this op's theta and rope_dim, built on the host (`VulkanBackend::rope_freq_table`), so the angle
+// `pos * rf[p]` is the CPU's. It binds after the inputs and before the optional `ff` and the output
+// `y`, which stays last for the recorder's reads|writes split.
 #ifdef USE_PARAMS
 // Record-once decode: pos comes from a host-updated params SSBO instead of a push constant, so the
 // command buffer can be replayed across tokens. `pc.rope_pos` is unused; `pc.out_base` is the 0/1
-// out_base multiplier (Q→0, K→pos). Output `y` moves to binding 3 (params takes binding 2) so the
-// recorder's reads|writes split stays output-last. With FREQ_FACTORS (gemma4 full-attention layers
-// replayed), `ff` takes binding 3 and `y` shifts to binding 4 — still output-last.
+// out_base multiplier (Q→0, K→pos). Params take binding 2, `rf` binding 3, then (gemma4
+// full-attention layers replayed, FREQ_FACTORS) `ff` binding 4, and `y` last.
 layout(binding = 2) readonly buffer PB { uint p_pos; uint p_kvlen; };
+layout(binding = 3) readonly buffer RF { float rf[]; };
 #ifdef FREQ_FACTORS
+layout(binding = 4) readonly buffer FF { float ff[]; };
+#ifndef KV_BDA
+layout(binding = 5) buffer YB { float16_t y[]; };
+#endif
+#elif !defined(KV_BDA)
+layout(binding = 4) buffer YB { float16_t y[]; };
+#endif
+#else
+layout(binding = 2) readonly buffer RF { float rf[]; };
+#ifdef FREQ_FACTORS
+// gemma4 full-attention layers use proportional RoPE: per-pair frequency divisors (most are huge →
+// those dims are left unrotated). `ff` takes binding 3 (read), `y` shifts to binding 4 (write).
 layout(binding = 3) readonly buffer FF { float ff[]; };
 #ifndef KV_BDA
 layout(binding = 4) buffer YB { float16_t y[]; };
@@ -38,15 +55,6 @@ layout(binding = 4) buffer YB { float16_t y[]; };
 #elif !defined(KV_BDA)
 layout(binding = 3) buffer YB { float16_t y[]; };
 #endif
-#elif defined(FREQ_FACTORS)
-// gemma4 full-attention layers use proportional RoPE: per-pair frequency divisors (most are huge →
-// those dims are left unrotated). `ff` takes binding 2 (read), `y` shifts to binding 3 (write).
-layout(binding = 2) readonly buffer FF { float ff[]; };
-#ifndef KV_BDA
-layout(binding = 3) buffer YB { float16_t y[]; };
-#endif
-#elif !defined(KV_BDA)
-layout(binding = 2) buffer YB { float16_t y[]; };
 #endif
 #ifdef KV_BDA
 #include "kv_addr.glsl"
@@ -55,7 +63,12 @@ layout(binding = 2) buffer YB { float16_t y[]; };
 #define KVW(idx, val) y[idx] = float16_t(val)
 #endif
 
-shared float xs[512]; // hd up to 512 (gemma4 full layers); 64 threads each handle hd/64 elements
+#include "rope_angle.glsl"
+
+// Widest head this kernel stages; the host refuses wider heads (`QK_NORM_ROPE_MAX_HD`, which this
+// file and the host are both built with). 64 threads each handle hd/64 elements.
+#include "shared_limits.glsl"
+shared float xs[QK_NORM_ROPE_MAX_HD];
 shared float red[64];
 
 void main() {
@@ -63,7 +76,11 @@ void main() {
     k_addr = kv_base(pc.d_lo, pc.d_hi);
 #endif
     uint t = gl_LocalInvocationID.x;
-    uint unit = gl_WorkGroupID.x;
+    // Flat workgroup index across `Recorder::dispatch_wide`'s 2-D split of a grid wider than
+    // `maxComputeWorkGroupCount[0]`; equal to `gl_WorkGroupID.x` when unsplit. A padding
+    // workgroup returns whole, before any barrier or subgroup op, so control flow stays uniform.
+    uint unit = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (unit >= pc.rows * pc.nheads) { return; }
     uint h = unit % pc.nheads;
     uint r = unit / pc.nheads;
     uint in_base = (r * pc.nheads + h) * pc.hd;
@@ -95,13 +112,14 @@ void main() {
         uint i1 = p + hf;
         float a = xs[i0] * scale * nw[i0];
         float b = xs[i1] * scale * nw[i1];
-        float freq = pow(pc.theta, -2.0 * float(p) / float(pc.rope_dim));
-        float ang = float(absp) * freq;
+        precise float ang = float(absp) * rf[p];
 #ifdef FREQ_FACTORS
-        ang /= ff[p]; // proportional rope: ff[p] huge → ang≈0 → this dim left unrotated
+        // proportional rope: ff[p] huge → ang≈0 → this dim left unrotated
+        ang = exact_div(ang, ff[p]);
 #endif
-        float s = sin(ang);
-        float co = cos(ang);
+        vec2 sc = rope_sincos(ang);
+        float s = sc.x;
+        float co = sc.y;
         KVW(out_base_idx + i0, a * co - b * s);
         KVW(out_base_idx + i1, a * s + b * co);
     }

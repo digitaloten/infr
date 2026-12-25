@@ -1,11 +1,12 @@
-//! Per-layer weight handles + the persistent seam session state ([`SeamKv`]/[`SeamWeights`]).
-//! Pure-move split of `seam.rs` — see `super` for the module overview.
-use super::sc::{DenoiseCache, SelfCondWeights};
-use super::{common_prefix_len, kv_fmt_bytes};
-use crate::Config;
-use anyhow::{anyhow, Result as AResult};
-use infr_core::backend::{Backend, Buffer, BufferUsage};
+//! Per-layer weight handles, and the uploaded weights they index ([`SeamWeights`]).
+use infr_core::backend::Buffer;
 use infr_core::tensor::{DType, TensorId};
+
+pub(super) use super::recurrent_ckpt::{
+    MtpDeltaCkpt, delta_snapshot_len, invalidate_delta, restore_delta, snapshot_delta,
+};
+pub(super) use super::session_state::alloc_dsv4_comp_bufs;
+pub use super::session_state::{SeamKv, SessionStable};
 
 /// FFN weight handles: a dense gated FFN, a qwen3moe routed-expert bank (router + stacked
 /// per-expert gate/up/down), or diffusion-gemma's dual FFN (dense ∥ MoE, summed).
@@ -31,10 +32,20 @@ pub(super) enum FfnW {
         /// DeepSeek V2+: per-layer router bias `[n_expert]` added to logits for selection only
         /// (the unbias'd probs are still used for routing weights). `None` = no bias.
         exp_probs_b: Option<TensorId>,
+        /// DeepSeek V4 HASH-routed layer: `ffn_gate_tid2eid.weight`, the I32
+        /// `[n_expert_used, n_vocab]` token-id → expert-id table. `Op::GatherI32` turns it plus the
+        /// graph's token-id Input into the `[batch, n_expert_used]` selection
+        /// `Op::MoeFfn::expert_ids` consumes.
+        ///
+        /// Mutually exclusive with `exp_probs_b` — `deepseek4.cpp` creates exactly one of them per
+        /// layer, and they occupy the SAME slot of the upload order (see `upload_moe`'s
+        /// `c.deepseek4` block and `declare_moe`). `None` on every other arch and on a bias-routed
+        /// V4 layer.
+        tid2eid: Option<TensorId>,
     },
     /// diffusion-gemma's per-layer dual FFN: a dense GeGLU branch (the "shared expert") ∥ a
     /// 128-expert MoE branch (fused `gate_up_exps` + per-expert `down_exps` scale), summed and
-    /// sandwich-normed. See the FFN wiring in `docs/diffusion-gemma.md`. `LayerW::ffn_norm` is the
+    /// sandwich-normed. See the FFN wiring in `docs/models/diffusion-gemma.md`. `LayerW::ffn_norm` is the
     /// dense branch's INPUT norm and `LayerW::post_ffw` the shared FINAL norm (both reused as-is —
     /// every gemma model already carries them); the fields below are the pieces unique to the
     /// dual-FFN block.
@@ -92,18 +103,34 @@ pub(super) struct MoeSharedW {
 /// per-layer embeddings) stays on [`LayerW`].
 pub(super) struct AttnW {
     pub(super) wq: TensorId,
-    pub(super) wk: TensorId,
+    /// `None` only on a gemma4 KV-sharing layer whose file omits `attn_k` (it reads an earlier
+    /// layer's cache and computes no K of its own).
+    pub(super) wk: Option<TensorId>,
     pub(super) wv: Option<TensorId>,
-    // Qwen2/2.5 q/k/v projection biases (`Config::qkv_bias`); `None` on every bias-free arch.
+    // q/k/v projection biases (`Config::qkv_bias`, e.g. Qwen2/2.5); `None` on a bias-free file.
     pub(super) qb: Option<TensorId>,
     pub(super) kb: Option<TensorId>,
     pub(super) vb: Option<TensorId>,
     pub(super) q_norm: Option<TensorId>,
     pub(super) k_norm: Option<TensorId>,
     pub(super) wo: TensorId,
+    /// LFM3's `attn_gate.weight` `[n_embd, n_head]`: one sigmoid gate logit per head, projected
+    /// from the attention input and applied to that head's output before `wo` (`Op::HeadGate`).
+    /// `None` on every other arch.
+    pub(super) head_gate: Option<TensorId>,
 }
 
-/// qwen35 gated-DeltaNet linear-attention mixer weights (see `docs/qwen35.md`). Unlike `AttnW` this
+/// LFM's gated short-convolution mixer (`build_lfm_shortconv`): `in_proj` to B | C | X, the
+/// depthwise causal conv over `B ⊙ X` (`Op::ShortConv`), `out_proj`. Like [`DeltaW`] it owns no
+/// KV cache — its conv history is session state held in the layer's `kbufs` slot (see
+/// `Config::recurrent_state_elems`).
+pub(super) struct ShortConvW {
+    pub(super) in_proj: TensorId,
+    pub(super) conv: TensorId,
+    pub(super) out_proj: TensorId,
+}
+
+/// qwen35 gated-DeltaNet linear-attention mixer weights (see `docs/models/qwen35.md`). Unlike `AttnW` this
 /// mixer owns no KV cache — its recurrent state (a rolling conv history + the DeltaNet `S` matrix)
 /// is session state, held in the SAME `kbufs`/`vbufs` slots a KV-caching layer would use (see
 /// `SeamKv` and the state-buffer alloc in `generate_dense_backend`).
@@ -121,10 +148,10 @@ pub(super) struct DeltaW {
 
 /// DeepSeek V2+ MLA (Multi-head Latent Attention) mixer weights — absorbed form. The KV cache holds
 /// ONE compressed row per token (`key_length = kv_lora_rank + qk_rope_dim`); V is an aliased prefix —
-/// no separate V cache. See `docs/deepseek.md` § Stage 2.
+/// no separate V cache. See `docs/models/deepseek.md` § Stage 2.
 ///
 /// `deepseek32` (V3.2) uses this same mixer plus the five per-layer lightning-indexer tensors on
-/// [`IndexerW`] — see `docs/deepseek.md` § Stage 3.
+/// [`IndexerW`] — see `docs/models/deepseek.md` § Stage 3.
 pub(super) struct MlaW {
     /// Q low-rank input projection `[n_embd, q_lora_rank]` (absent in lite models).
     pub(super) wq_a: Option<TensorId>,
@@ -151,7 +178,7 @@ pub(super) struct MlaW {
 
 /// DeepSeek V3.2's per-layer lightning-indexer weights — the five tensors V3.2 adds to
 /// `deepseek2`'s absorbed MLA, on EVERY layer (dense-lead included: `deepseek32.cpp` creates them
-/// outside the dense/MoE branch). See `docs/deepseek.md` § "The lightning indexer".
+/// outside the dense/MoE branch). See `docs/models/deepseek.md` § "The lightning indexer".
 pub(super) struct IndexerW {
     /// `indexer.k_norm.weight` `[indexer_head_size]` — the gain of a mean-centred LayerNorm
     /// (`Op::LayerNorm`), the only non-RMS norm anywhere in the DeepSeek family.
@@ -170,17 +197,12 @@ pub(super) struct IndexerW {
     pub(super) attn_q_b: TensorId,
 }
 
-/// DeepSeek V4's attention-mixer weights — the `compress_ratio == 0` (pure sliding-window) tier.
-/// See `docs/deepseek.md` § Stage 4.
+/// DeepSeek V4's attention-mixer weights. See `docs/models/deepseek-v4.md` § "What V4 changes".
 ///
 /// V4 is NOT MLA: there is no `kv_lora_rank`, no `wk_b`/`wv_b`, and one MQA KV head serves every
 /// query head. What it keeps from deepseek2 is the Q-LoRA triple; everything after it is its own.
-///
-/// The compressor / lightning-indexer tensors a ratio-4 or ratio-128 layer additionally carries
-/// (`attn_compressor_*`, `indexer*`) have NO handles here: `generate_dense_backend` refuses a model
-/// with any non-zero ratio before the graph is built, so a layer that owns them never reaches the
-/// emit. Adding them means adding the compressed-KV state machine at the same time — see
-/// `docs/backlog.md` § B-DSV4-WIRING slice B.
+/// A compressed layer (ratio 4 or 128) also carries its compressor, and a ratio-4 layer the
+/// lightning indexer: [`Dsv4W::comp`].
 pub(super) struct Dsv4W {
     /// `attn_sinks.weight` `[n_head]` — one learned logit per query head, joining the softmax MAX
     /// and DENOMINATOR and never the numerator (`Op::Attention::sinks`).
@@ -194,7 +216,8 @@ pub(super) struct Dsv4W {
     /// head. Not a per-head bank, and not deepseek2's `wkv_a_mqa` (there is no latent to compress).
     pub(super) wkv: TensorId,
     /// `attn_kv_a_norm.weight` `[head_dim]` — RMSNorm over the whole KV row. Shares its on-disk
-    /// name with deepseek2's `attn_kv_a_norm` (`docs/deepseek.md` open question 8).
+    /// name with deepseek2's `attn_kv_a_norm` (`docs/models/deepseek.md`
+    /// § "Questions that were open", item 8).
     pub(super) wkv_norm: TensorId,
     /// Grouped low-rank output projection, replacing `attn_output`:
     /// `attn_output_a` `[n_head*head_dim / o_group_count, o_lora_rank * o_group_count]` read as
@@ -203,6 +226,43 @@ pub(super) struct Dsv4W {
     /// `attn_output_b` `[o_group_count*o_lora_rank, n_embd]`.
     pub(super) wo_a: TensorId,
     pub(super) wo_b: TensorId,
+    /// The compressor of a ratio-4 or ratio-128 layer; `None` on a ratio-0 layer. Uploaded AFTER
+    /// the layer's hyper-connection triples (`deepseek4.cpp::load_arch_tensors`' order), so it is
+    /// declared after them too.
+    pub(super) comp: Option<Dsv4CompW>,
+}
+
+/// One V4 compressor's four tensors (`attn_compressor_*`, or the indexer's own
+/// `indexer_compressor_*`). `coff` below is 2 for the overlapping CSA/LID compressors and 1 for
+/// HCA.
+pub(super) struct Dsv4CompressorW {
+    /// `*_kv.weight` `[n_embd, coff*width]`: the rows a block pools.
+    pub(super) kv: TensorId,
+    /// `*_gate.weight` `[n_embd, coff*width]`: their pooling scores, before the APE row.
+    pub(super) gate: TensorId,
+    /// `*_ape.weight` `[coff*width, ratio]`: one score row per position within a block, added by
+    /// `pos % ratio`.
+    pub(super) ape: TensorId,
+    /// `*_norm.weight` `[width]`: the RMSNorm gain on each pooled row.
+    pub(super) norm: TensorId,
+}
+
+/// A compressed V4 layer's compressor, and on a ratio-4 layer its lightning indexer.
+pub(super) struct Dsv4CompW {
+    pub(super) attn: Dsv4CompressorW,
+    /// The ratio-4 layer's indexer; `None` on HCA layers.
+    pub(super) indexer: Option<Dsv4IndexerW>,
+}
+
+/// A ratio-4 V4 layer's lightning indexer: its query and weight projections, and the compressor
+/// that writes its key cache (`kv_lid`). V4's indexer has no `attn_k` and no `k_norm`, unlike
+/// V3.2's [`IndexerW`]. The CSA emit (`super::dsv4_emit`) reads it.
+pub(super) struct Dsv4IndexerW {
+    /// `indexer.proj.weight` `[n_embd, indexer_n_head]`.
+    pub(super) proj: TensorId,
+    /// `indexer.attn_q_b.weight` `[q_lora_rank, indexer_n_head * indexer_head_size]`.
+    pub(super) attn_q_b: TensorId,
+    pub(super) comp: Dsv4CompressorW,
 }
 
 /// One hyper-connection block's `(fn, base, scale)` triple. `w_fn` is the mixing matmul's weight
@@ -222,10 +282,12 @@ pub(super) struct LayerHcW {
     pub(super) ffn: HcTriple,
 }
 
-/// The layer's token mixer: classic attention, qwen35 gated-DeltaNet, DeepSeek MLA, or DeepSeek V4.
+/// The layer's token mixer: classic attention, qwen35 gated-DeltaNet, LFM short convolution,
+/// DeepSeek MLA, or DeepSeek V4.
 pub(super) enum MixerW {
     Attn(AttnW),
     DeltaNet(DeltaW),
+    ShortConv(ShortConvW),
     Mla(MlaW),
     Dsv4(Dsv4W),
 }
@@ -255,112 +317,9 @@ pub(super) struct LayerW {
     pub(super) pl_post_norm: Option<TensorId>,
 }
 
-/// Session-stable derivations that are pure in `(backend caps, gguf, config, env)` and therefore
-/// identical on every (warm) call for a given session — computed ONCE at cold init and reused
-/// (via `Arc`) on warm calls and forks instead of re-running the per-layer tensor scans / real
-/// `load_tensor_dequant`s every request. See `runner::session_stable`.
-pub(crate) struct SessionStable {
-    /// Per-layer presence of an explicit V projection (gemma4 full-attention layers omit it).
-    pub(super) has_wv: Vec<bool>,
-    /// gemma4 per-layer output scalar (`layer_output_scale` / `enc_layer_output_scale`), dequanted.
-    pub(super) out_scale: Vec<Option<f32>>,
-    /// diffusion-gemma DECODER per-layer output scalar (`layer_output_scale`), dequanted.
-    pub(super) dec_out_scale: Vec<Option<f32>>,
-    /// gemma4 proportional-RoPE frequency divisors (`rope_freqs.weight`), dequanted.
-    pub(super) rope_freqs: Option<Vec<f32>>,
-    /// DeepSeek V2+ YaRN per-pair frequency divisors (`qk_rope_dim/2` floats), computed from
-    /// `rope_scaling_factor`/`n_ctx_train`/`rope_theta` — see `runner::session_stable`.
-    pub(super) yarn_ff: Option<Vec<f32>>,
-    /// Combined gate+up FFN upload decision.
-    pub(super) fuse_gu: bool,
-    /// Combined QKV upload decision.
-    pub(super) fuse_qkv: bool,
-    /// Whether the MoE expert banks all have a dp4a-mmq kernel (batched-prefill eligibility).
-    pub(super) moe_batched_ok: bool,
-}
-
-pub(crate) struct SeamKv {
-    /// The uploaded weights, SHARED across slots (Arc): forking a new conversation slot costs
-    /// only its KV + IO buffers, never a re-upload.
-    pub(super) weights: std::sync::Arc<SeamWeights>,
-    /// Session-stable pure derivations (see [`SessionStable`]) — shared across warm calls + forks.
-    pub(super) stable: std::sync::Arc<SessionStable>,
-    pub(super) kbufs: Vec<Box<dyn Buffer>>,
-    pub(super) vbufs: Vec<Box<dyn Buffer>>,
-    /// KV cache element dtypes, chosen per-side (K and V independent). Fork/seed reuse them so a
-    /// forked slot sizes + copies its buffers to match this slot's layout.
-    pub(super) k_fmt: DType,
-    pub(super) v_fmt: DType,
-    pub(super) hidden_buf: Box<dyn Buffer>,
-    pub(super) pos_buf: Box<dyn Buffer>,
-    pub(super) ipl_buf: Option<Box<dyn Buffer>>,
-    pub(super) logits_buf: Box<dyn Buffer>,
-    /// The context this slot's KV cache was ACTUALLY allocated for. Usually the `want_ctx` the
-    /// caller asked for; smaller when the cold init's live-room re-clamp shrank it (see
-    /// `crate::seam::reclamp_ctx_to_live_room`), which is why callers holding a `want_ctx` of
-    /// their own read it back from here ([`SeamKv::max_ctx`]) once the first generation returns.
-    pub(super) max_ctx: usize,
-    /// Whether this session's SWA layers were allocated as window-sized RINGS (see
-    /// `crate::seam::kv_rows`): fork must size its buffers identically, and seed must respect
-    /// that a wrapped ring no longer retains the early prefix rows a seed would copy.
-    pub(super) kv_ring: bool,
-    /// Token ids whose KV rows are materialized (prompt + generated of the last turn).
-    pub(super) cached: Vec<u32>,
-    /// Phase-A perf: DiffusionGemma canvas-denoise plan + staging buffers, `None` for every
-    /// non-diffusion-gemma caller (never populated). Reset to `None` whenever the (cc, p) key
-    /// changes (see `DenoiseCache`).
-    pub(super) denoise_cache: Option<DenoiseCache>,
-    /// Phase-A perf: DiffusionGemma self-conditioning MLP weights, dequantized lazily on the first
-    /// denoise call with self-conditioning ON. `Arc` so `fork()` shares it with forked conversation
-    /// slots for free (a pure function of the model, not per-conversation state).
-    pub(super) self_cond_w: Option<std::sync::Arc<SelfCondWeights>>,
-    /// Phase-B/D perf: the in-graph SC soft-embedding weight (`token_embd` dequantized + transposed
-    /// to f16 `[n_embd, n_vocab]`, ~1.4 GB — see the reference's `dg_ensure_sc_embT` and
-    /// `build_sc_embt`), built lazily on the FIRST Vulkan/Metal denoise call with SC on. `None` for
-    /// CPU (it never sets it) and for every non-diffusion-gemma caller. `Arc` so `fork()`
-    /// shares it with forked conversation slots for free — mirrors `self_cond_w`.
-    pub(super) sc_embt: Option<std::sync::Arc<dyn Buffer>>,
-    /// Perf (Vulkan only — see docs/diffusion-gemma.md's Phase-B "sc round-trip" elimination):
-    /// ping-pong pair of persistent `[cc*vocab]` device buffers backing the denoise loop's canvas
-    /// logits, so the previous step's raw output is already GPU-resident for this step's
-    /// self-conditioning softmax input — no host download+reupload. Session-lifetime: `cc`/vocab
-    /// are fixed for the whole session, so this pair survives every `denoise_cache` rebuild
-    /// (block boundaries, the sc off→on plan-shape transition). `None` until the first Vulkan
-    /// denoise call; stays `None` forever on Metal/CPU (they keep the original per-plan-owned
-    /// `DenoiseCache::logits_buf`/`sc_logits_buf`).
-    pub(super) sc_ping: Option<[Box<dyn Buffer>; 2]>,
-    /// Which `sc_ping` slot the NEXT denoise call's LM-head output lands in (flips every call —
-    /// the OTHER slot holds the value to read as that call's self-conditioning input, already
-    /// GPU-resident from the call that wrote it).
-    pub(super) sc_ping_write: usize,
-    /// 4-byte device scalar holding the CURRENT call's self-conditioning `temp_inv`, read by the
-    /// dynamic-scale softmax (`Op::Softmax::scale_buf`) instead of a per-step host premultiply of
-    /// the whole `[cc, vocab]` logits buffer. Lazily allocated alongside `sc_ping`.
-    pub(super) sc_temp_inv_buf: Option<Box<dyn Buffer>>,
-    /// MTP spec-decode rollback checkpoint (`mtp_snapshot_delta`/`mtp_restore_delta`): a device-
-    /// resident copy of every qwen35 DeltaNet layer's recurrent state at the last CLEAN committed
-    /// boundary, plus the cached-token length there. Lets a partial-accept cycle roll the trunk's
-    /// draft-polluted state back to a committed prefix and re-prefill only the short accepted suffix,
-    /// instead of qwen35's default full re-prefill-from-zero (its append-only DeltaNet state can't
-    /// rewind by cache truncation the way a per-position KV cache can — see the `c.qwen35` branch in
-    /// `generate_dense_backend`'s `start` computation). `None` for every non-MTP caller.
-    pub(super) mtp_delta_ckpt: Option<MtpDeltaCkpt>,
-}
-
-/// The device-resident DeltaNet-state snapshot backing [`SeamKv::mtp_snapshot_delta`] — one
-/// conv-state + one S-state buffer per qwen35 DeltaNet layer (parallel to `layers`), plus the
-/// cached-token length the snapshot corresponds to. Allocated once (lazily) and reused every cycle.
-pub(super) struct MtpDeltaCkpt {
-    kbufs: Vec<Box<dyn Buffer>>,
-    vbufs: Vec<Box<dyn Buffer>>,
-    /// The layer indices (into `SeamKv::kbufs`/`vbufs`) that are DeltaNet mixers.
-    layers: Vec<usize>,
-    cached_len: usize,
-}
-
 /// The upload-once half of a [`SeamKv`]: weight buffers + their declared (dtype, numel) specs and
 /// the rope_freqs constant. Shared across conversation slots via `Arc`.
-pub(crate) struct SeamWeights {
+pub struct SeamWeights {
     pub(super) wbufs: Vec<Box<dyn Buffer>>,
     pub(super) wspecs: Vec<(DType, usize)>,
     pub(super) rf_buf: Option<(Box<dyn Buffer>, usize)>,
@@ -370,300 +329,21 @@ pub(crate) struct SeamWeights {
     pub(super) layer_has_epb: Vec<bool>,
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-impl SeamKv {
-    /// The context this slot's KV cache was allocated for — the AUTHORITY on a session's window,
-    /// because the cold init may have re-clamped the caller's `want_ctx` against the device's live
-    /// free memory (`crate::seam::reclamp_ctx_to_live_room`). A caller that keeps its own copy
-    /// (`DenseVulkanSession::max_ctx`, `ParallelSeam::max_ctx`) refreshes it from here after the
-    /// first generation, so what it advertises is what was allocated.
-    pub(crate) fn max_ctx(&self) -> usize {
-        self.max_ctx
-    }
+/// What a cold init bound for one backend and derived from the model: the weights and the
+/// session-stable derivations, without any KV. A caller that keeps its backend across generations
+/// hands this back (`runner::generate_dense_backend_bound`), so the next cold init allocates only
+/// its KV and IO buffers. Valid only on the backend that bound it, which is why the CPU path keeps
+/// the two together in one `crate::seam::CpuResident`.
+pub struct BoundWeights {
+    pub(super) weights: std::sync::Arc<SeamWeights>,
+    pub(super) stable: std::sync::Arc<SessionStable>,
+}
 
-    /// Longest common prefix of this slot's materialized tokens and `prompt` — the slot-selection
-    /// score for multi-conversation serve.
-    pub(crate) fn prefix_score(&self, prompt: &[u32]) -> usize {
-        common_prefix_len(&self.cached, prompt)
-    }
-
-    /// Forget the materialized tokens WITHOUT dropping weights or buffers: the next call
-    /// re-prefills from position 0 into the same session. Bench reps use this so each rep
-    /// measures a full prefill while weights/pipelines/repack caches stay warm.
-    /// (cfg-gated with its only caller, the Metal bench session — dead code on other targets.)
-    #[cfg(target_os = "macos")]
-    pub(crate) fn reset_tokens(&mut self) {
-        self.cached.clear();
-    }
-
-    /// Number of token ids materialized in this slot's KV cache.
-    pub(crate) fn cached_len(&self) -> usize {
-        self.cached.len()
-    }
-
-    /// Forget the materialized tokens (the KV rows become dead; the next prompt prefills from
-    /// row 0). Used to discard a warmup generation without dropping the slot's buffers.
-    pub(crate) fn reset(&mut self) {
-        self.cached.clear();
-    }
-
-    /// Fork a fresh conversation slot: same (Arc-shared) weights, its own zero KV + IO buffers.
-    /// Snapshot the qwen35 DeltaNet recurrent state (every DeltaNet layer's conv + S buffers) plus
-    /// the current `cached` length into the device-resident [`MtpDeltaCkpt`] (allocated once on the
-    /// first call). The MTP spec-decode loop calls this at a CLEAN committed boundary (after the
-    /// prime prefill and after every fully-accepted cycle) so a later partial-accept cycle can roll
-    /// back to it via [`mtp_restore_delta`]. A no-op on a non-qwen35 model (no DeltaNet layers). The
-    /// snapshot is a pure device→device buffer copy (`Backend::copy_buffer`), never a host bounce.
-    pub(crate) fn mtp_snapshot_delta(&mut self, be: &dyn Backend, cfg: &Config) -> AResult<()> {
-        if self.mtp_delta_ckpt.is_none() {
-            let layers: Vec<usize> = (0..cfg.n_layer)
-                .filter(|&l| cfg.qwen35 && !cfg.is_qwen35_attn_layer(l))
-                .collect();
-            if layers.is_empty() {
-                return Ok(());
-            }
-            let mut kbufs = Vec::with_capacity(layers.len());
-            let mut vbufs = Vec::with_capacity(layers.len());
-            for &l in &layers {
-                kbufs.push(
-                    be.alloc(self.kbufs[l].len_bytes().max(1), BufferUsage::KvCache)
-                        .map_err(|e| anyhow!("{e}"))?,
-                );
-                vbufs.push(
-                    be.alloc(self.vbufs[l].len_bytes().max(1), BufferUsage::KvCache)
-                        .map_err(|e| anyhow!("{e}"))?,
-                );
-            }
-            self.mtp_delta_ckpt = Some(MtpDeltaCkpt {
-                kbufs,
-                vbufs,
-                layers,
-                cached_len: 0,
-            });
-        }
-        let cached_len = self.cached.len();
-        let ck = self.mtp_delta_ckpt.as_ref().expect("just ensured Some");
-        for (i, &l) in ck.layers.iter().enumerate() {
-            be.copy_buffer(
-                self.kbufs[l].as_ref(),
-                ck.kbufs[i].as_ref(),
-                self.kbufs[l].len_bytes(),
-            )
-            .map_err(|e| anyhow!("{e}"))?;
-            be.copy_buffer(
-                self.vbufs[l].as_ref(),
-                ck.vbufs[i].as_ref(),
-                self.vbufs[l].len_bytes(),
-            )
-            .map_err(|e| anyhow!("{e}"))?;
-        }
-        self.mtp_delta_ckpt
-            .as_mut()
-            .expect("just ensured Some")
-            .cached_len = cached_len;
-        Ok(())
-    }
-
-    /// Restore the DeltaNet state captured by the last [`mtp_snapshot_delta`] and truncate `cached`
-    /// back to the snapshot's token length — the MTP loop's rollback after a partial-accept cycle
-    /// (drops the rejected drafts the verify forward absorbed into the recurrent state). A no-op
-    /// when no snapshot has been taken yet.
-    pub(crate) fn mtp_restore_delta(&mut self, be: &dyn Backend) -> AResult<()> {
-        let Some(ck) = self.mtp_delta_ckpt.as_ref() else {
-            return Ok(());
-        };
-        for (i, &l) in ck.layers.iter().enumerate() {
-            be.copy_buffer(
-                ck.kbufs[i].as_ref(),
-                self.kbufs[l].as_ref(),
-                ck.kbufs[i].len_bytes(),
-            )
-            .map_err(|e| anyhow!("{e}"))?;
-            be.copy_buffer(
-                ck.vbufs[i].as_ref(),
-                self.vbufs[l].as_ref(),
-                ck.vbufs[i].len_bytes(),
-            )
-            .map_err(|e| anyhow!("{e}"))?;
-        }
-        self.cached.truncate(ck.cached_len);
-        Ok(())
-    }
-
-    pub(crate) fn fork(
-        &self,
-        be: &dyn Backend,
-        cfg: &Config,
-        ec: &crate::EngineConfig,
-    ) -> AResult<SeamKv> {
-        let e2b = self.ipl_buf.is_some();
-        let npl = cfg.n_embd_per_layer.max(1);
-        let mut kbufs: Vec<Box<dyn Buffer>> = Vec::new();
-        let mut vbufs: Vec<Box<dyn Buffer>> = Vec::new();
-        for l in 0..cfg.n_layer {
-            // qwen35 DeltaNet layers: fixed-size conv/S state, NOT a `max_ctx`-scaled KV cache (see
-            // the matching alloc in `generate_dense_backend`'s state init and `MixerW::DeltaNet`).
-            if cfg.qwen35 && !cfg.is_qwen35_attn_layer(l) {
-                let conv_elems = (cfg.ssm_d_conv - 1) * cfg.q35_conv_channels();
-                let s_elems = cfg.q35_num_v_heads() * cfg.q35_head_k_dim() * cfg.q35_head_v_dim();
-                kbufs.push(
-                    be.alloc(conv_elems * 4, BufferUsage::KvCache)
-                        .map_err(|e| anyhow!("{e}"))?,
-                );
-                vbufs.push(
-                    be.alloc(s_elems * 4, BufferUsage::KvCache)
-                        .map_err(|e| anyhow!("{e}"))?,
-                );
-                continue;
-            }
-            // Same per-layer geometry as the original allocation — same widths from the same
-            // helper (`crate::seam::kv_row_elems`, MLA's compressed K row and placeholder V side
-            // included), and SWA layers ring at window+ubatch rows when this session was
-            // ring-sized (see `crate::seam::kv_rows`).
-            let (k_row, v_row) = crate::seam::kv_row_elems(cfg, l);
-            let rows_l = crate::seam::kv_rows(cfg, l, self.max_ctx, self.kv_ring, ec);
-            kbufs.push(
-                be.alloc(
-                    crate::seam::kv_side_bytes(self.k_fmt, rows_l * k_row),
-                    BufferUsage::KvCache,
-                )
-                .map_err(|e| anyhow!("{e}"))?,
-            );
-            vbufs.push(
-                be.alloc(
-                    crate::seam::kv_side_bytes(self.v_fmt, rows_l * v_row),
-                    BufferUsage::KvCache,
-                )
-                .map_err(|e| anyhow!("{e}"))?,
-            );
-        }
-        // A fork is only usable if its buffers have the SAME geometry as the slot it forked from,
-        // and the source's own sizes are right here — so check them instead of trusting two call
-        // sites to derive the same width. They did not: the MLA row width was missing from this
-        // one, which allocated a third of what the kernels index (docs/backlog.md B41).
-        for l in 0..cfg.n_layer {
-            for (side, forked, src) in [
-                ("k", kbufs[l].len_bytes(), self.kbufs[l].len_bytes()),
-                ("v", vbufs[l].len_bytes(), self.vbufs[l].len_bytes()),
-            ] {
-                if forked != src {
-                    return Err(anyhow!(
-                        "forked KV slot geometry differs from its source at layer {l} ({side}): \
-                         {forked} bytes vs {src} — the fork and the original allocation disagree \
-                         about this layer's cache row"
-                    ));
-                }
-            }
-        }
-        Ok(SeamKv {
-            weights: std::sync::Arc::clone(&self.weights),
-            stable: std::sync::Arc::clone(&self.stable),
-            kbufs,
-            vbufs,
-            k_fmt: self.k_fmt,
-            v_fmt: self.v_fmt,
-            hidden_buf: be
-                .alloc(cfg.n_embd * 4, BufferUsage::Staging)
-                .map_err(|e| anyhow!("{e}"))?,
-            pos_buf: be
-                .alloc(4, BufferUsage::Staging)
-                .map_err(|e| anyhow!("{e}"))?,
-            ipl_buf: if e2b {
-                Some(
-                    be.alloc(cfg.n_layer * npl * 4, BufferUsage::Staging)
-                        .map_err(|e| anyhow!("{e}"))?,
-                )
-            } else {
-                None
-            },
-            logits_buf: be
-                .alloc(cfg.vocab * 4, BufferUsage::Readback)
-                .map_err(|e| anyhow!("{e}"))?,
-            max_ctx: self.max_ctx,
-            kv_ring: self.kv_ring,
-            cached: Vec::new(),
-            // The forked slot's KV/weight buffers are new objects, so a cached plan's bindings
-            // (which point at the OLD slot's buffers) don't carry over — rebuild lazily on this
-            // slot's first denoise call. `self_cond_w`/`sc_embt` are model-derived (not
-            // buffer-derived, and `sc_embt` lives on the SAME shared backend/device as `self`), so
-            // they DO carry over (cheap Arc clone, skips a redundant dequant/rebuild).
-            denoise_cache: None,
-            self_cond_w: self.self_cond_w.clone(),
-            sc_embt: self.sc_embt.clone(),
-            // `sc_ping`'s buffers are per-slot device state (bound in the forked slot's own
-            // graph executions), unlike the model-derived `self_cond_w`/`sc_embt` above — rebuild
-            // lazily on this slot's first Vulkan denoise call, exactly like `denoise_cache`.
-            sc_ping: None,
-            sc_ping_write: 0,
-            sc_temp_inv_buf: None,
-            mtp_delta_ckpt: None,
-        })
-    }
-
-    /// Seed this slot's KV cache with the first `p` rows of `src`'s (the shared conversation
-    /// prefix — e.g. the system prompt) via a device-side buffer copy, so the new conversation
-    /// skips re-prefilling it. `p` must be ≤ src's materialized length.
-    ///
-    /// qwen35: a no-op. The gated-DeltaNet recurrent state is a single fixed-size summary of
-    /// EVERY token fed so far — there's no "first `p` tokens' worth" of it to slice out and copy
-    /// the way a real per-position KV cache allows (see `docs/qwen35.md` and the no-rewind rule in
-    /// `generate_dense_backend`). Leaving `self.cached` empty (this slot's `fork()` already zeroed
-    /// its state) is the CORRECT fallback: the next call on this slot fully re-prefills, exactly
-    /// like the single-slot session's divergent-prompt reset.
-    pub(crate) fn seed_from(
-        &mut self,
-        be: &dyn Backend,
-        cfg: &Config,
-        ec: &crate::EngineConfig,
-        src: &SeamKv,
-        p: usize,
-    ) -> AResult<()> {
-        if cfg.qwen35 {
-            return Ok(());
-        }
-        let p = p.min(src.cached.len()).min(self.max_ctx);
-        if p == 0 {
-            return Ok(());
-        }
-        // SWA ring caches: positions [0, p) sit at rows [0, p) ONLY while the source hasn't
-        // wrapped (cached_len <= ring rows) — a wrapped ring recycled exactly those early rows,
-        // so the plain prefix copy below would seed stale data. Skipping the seed is the CORRECT
-        // fallback (the slot just re-prefills the shared prefix); only cross-conversation KV
-        // reuse on long conversations is lost. (Seeding a wrapped source's window TAIL would be
-        // exact too, but needs two-segment copies per side per layer + a tail-only `cached`
-        // semantics — deferred until serve traffic shows it matters.)
-        if self.kv_ring {
-            let wrapped = (0..cfg.n_layer)
-                .filter(|&l| cfg.is_swa_layer(l))
-                .map(|l| crate::seam::kv_rows(cfg, l, self.max_ctx, true, ec))
-                .any(|rows_l| src.cached.len() > rows_l);
-            if wrapped {
-                return Ok(());
-            }
-        }
-        for l in 0..cfg.n_layer {
-            // One prefix position is `k_row`/`v_row` elements per side — MLA's compressed row is
-            // three times `n_kv * head_dim` wide and has no V side at all, so both widths come
-            // from the shared `crate::seam::kv_row_elems` (docs/backlog.md B41).
-            let (k_row, v_row) = crate::seam::kv_row_elems(cfg, l);
-            be.copy_buffer(
-                src.kbufs[l].as_ref(),
-                self.kbufs[l].as_ref(),
-                kv_fmt_bytes(self.k_fmt, p * k_row),
-            )
-            .map_err(|e| anyhow!("{e}"))?;
-            // `v_row == 0`: this arch caches no V (MLA) and `vbufs[l]` is the placeholder — there
-            // is nothing to seed.
-            if v_row > 0 {
-                be.copy_buffer(
-                    src.vbufs[l].as_ref(),
-                    self.vbufs[l].as_ref(),
-                    kv_fmt_bytes(self.v_fmt, p * v_row),
-                )
-                .map_err(|e| anyhow!("{e}"))?;
-            }
-        }
-        self.cached = src.cached[..p].to_vec();
-        Ok(())
+impl BoundWeights {
+    /// The bound weights' identity: equal across two generations exactly when the second reused
+    /// the first's.
+    #[cfg(test)]
+    pub(crate) fn weights_ptr(&self) -> *const SeamWeights {
+        std::sync::Arc::as_ptr(&self.weights)
     }
 }

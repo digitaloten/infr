@@ -1,10 +1,10 @@
 #version 460
 // Tiled dp4a (mmq) GEMM for stacked IQ4_NL experts: C[m,n] = A[m,k]·W[ids]ᵀ via hardware int8
-// dot-product. IQ4_NL is a CODEBOOK format, not a plain affine quant — w = d·kvalues_iq4nl[q4],
-// q4 ∈ 0..15 indexes a 16-entry SIGNED int8 table (kvalues_iq4nl, ggml-common.h; ported to
-// native_decode.glsl's `kv_iq4nl` for the per-element dequant path, duplicated here byte-packed
-// the same way). Because the table is already signed (range -127..113, symmetric-ish around 0,
-// no separate zero-point), the LOOKED-UP VALUE itself is the correct signed int8 dp4a operand —
+// dot-product. IQ4_NL is a CODEBOOK format, not a plain affine quant — w = d·kvalues_iq4nl[q4], q4
+// ∈ 0..15 indexes a 16-entry SIGNED int8 table (kvalues_iq4nl, ggml-common.h; ported to
+// native_decode.glsl's `kv_iq4nl` for the per-element dequant path, which kv_iq4nl.glsl holds
+// byte-packed for both). Because the table is already signed (range -127..113, symmetric-ish around
+// 0, no separate zero-point), the LOOKED-UP VALUE itself is the correct signed int8 dp4a operand —
 // no centering, no min term, no `sact`. BLK=32 matches the activation's quant block exactly (one
 // dact per block, one weight scale per block — no superblock). Block (18 bytes): [half d][uint8
 // qs[16]] — SAME layout as Q4_0 (nibble → element, low 16 then high 16), only the nibble→int8
@@ -39,7 +39,7 @@ layout(push_constant) uniform PC {
 } pc;
 #elif defined(STREAMED)
 // -DSTREAMED (resident-BDA): the stacked weight tensor lives in a resident BDA arena at the 64-bit
-// base passed as arena_lo/arena_hi — same rb() pointer read as PAGED but with NO LUT and NO slot
+// base passed as arena_lo/arena_hi — same wb_rb() pointer read as PAGED but with NO LUT and NO slot
 // stride (the base already points at THIS tensor). Under EXPERT_GRID, pc.m is the per-expert
 // BYTE stride applied on the pointer; pc.w_base keeps only the small within-bank element offset.
 // Additive: non-STREAMED builds are byte-identical.
@@ -57,7 +57,7 @@ layout(binding = 2) readonly buffer WB { uint nw[]; };          // stacked IQ4_N
 #ifdef PAGED
 // PAGED (implies EXPERT_GRID): `nw` is a GpuPager arena of uniform slots; see
 // native_gemm_mmq_q2_k.comp's PAGED doc (word base not slot index, pc.w_base = layer_base, pc.m
-// unused, rb() chokepoint).
+// unused, wb_rb() chokepoint).
 layout(binding = 3) readonly buffer LUT { uint lut[]; };
 layout(binding = 4) readonly buffer CNT { uint counts[]; };
 layout(binding = 5) readonly buffer OFF { uint offsets[]; };
@@ -78,25 +78,23 @@ layout(binding = 3) writeonly buffer CB { float c[]; };         // [m, n]
 shared uint As[BM * SP];
 shared uint Bs[BN * SP];
 shared float Bdl[BN];
+shared uint iq4_pair_lut[256];
 
 #if defined(PAGED) || defined(STREAMED)
 // Arena read via 64-bit device address (see native_weight_addr.glsl): `w_addr` (set in main) is
-// this expert's slot byte base; rb() reads a byte through it. The LUT stores the SLOT INDEX,
+// this expert's slot byte base; wb_rb() reads a byte through it. The LUT stores the SLOT INDEX,
 // scaled onto the arena base with a 64-bit multiply (replaces the u32 word-base SSBO read).
 #include "native_weight_addr.glsl"
-uint rb(uint byte) { return (arena_word(byte >> 2) >> ((byte & 3u) * 8u)) & 0xFFu; }
+#define NW(i) arena_word(i)
 #else
-uint rb(uint byte) { return (nw[byte >> 2] >> ((byte & 3u) * 8u)) & 0xFFu; }
+#define NW(i) nw[i]
 #endif
-uint ru16(uint byte) { return rb(byte) | (rb(byte + 1u) << 8u); }
-float f16tof32(uint bits) { return unpackHalf2x16(bits & 0xffffu).x; }
+#include "wb_rb.glsl"
+#include "wb_ru16.glsl"
+#include "wb_f16.glsl"
 
-// kvalues_iq4nl, byte-packed 4-per-u32 (all 16 signed values fit int8) — same encoding as
-// native_decode.glsl's `kv_iq4nl` (kept local: these mmq shaders are self-contained, no #include).
-const uint KV_IQ4NL_W[4] = uint[](0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);
-int kv_iq4nl(uint idx) {
-    return bitfieldExtract(int(KV_IQ4NL_W[idx >> 2u]), int((idx & 3u) << 3u), 8);
-}
+// kvalues_iq4nl: the table and reader native_decode.glsl uses too.
+#include "kv_iq4nl.glsl"
 
 void main() {
 #ifdef STREAMED
@@ -126,11 +124,17 @@ void main() {
 #else
     uint wbase = pc.w_base + ex * pc.m;
 #endif
-#else
-    uint wgRow = (gl_WorkGroupID.x / tilesN) * BM;
-    uint wbase = pc.w_base;
-#endif
     uint wgCol = (gl_WorkGroupID.x % tilesN) * BN;
+#else
+    // `Recorder::dispatch_wide`'s flat index: a tile grid wider than `Recorder::MAX_GROUP_COUNT_X`
+    // arrives as rows of gl_NumWorkGroups.x tiles, and the padding tiles of its last row exit
+    // here. The exit is uniform across the workgroup, so no barrier is left half-reached.
+    uint tile = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (tile >= ((pc.m + BM - 1u) / BM) * tilesN) { return; }
+    uint wgRow = (tile / tilesN) * BM;
+    uint wbase = pc.w_base;
+    uint wgCol = (tile % tilesN) * BN;
+#endif
     uint li = gl_LocalInvocationIndex;
     uint tr = li / (BN / TN);
     uint tc = li % (BN / TN);
@@ -138,6 +142,31 @@ void main() {
     float acc[TM][TN];
     [[unroll]] for (uint i = 0u; i < TM; i++)
         [[unroll]] for (uint j = 0u; j < TN; j++) acc[i][j] = 0.0;
+
+    // Byte-pair LUT: entry b holds kv_iq4nl(b & 0xF) (a qs byte's low nibble, element j) in its
+    // low byte and kv_iq4nl(b >> 4) (the high nibble, element j+16) in its high byte, so one LDS
+    // lookup decodes a whole qs byte instead of two bitfieldExtract + table-index steps. Built
+    // once per workgroup before the K loop, so no barrier is added inside it; the strided loop
+    // fills all 256 entries for smaller BM_TILE workgroups too.
+    for (uint i = li; i < 256u; i += THREADS) {
+        iq4_pair_lut[i] = KV_IQ4NL_PAIR(i);
+    }
+    barrier();
+
+#ifdef EXPERT_GRID
+    // Dead-row mask — see native_gemm_mmq_q4_k.comp for the full rationale. A tile is only skipped
+    // WHOLESALE above (first row past the segment); inside a PARTIAL tile the rows past `rowEnd`
+    // still ran the full dp4a loop and had their results thrown away by the clipped store, so at
+    // the mid rows/expert range that is HALF the tile.
+    //
+    // Thread→row is `tr = li / (BN/TN)`, so `live` is uniform across each 4-row `tr` group (16 lanes) —
+    // fully-dead waves retire the loop body instead of diverging. Staging and BOTH barriers stay
+    // UNCONDITIONAL: every invocation must reach every barrier, and dead threads still stage the
+    // As/Bs/Bdl the live ones read.
+    bool live = (wgRow + tr * TM) < rowEnd;
+#else
+    const bool live = true;
+#endif
 
     for (uint blk = 0u; blk < nblk; blk++) {
         // stage activations: BM rows × WPB packed words (rows ≥ m read garbage, output ignored)
@@ -150,25 +179,31 @@ void main() {
         for (uint cc = li; cc < BN; cc += THREADS) {
             uint gelem = wbase + (wgCol + cc) * pc.k + blk * BLK;
             uint bd = (gelem / 32u) * 18u;
-            Bdl[cc] = f16tof32(ru16(bd));
+            Bdl[cc] = wb_f16tof32(wb_ru16(bd));
         }
-        // stage weights: BN cols × WPB words — nibble → signed codebook lookup → packed int8, NO
-        // further centering (the table is already the correct signed dp4a operand).
-        for (uint idx = li; idx < BN * WPB; idx += THREADS) {
-            uint cc = idx / WPB;
-            uint p = idx % WPB;
+        // stage weights: BN cols × 4 byte groups (emitting two words each) — byte-pair LUT lookup → packed int8, NO further
+        // centering (the table is already the correct signed dp4a operand). Byte group k holds the
+        // four qs bytes for words k (their low nibbles, elements 4k..4k+3) and k+4 (their high
+        // nibbles, elements 16+4k..16+4k+3), so one pass over the four bytes fills both words.
+        for (uint idx = li; idx < BN * 4u; idx += THREADS) {
+            uint cc = idx / 4u;
+            uint k = idx % 4u;
             uint gelem = wbase + (wgCol + cc) * pc.k + blk * BLK;
             uint bd = (gelem / 32u) * 18u;
-            uint packed = 0u;
+            uint qs = bd + 2u + k * 4u;
+            uint lo_word = 0u;
+            uint hi_word = 0u;
             [[unroll]] for (uint b = 0u; b < 4u; b++) {
-                uint j = p * 4u + b;
-                uint idx4 = (j < 16u) ? (rb(bd + 2u + j) & 0xFu) : (rb(bd + 2u + j - 16u) >> 4u);
-                packed |= (uint(kv_iq4nl(idx4)) & 0xFFu) << (b * 8u);
+                uint pair = iq4_pair_lut[wb_rb(qs + b)];
+                lo_word |= (pair & 0xFFu) << (b * 8u);
+                hi_word |= (pair >> 8u) << (b * 8u);
             }
-            Bs[cc * SP + p] = packed;
+            Bs[cc * SP + k] = lo_word;
+            Bs[cc * SP + k + 4u] = hi_word;
         }
         barrier();
 
+        if (live) {
         int qsum[TM][TN];
         [[unroll]] for (uint i = 0u; i < TM; i++)
             [[unroll]] for (uint j = 0u; j < TN; j++) qsum[i][j] = 0;
@@ -179,7 +214,7 @@ void main() {
             [[unroll]] for (uint j = 0u; j < TN; j++) bv[j] = int(Bs[(tc * TN + j) * SP + p]);
             [[unroll]] for (uint i = 0u; i < TM; i++)
                 [[unroll]] for (uint j = 0u; j < TN; j++)
-                    qsum[i][j] = dotPacked4x8AccSatEXT(av[i], bv[j], qsum[i][j]);
+                    qsum[i][j] += dotPacked4x8EXT(av[i], bv[j]);
         }
 
         float dval[TM];
@@ -190,6 +225,7 @@ void main() {
             [[unroll]] for (uint i = 0u; i < TM; i++) {
                 acc[i][j] += dval[i] * dl * float(qsum[i][j]);
             }
+        }
         }
         // Placed AFTER the shared-scale reads above (Bdl/Bmm), not after the qsum loop: every
         // shared read of this iteration (As/Bs in qsum AND the per-col scales here) must complete

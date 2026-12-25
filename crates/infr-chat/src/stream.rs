@@ -4,6 +4,10 @@
 //! exposed the same way on every surface; a new reasoning format (e.g. channel markers) lands
 //! here once and everywhere at once.
 
+pub mod think_gate;
+
+use think_gate::{LEADING_WS, LeadingThink, ThinkGate, leading_think};
+
 /// Does this rendered prompt end with a `<think>` PREFILL (the template opened the reasoning
 /// block itself — Qwen3.5 style — so the model's output starts MID-reasoning with only
 /// the close marker)? Callers inject a synthetic `"<think>"` piece at the head of the stream when
@@ -18,7 +22,15 @@ pub fn prompt_prefills_think(prompt: &str) -> bool {
 pub enum Delta {
     Reasoning(String),
     Content(String),
-    ToolCall { name: String, arguments: String },
+    ToolCall {
+        name: String,
+        arguments: String,
+    },
+    /// One sampled token's log probability, emitted just before the [`Delta::Content`] that
+    /// carries its token's text, so a streaming server can attach it to that chunk. Only answer
+    /// tokens get one: a token whose text is reasoning, a `<think>` marker or a parsed tool call
+    /// is not part of `content`, and its entry is dropped.
+    Logprob(crate::TokenLogprob),
 }
 
 /// Incremental splitter for the streaming server path. Accumulates the raw decoded text and, on each
@@ -28,19 +40,166 @@ pub enum Delta {
 /// dialect `finish()` parses (Hermes `<tool_call>`, the pipe form `<|tool_call>`, and a Llama-3
 /// bare-JSON `{…}` body), so non-Hermes calls can't leak as content while also firing as a ToolCall.
 /// `finish()` flushes the held-back tails and parses the buffered tool call(s) into ToolCall deltas.
+/// A `<think>` inside a tool call's arguments is argument text, not a reasoning opener.
 pub struct ChatStream {
     raw: String,
     sent_r: usize, // reasoning bytes already emitted (offset within the reasoning region)
     sent_c: usize, // content bytes already emitted (offset within the content region)
-    allow_tools: bool,
+    // Content before a `<think>` that does not open the reply, fixed once the opener is seen:
+    // `(stop, end)`, where `stop` is a tool-call opener in it (or `end`), and how much of it has
+    // been emitted.
+    lead: Option<(usize, usize)>,
+    sent_lead: usize,
+    // The whitespace the content emitted so far ends in (empty when it ends in a word), or `None`
+    // before any content: what a removed call's leading gap is judged against.
+    shown_gap: Option<String>,
+    // The request's declared tools, or `None` when tool calls are not parsed at all.
+    tools: Option<crate::ToolSchemas>,
     // Per-marker cursors so `emit` doesn't re-`find` from offset 0 over the whole buffer on every
-    // pushed piece (that was O(n²) across a response). Each caches the first hit once found and
+    // pushed piece (which would be O(n²) across a response). Each caches the first hit once found and
     // otherwise resumes scanning from the previously-scanned tail.
-    cur_think_open: Cursor,
+    /// Thinking is on for the request ([`ChatStream::new`]).
+    thinking: bool,
+    think_gate: ThinkGate,
     cur_think_close: Cursor,
     cur_tool: Cursor,  // Hermes/Qwen `<tool_call>`
     cur_pipe: Cursor,  // gemma4/E2B/DG `<|tool_call>`
     cur_final: Cursor, // channel-format `<channel|>`
+    bare: BareJson,
+    /// Token log probabilities waiting for the content delta that carries their text.
+    logprobs: Vec<TokenSpan>,
+}
+
+/// The bytes of [`ChatStream::raw`] one group of sampled tokens produced, with their log
+/// probabilities.
+#[derive(Clone, Debug)]
+struct TokenSpan {
+    start: usize,
+    end: usize,
+    lps: Vec<crate::TokenLogprob>,
+}
+
+/// Where a stream's deltas go, with the token log probabilities still waiting for theirs.
+struct Sink<'a> {
+    on_delta: &'a mut dyn FnMut(Delta),
+    logprobs: &'a mut Vec<TokenSpan>,
+}
+
+/// Incremental scan for a bare-JSON tool call at the head of a content region: skips leading
+/// whitespace, then tracks brace depth outside JSON strings until the first object closes. Each
+/// call scans only the bytes appended since the last, so streaming stays linear in the reply.
+#[derive(Default)]
+struct BareJson {
+    cs: Option<usize>, // the region start this state describes
+    scanned: usize,
+    head: BareHead,
+    scan: ObjectScan,
+    /// Just past the first object's closing brace, once it has closed (a call or not).
+    end: Option<usize>,
+}
+
+/// Brace tracking for one JSON object, outside strings, a byte at a time.
+#[derive(Default)]
+struct ObjectScan {
+    depth: usize,
+    in_str: bool,
+    esc: bool,
+}
+
+impl ObjectScan {
+    /// The state just after an object's opening `{`.
+    fn opened() -> Self {
+        Self {
+            depth: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Take the next byte of the object; `true` when it is the brace that closes it.
+    fn feed(&mut self, b: u8) -> bool {
+        if self.in_str {
+            match b {
+                _ if self.esc => self.esc = false,
+                b'\\' => self.esc = true,
+                b'"' => self.in_str = false,
+                _ => {}
+            }
+            return false;
+        }
+        match b {
+            b'"' => self.in_str = true,
+            b'{' => self.depth += 1,
+            b'}' => {
+                self.depth -= 1;
+                return self.depth == 0;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum BareHead {
+    /// Only whitespace so far.
+    #[default]
+    Pending,
+    /// The region opens with `{` at this offset and the object has not closed yet.
+    Open(usize),
+    /// The first object closed and parses as a call; held until `finish` decides.
+    Call(usize),
+    /// Not a bare-JSON call: no leading `{`, or its first object is not a call.
+    No,
+}
+
+impl BareJson {
+    /// Where the region at `cs` opens a possible bare-JSON call, or `None` once it cannot be one.
+    fn open(&mut self, raw: &str, cs: usize, tools: &crate::ToolSchemas) -> Option<usize> {
+        if self.cs != Some(cs) {
+            *self = Self {
+                cs: Some(cs),
+                scanned: cs,
+                ..Self::default()
+            };
+        }
+        let bytes = raw.as_bytes();
+        while self.scanned < bytes.len() {
+            let i = self.scanned;
+            let b = bytes[i];
+            self.scanned += 1;
+            match self.head {
+                BareHead::Pending => match b {
+                    b' ' | b'\n' | b'\t' | b'\r' => {}
+                    b'{' => {
+                        self.head = BareHead::Open(i);
+                        self.scan = ObjectScan::opened();
+                    }
+                    _ => self.head = BareHead::No,
+                },
+                BareHead::Open(start) => {
+                    if self.scan.feed(b) {
+                        // A call must be the whole region, so the first object decides: one
+                        // that is not a call (not naming a declared tool, say) means none is
+                        // coming.
+                        self.end = Some(i + 1);
+                        let call = crate::tools::parse_bare_json_call(&raw[start..=i], tools);
+                        self.head = if call.is_some() {
+                            BareHead::Call(start)
+                        } else {
+                            BareHead::No
+                        };
+                    }
+                }
+                BareHead::Call(_) | BareHead::No => {
+                    self.scanned = bytes.len();
+                }
+            }
+        }
+        match self.head {
+            BareHead::Open(i) | BareHead::Call(i) => Some(i),
+            BareHead::Pending | BareHead::No => None,
+        }
+    }
 }
 
 /// A forward-only search for a fixed `needle` in an append-only buffer: once the needle is found its
@@ -54,11 +213,26 @@ struct Cursor {
 
 impl Cursor {
     fn find(&mut self, raw: &str, needle: &str) -> Option<usize> {
-        if self.off.is_some() {
-            return self.off;
+        self.find_from(raw, needle, 0)
+    }
+
+    /// [`Cursor::find`] for hits at or after `from` only. A cached hit below `from` is dropped and
+    /// the search resumes at `from`: latching it would answer "no hit" forever after, which is how a
+    /// `<tool_call>` quoted in the reasoning hid the real call in the content region.
+    fn find_from(&mut self, raw: &str, needle: &str, from: usize) -> Option<usize> {
+        match self.off {
+            Some(p) if p >= from => return Some(p),
+            Some(_) => {
+                self.off = None;
+                self.scanned = from;
+            }
+            None => {}
         }
-        let mut start = self.scanned.saturating_sub(needle.len().saturating_sub(1));
-        while start > 0 && !raw.is_char_boundary(start) {
+        let mut start = self
+            .scanned
+            .saturating_sub(needle.len().saturating_sub(1))
+            .max(from);
+        while start > from && !raw.is_char_boundary(start) {
             start -= 1;
         }
         if let Some(p) = raw[start..].find(needle) {
@@ -70,18 +244,60 @@ impl Cursor {
 }
 
 impl ChatStream {
-    pub fn new(allow_tools: bool) -> Self {
+    /// A splitter that parses tool calls against `tools` (the request's declared tools), or none
+    /// at all with `None` (no tools offered, or `tool_choice: "none"`). `thinking` is whether
+    /// thinking is on for the request (`thinking_enabled`, which the prompt was rendered with):
+    /// on, a `<think>` anywhere in the reply may open reasoning; off, only one the reply opens
+    /// with does, because the template closed the reasoning block and a later one is prose.
+    pub fn new(tools: Option<crate::ToolSchemas>, thinking: bool) -> Self {
         Self {
             raw: String::new(),
             sent_r: 0,
             sent_c: 0,
-            allow_tools,
-            cur_think_open: Cursor::default(),
+            lead: None,
+            sent_lead: 0,
+            shown_gap: None,
+            tools,
+            thinking,
+            think_gate: ThinkGate::new(thinking),
             cur_think_close: Cursor::default(),
             cur_tool: Cursor::default(),
             cur_pipe: Cursor::default(),
             cur_final: Cursor::default(),
+            bare: BareJson::default(),
+            logprobs: Vec::new(),
         }
+    }
+
+    /// [`push`](Self::push) with the log probabilities of the tokens that produced `piece`. The
+    /// entries ride, ahead of it, the first content delta that carries any of the piece's text.
+    /// While streaming, a delta does not split the piece — the splitter backs its safe end up to
+    /// the piece's start — so a chunk's `content` and `logprobs.content` describe the same tokens.
+    /// A piece that straddles a region's end (a reasoning or tool-call marker) is split there, and
+    /// its entries ride the part that is content. The piece is the unit because only the decoder
+    /// knows how its tokens' bytes became text.
+    pub fn push_with_logprobs(
+        &mut self,
+        piece: &str,
+        logprobs: Vec<crate::TokenLogprob>,
+        on_delta: &mut dyn FnMut(Delta),
+    ) {
+        let start = self.raw.len();
+        self.raw.push_str(piece);
+        if !logprobs.is_empty() && !piece.is_empty() {
+            self.logprobs.push(TokenSpan {
+                start,
+                end: self.raw.len(),
+                lps: logprobs,
+            });
+        }
+        self.emit(false, on_delta);
+    }
+
+    /// How many token groups are waiting for their content delta.
+    #[cfg(test)]
+    fn queued_logprobs(&self) -> usize {
+        self.logprobs.len()
     }
 
     pub fn push(&mut self, piece: &str, on_delta: &mut dyn FnMut(Delta)) {
@@ -89,21 +305,13 @@ impl ChatStream {
         self.emit(false, on_delta);
     }
 
+    /// Flush the held-back tails (no marker can still be forming) and settle every stretch that
+    /// streaming held back from a tool-call opener: its calls fire, or it is emitted as content
+    /// when it holds none.
     pub fn finish(&mut self, on_delta: &mut dyn FnMut(Delta)) {
-        self.emit(true, on_delta); // flush the held-back tails (no marker can still be forming)
-        if self.allow_tools {
-            let (_r, body) = crate::split_think(&self.raw);
-            // Dialect-aware: hermes JSON + qwen3.5/3.6 XML + gemma pipe-marker + llama3 bare JSON
-            // (hermes-only here silently dropped every non-qwen3 model's calls over serve).
-            let (_content, calls) = crate::parse_any_tool_calls(&body);
-            for call in calls {
-                on_delta(Delta::ToolCall {
-                    name: call.name,
-                    arguments: serde_json::to_string(&call.arguments)
-                        .unwrap_or_else(|_| "{}".to_string()),
-                });
-            }
-        }
+        self.emit(true, on_delta);
+        // What is left never reached `content` (reasoning, a marker, a parsed-away call).
+        self.logprobs.clear();
     }
 
     /// The earliest tool-call opener at/after `cs`, across every dialect `finish()` parses — Hermes
@@ -111,85 +319,120 @@ impl ChatStream {
     /// Llama-3 bare-JSON call. Returns `None` when tools aren't allowed or no opener is present, so
     /// the content region runs to the buffer end. Matching `finish()`'s dialect set here is what
     /// stops non-Hermes calls from leaking as `Delta::Content` while also firing as `Delta::ToolCall`.
+    ///
+    /// When the region opens with `{` (after optional whitespace), openers inside that leading JSON
+    /// object are ignored — matching [`ThinkGate`], which gates the same leading object:
+    /// - while streaming, a still-open leading `{` (or a closed object that parses as a bare-JSON
+    ///   call) is held from `{` until it settles;
+    /// - once a leading object closes and is not a bare-JSON call (or on `final_flush`, is followed
+    ///   by trailing text so it cannot be a whole-region bare-JSON call), marked openers are
+    ///   searched only from after the object's closing `}`;
+    /// - on `final_flush`, a leading `{` that never closed is not a call and every byte after it
+    ///   lies inside that unclosed object, so no opener inside it starts a held stretch.
     fn tool_open_at(&mut self, cs: usize, final_flush: bool) -> Option<usize> {
-        if !self.allow_tools {
-            return None;
-        }
+        let tools = self.tools.as_ref()?;
         const TL: &str = "<tool_call>";
         const PIPE: &str = "<|tool_call>";
-        let hermes = self.cur_tool.find(&self.raw, TL).filter(|&p| p >= cs);
-        let pipe = self.cur_pipe.find(&self.raw, PIPE).filter(|&p| p >= cs);
-        let bare = self.bare_json_open(cs, final_flush);
-        [hermes, pipe, bare].into_iter().flatten().min()
-    }
-
-    /// Position of a bare-JSON (`{…}`) tool-call opener in the content region starting at `cs`, or
-    /// `None`. Scoped to the leading `{` of the region (skipping only whitespace) so ordinary prose
-    /// that merely *contains* a brace is never suppressed. During streaming a leading `{` is held
-    /// back optimistically; on the final flush it's confirmed a real call via
-    /// [`crate::tools::parse_bare_json_call`] so a leading brace that isn't a call still streams as
-    /// content instead of being dropped.
-    fn bare_json_open(&self, cs: usize, final_flush: bool) -> Option<usize> {
-        let bytes = self.raw.as_bytes();
-        let mut i = cs;
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\n' | b'\t' | b'\r') {
-            i += 1;
+        if let Some(i) = self.bare.open(&self.raw, cs, tools) {
+            if !final_flush || crate::tools::parse_bare_json_call(&self.raw[i..], tools).is_some() {
+                return Some(i);
+            }
+            self.bare.end?;
         }
-        if i >= bytes.len() || bytes[i] != b'{' {
-            return None;
-        }
-        if final_flush && crate::tools::parse_bare_json_call(&self.raw[i..]).is_none() {
-            return None; // leading `{` but not actually a call — let it stream as content
-        }
-        Some(i)
+        let from = self.bare.end.unwrap_or(cs);
+        let hermes = self.cur_tool.find_from(&self.raw, TL, from);
+        let pipe = self.cur_pipe.find_from(&self.raw, PIPE, from);
+        [hermes, pipe].into_iter().flatten().min()
     }
 
     fn emit(&mut self, final_flush: bool, on_delta: &mut dyn FnMut(Delta)) {
+        let mut logprobs = std::mem::take(&mut self.logprobs);
+        self.emit_with(
+            final_flush,
+            &mut Sink {
+                on_delta,
+                logprobs: &mut logprobs,
+            },
+        );
+        self.logprobs = logprobs;
+    }
+
+    fn emit_with(&mut self, final_flush: bool, out: &mut Sink<'_>) {
         const TO: &str = "<think>";
         const TC: &str = "</think>";
         // Channel-format head (E2B/gpt-oss: `<|channel>thought…<channel|>answer`): reasoning runs
         // from after the thought marker to the final-answer marker, content after it. While the
         // head could still be a forming marker, hold everything back.
-        const CT: [&str; 2] = ["<|channel|>thought", "<|channel>thought"];
         const FINAL: &str = "<channel|>";
-        if let Some(hm) = CT
-            .iter()
-            .find_map(|m| self.raw.starts_with(m).then_some(m.len()))
-        {
+        if let Some(hm) = channel_thought_head(&self.raw) {
             let (r_end, hold, c_start) = match self.cur_final.find(&self.raw, FINAL) {
                 Some(f) => (f, false, Some(f + FINAL.len())),
                 None => (self.raw.len(), !final_flush, None),
             };
-            emit_region(&self.raw, hm, r_end, hold, &mut self.sent_r, true, on_delta);
+            emit_region(&self.raw, hm, r_end, hold, &mut self.sent_r, true, out);
             if let Some(cs) = c_start {
-                let tool_open = self.tool_open_at(cs, final_flush);
-                let (c_end, hold) = match tool_open {
-                    Some(t) if t >= cs => (t, false),
-                    _ => (self.raw.len(), !final_flush),
-                };
-                emit_region(
-                    &self.raw,
-                    cs,
-                    c_end,
-                    hold,
-                    &mut self.sent_c,
-                    false,
-                    on_delta,
-                );
+                self.emit_content(cs, final_flush, out);
             }
             return;
         }
         if !final_flush
-            && CT.iter().any(|m| {
+            && CHANNEL_THOUGHT.iter().any(|m| {
                 m.as_bytes()
                     .starts_with(&self.raw.as_bytes()[..self.raw.len().min(m.len())])
             })
-            && self.raw.len() < CT[0].len()
+            && self.raw.len() < CHANNEL_THOUGHT[0].len()
         {
             return; // head could still become a channel marker — hold
         }
-        let think_open = self.cur_think_open.find(&self.raw, TO);
-        let think_close = self.cur_think_close.find(&self.raw, TC);
+        // The first `<think>` that is not argument text of a tool call (see [`ThinkGate`]).
+        let think_open = self
+            .think_gate
+            .open(&self.raw, self.tools.as_ref(), final_flush);
+        // Only a closer after the opener closes the reasoning. One with no opener before it is
+        // text: content already streamed cannot be taken back as reasoning, so reading it any
+        // other way would make the reply depend on how its text was chunked.
+        let think_close =
+            think_open.and_then(|to| self.cur_think_close.find_from(&self.raw, TC, to + TO.len()));
+        // Content before a `<think>` later in the reply. Until the opener arrives it streamed as
+        // the content region at offset 0, so that region's progress carries over; its end is then
+        // fixed, and streaming stops at a tool-call opener in it.
+        let lead = think_open.map(|to| match self.lead {
+            Some(lead) => lead,
+            None => {
+                self.sent_lead = std::mem::take(&mut self.sent_c);
+                // The streaming rule even on the final flush: a held opener is judged by
+                // `settle_held` on the lead-in alone, never with the `<think>` text after it.
+                let stop = match to {
+                    0 => 0,
+                    _ => self.tool_open_at(0, false).map_or(to, |t| t.min(to)),
+                };
+                self.lead = Some((stop, to));
+                (stop, to)
+            }
+        });
+        if let Some((stop, end)) = lead {
+            let unsent = self.sent_lead < end;
+            let from = self.sent_lead;
+            emit_region(&self.raw, 0, stop, false, &mut self.sent_lead, false, out);
+            note_shown(&mut self.shown_gap, &self.raw[from..self.sent_lead]);
+            // The lead-in ends at `<think>`, so a stretch held at an opener in it is complete the
+            // moment the opener arrives: settle it now, ahead of the reasoning that follows it.
+            // Content follows after the reasoning, so its end is not the reply's.
+            if let (true, Some(tools)) = (unsent && stop < end, &self.tools) {
+                settle_held(
+                    &self.raw[stop..end],
+                    Rules {
+                        tools,
+                        thinking: self.thinking,
+                    },
+                    &mut self.shown_gap,
+                    false,
+                    out,
+                    stop,
+                );
+                self.sent_lead = end;
+            }
+        }
         // Reasoning region: between `<think>` and `</think>` (or end, while still thinking).
         if let Some(to) = think_open {
             let rs = to + TO.len();
@@ -197,7 +440,7 @@ impl ChatStream {
                 Some(tc) => (tc, false),
                 None => (self.raw.len(), !final_flush),
             };
-            emit_region(&self.raw, rs, r_end, hold, &mut self.sent_r, true, on_delta);
+            emit_region(&self.raw, rs, r_end, hold, &mut self.sent_r, true, out);
         }
         // Content region: after `</think>` (or from the start when there's no `<think>` at all), up to
         // a tool-call opener (whose block is buffered, not streamed) or the end.
@@ -207,22 +450,327 @@ impl ChatStream {
             None => None,
         };
         if let Some(cs) = c_start {
-            let tool_open = self.tool_open_at(cs, final_flush);
-            let (c_end, hold) = match tool_open {
-                Some(t) if t >= cs => (t, false),
-                _ => (self.raw.len(), !final_flush),
-            };
-            emit_region(
-                &self.raw,
-                cs,
-                c_end,
-                hold,
-                &mut self.sent_c,
-                false,
-                on_delta,
+            self.emit_content(cs, final_flush, out);
+        }
+    }
+
+    /// Stream the content region starting at `cs` up to its first tool-call opener. On the final
+    /// flush the stretch from that opener on is settled ([`settle_held`]).
+    fn emit_content(&mut self, cs: usize, final_flush: bool, out: &mut Sink<'_>) {
+        let tool_open = self.tool_open_at(cs, final_flush).filter(|&t| t >= cs);
+        let (c_end, hold) = match tool_open {
+            Some(t) => (t, false),
+            None => (self.raw.len(), !final_flush),
+        };
+        let from = cs + self.sent_c;
+        emit_region(&self.raw, cs, c_end, hold, &mut self.sent_c, false, out);
+        note_shown(&mut self.shown_gap, &self.raw[from..cs + self.sent_c]);
+        if let (true, Some(t), Some(tools)) = (final_flush, tool_open, &self.tools) {
+            settle_held(
+                &self.raw[t..],
+                Rules {
+                    tools,
+                    thinking: self.thinking,
+                },
+                &mut self.shown_gap,
+                true,
+                out,
+                t,
             );
         }
     }
+}
+
+/// What a held stretch is read by: the request's declared tools and whether thinking is on.
+#[derive(Clone, Copy)]
+struct Rules<'a> {
+    tools: &'a crate::ToolSchemas,
+    thinking: bool,
+}
+
+/// Settle a stretch streaming held back from a tool-call opener, in textual order. A `<think>`
+/// span in it is reasoning, not content, and goes out as such where it sits, except one inside a
+/// call's arguments, which is the call's ([`reasoning_spans`]). Every call in the
+/// rest fires (after the stretch's text), and what is not a call is emitted as content verbatim:
+/// prose around the calls, and any block that did not parse (see
+/// [`crate::parse_hermes_tool_calls`]) — nothing the model wrote is dropped, and a stretch with no
+/// call is emitted byte for byte.
+///
+/// Whitespace is touched only at an edge a removed call left (between two calls the parser itself
+/// leaves one gap). A call that opens a text span leaves the gap after it judged against what the
+/// reader already has (`shown_gap`, kept up to date here): nothing shown yet, or a gap there
+/// already, and it goes — unless it holds a line break the shown gap lacks. A call that closes the
+/// stretch's last text span at the end of the reply (`at_end`) takes the whitespace after it too.
+fn settle_held(
+    held: &str,
+    rules: Rules<'_>,
+    shown_gap: &mut Option<String>,
+    at_end: bool,
+    out: &mut Sink<'_>,
+    base: usize,
+) {
+    let Rules { tools, thinking } = rules;
+    let mut fired = Vec::new();
+    let spans = reasoning_spans(held, thinking);
+    // Only the stretch's last text span can end the reply; an earlier one is followed by more.
+    let last_text = spans.iter().rposition(|s| matches!(s, Span::Text(..)));
+    for (i, span) in spans.into_iter().enumerate() {
+        let (at, text) = match span {
+            Span::Reasoning(r) => {
+                if !r.is_empty() {
+                    (out.on_delta)(Delta::Reasoning(r.to_owned()));
+                }
+                continue;
+            }
+            Span::Text(off, t) => (base + off, t),
+        };
+        // Each model replies in its own dialect, so the parser tries every one: hermes JSON,
+        // qwen3.5/3.6 XML, gemma pipe-marker and llama3 bare JSON. It records where kept bytes
+        // came from only when there are entries to place.
+        let (clean, calls) = if out.logprobs.is_empty() {
+            let (clean, calls) = crate::tools::parse_any_tool_calls_traced::<()>(text, tools);
+            (
+                crate::tools::Traced {
+                    text: clean.text,
+                    origin: crate::tools::Origins::new(),
+                },
+                calls,
+            )
+        } else {
+            crate::tools::parse_any_tool_calls_traced::<crate::tools::Origins>(text, tools)
+        };
+        let content = if calls.is_empty() {
+            // Emitted verbatim, so the entries of the tokens it holds ride it.
+            if !text.is_empty() {
+                emit_logprobs(out, |s| s.start < at + text.len() && s.end > at);
+            }
+            text
+        } else {
+            let (opens_with_cut, closes_with_cut) = cut_edges(text, &clean.text);
+            let (mut lo, mut hi) = (0, clean.text.len());
+            if opens_with_cut {
+                let rest = clean.text.trim_start();
+                let gap = &clean.text[..clean.text.len() - rest.len()];
+                let keep = match shown_gap.as_deref() {
+                    None => false,
+                    Some("") => true,
+                    Some(shown) => gap.contains('\n') && !shown.contains('\n'),
+                };
+                if !keep {
+                    lo = gap.len();
+                }
+            }
+            if at_end && closes_with_cut && Some(i) == last_text {
+                hi = lo + clean.text[lo..].trim_end().len();
+            }
+            // The parser only removes text and rewrites whitespace at a cut, and it traces where
+            // each byte it kept came from: a token is part of this content when any of its bytes
+            // made it in. A space the parser wrote itself belongs to no token.
+            let kept: Vec<usize> = clean
+                .origin
+                .get(lo..hi)
+                .unwrap_or_default()
+                .iter()
+                .flatten()
+                .map(|&o| at + o)
+                .collect();
+            if !kept.is_empty() {
+                emit_logprobs(
+                    out,
+                    // `kept` ascends: the parser keeps bytes in their order.
+                    |s| {
+                        kept.get(kept.partition_point(|&o| o < s.start))
+                            .is_some_and(|&o| o < s.end)
+                    },
+                );
+            }
+            &clean.text[lo..hi]
+        };
+        if !content.is_empty() {
+            note_shown(shown_gap, content);
+            (out.on_delta)(Delta::Content(content.to_owned()));
+        }
+        fired.extend(calls);
+    }
+    // The rest of the stretch is reasoning, markers or calls, none of which is content. A group
+    // that runs on past the stretch's end stays for the content it may still reach.
+    let end = base + held.len();
+    out.logprobs.retain(|s| s.start < base || s.end > end);
+    for call in fired {
+        (out.on_delta)(Delta::ToolCall {
+            name: call.name,
+            arguments: serde_json::to_string(&call.arguments)
+                .expect("serde_json::Value always serializes"),
+        });
+    }
+}
+
+/// Whether removing calls from `text` (leaving `clean`) cut at its very start and at its very end:
+/// all that precedes the first difference, or follows the last, is whitespace.
+fn cut_edges(text: &str, clean: &str) -> (bool, bool) {
+    let head = text
+        .char_indices()
+        .zip(clean.chars())
+        .find(|((_, a), b)| a != b)
+        .map_or_else(|| clean.len().min(text.len()), |((i, _), _)| i);
+    let tail = text
+        .char_indices()
+        .rev()
+        .zip(clean.chars().rev())
+        .find(|((_, a), b)| a != b)
+        .map_or_else(
+            || text.len() - clean.len().min(text.len()),
+            |((i, a), _)| i + a.len_utf8(),
+        );
+    (
+        text[..head].trim().is_empty(),
+        text[tail..].trim().is_empty(),
+    )
+}
+
+/// Record that `text` was emitted as content: the whitespace the shown content now ends in.
+fn note_shown(gap: &mut Option<String>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let word = text.trim_end();
+    if word.is_empty() {
+        gap.get_or_insert_with(String::new).push_str(text);
+    } else {
+        *gap = Some(text[word.len()..].to_owned());
+    }
+}
+
+/// One stretch of a held span: text, with its offset in the span, or the inside of a
+/// `<think>…</think>`.
+enum Span<'a> {
+    Text(usize, &'a str),
+    Reasoning(&'a str),
+}
+
+/// `text` split at its `<think>…</think>` spans (an unclosed one runs to the end), in order. A
+/// `<think>` inside a tool-call block that closes, or inside the leading JSON object, is argument
+/// text and opens nothing; a block or object with no closer is split from its opener on, as
+/// [`ThinkGate`] does on the final flush (an object that never closes gates nothing, blocks in it
+/// included). With `thinking` off only a `<think>` the text opens with is one, and nothing after
+/// its `</think>` is ([`ThinkGate`] follows the same rule).
+fn reasoning_spans(text: &str, thinking: bool) -> Vec<Span<'_>> {
+    const TO: &str = think_gate::THINK_OPEN;
+    const TC: &str = "</think>";
+    let mut out = Vec::new();
+    let mut at = 0;
+    loop {
+        // Each stretch of text, the head of the text or what follows a `</think>`, is read as a
+        // reply of its own: a bare-JSON call is the whole of one, so a leading object gates it.
+        let opener = if !thinking {
+            // Only the text's own leading `<think>`; nothing after its `</think>` opens.
+            match leading_think(text) {
+                LeadingThink::At(o) if at == 0 => Some(o),
+                _ => None,
+            }
+        } else {
+            match leading_object(&text[at..]) {
+                Leading::Closed(end) => think_outside_calls(text, at + end),
+                Leading::Unclosed(open) => {
+                    text[at + open + 1..].find(TO).map(|o| at + open + 1 + o)
+                }
+                Leading::No => think_outside_calls(text, at),
+            }
+        };
+        let Some(o) = opener else { break };
+        out.push(Span::Text(at, &text[at..o]));
+        let inner = o + TO.len();
+        let Some(c) = text[inner..].find(TC) else {
+            out.push(Span::Reasoning(&text[inner..]));
+            return out;
+        };
+        out.push(Span::Reasoning(&text[inner..inner + c]));
+        at = inner + c + TC.len();
+    }
+    out.push(Span::Text(at, &text[at..]));
+    out
+}
+
+/// What `text` opens with, after whitespace: a JSON object that closes (ending here), one that
+/// never does (opening here), or something else.
+enum Leading {
+    No,
+    Closed(usize),
+    Unclosed(usize),
+}
+
+fn leading_object(text: &str) -> Leading {
+    let lo = text.len() - text.trim_start_matches(LEADING_WS).len();
+    if !text[lo..].starts_with('{') {
+        return Leading::No;
+    }
+    let mut scan = ObjectScan::opened();
+    text.bytes()
+        .enumerate()
+        .skip(lo + 1)
+        .find_map(|(i, b)| scan.feed(b).then_some(i + 1))
+        .map_or(Leading::Unclosed(lo), Leading::Closed)
+}
+
+/// The first `<think>` in `text[from..]` that no tool-call block that closes contains.
+fn think_outside_calls(text: &str, mut from: usize) -> Option<usize> {
+    use crate::tools::{HERMES_CLOSE, HERMES_OPEN, TC_CLOSE, TC_OPEN, pipe_block_end};
+    const TO: &str = think_gate::THINK_OPEN;
+    loop {
+        let rest = &text[from..];
+        let think = from + rest.find(TO)?;
+        let hermes = rest.find(HERMES_OPEN).map(|at| (from + at, false));
+        let pipe = rest.find(TC_OPEN).map(|at| (from + at, true));
+        let opener = [hermes, pipe].into_iter().flatten().min();
+        let Some((at, is_pipe)) = opener.filter(|&(at, _)| at < think) else {
+            return Some(think);
+        };
+        let (body, end) = if is_pipe {
+            let body = at + TC_OPEN.len();
+            (body, pipe_block_end(text, body).map(|c| c + TC_CLOSE.len()))
+        } else {
+            let body = at + HERMES_OPEN.len();
+            let end = text[body..]
+                .find(HERMES_CLOSE)
+                .map(|c| body + c + HERMES_CLOSE.len());
+            (body, end)
+        };
+        match end {
+            // The block closes: its text, `<think>` included, is the call's.
+            Some(end) => from = end,
+            // No closer: judged from its opener on.
+            None => return text[body..].find(TO).map(|t| body + t),
+        }
+    }
+}
+
+/// The heads that put a reply in the channel format (E2B/gpt-oss): reasoning after the thought
+/// marker, the answer after `<channel|>`.
+const CHANNEL_THOUGHT: [&str; 2] = ["<|channel|>thought", "<|channel>thought"];
+
+/// The length of the channel-format head `raw` starts with, or `None` for any other reply. THE test
+/// for "this reply is in the channel format": streaming and [`ChatStream::finish`] both use it, so
+/// they cannot disagree about where the content — and so a tool call — can be.
+fn channel_thought_head(raw: &str) -> Option<usize> {
+    CHANNEL_THOUGHT
+        .iter()
+        .find_map(|m| raw.starts_with(m).then_some(m.len()))
+}
+
+/// Emit, in order, the entries of every token group `in_content` picks — those whose text the
+/// content delta about to go out carries — and forget them. Called just before that delta.
+fn emit_logprobs(out: &mut Sink<'_>, in_content: impl Fn(&TokenSpan) -> bool) {
+    let Sink { on_delta, logprobs } = out;
+    logprobs.retain_mut(|s| {
+        if in_content(s) {
+            for lp in s.lps.drain(..) {
+                on_delta(Delta::Logprob(lp));
+            }
+            false
+        } else {
+            true
+        }
+    });
 }
 
 /// Emit the not-yet-sent slice of `raw[region_start .. region_end]` (past `*sent` bytes), holding back
@@ -235,7 +783,7 @@ fn emit_region(
     hold: bool,
     sent: &mut usize,
     reasoning: bool,
-    on_delta: &mut dyn FnMut(Delta),
+    out: &mut Sink<'_>,
 ) {
     const HOLD: usize = 12; // > the longest marker, so a partial one never streams
     let abs = region_start + *sent;
@@ -247,17 +795,38 @@ fn emit_region(
     } else {
         region_end
     };
+    // Never split a token group across two content deltas: back the cut up to the start of the
+    // group it falls in. When that is at or before where this delta starts, hold the text until
+    // the next push. A cut at the region's own end is structural and stands. Reasoning carries no
+    // entries, so it is cut anywhere.
+    if !reasoning
+        && !(!hold && end == region_end)
+        && let Some(s) = out.logprobs.iter().find(|s| s.start < end && s.end > end)
+    {
+        if s.start <= abs {
+            return;
+        }
+        end = s.start;
+    }
     while end > abs && !raw.is_char_boundary(end) {
         end -= 1;
     }
     if end <= abs {
         return;
     }
+    if reasoning {
+        // A group wholly inside reasoning that has gone out can never be content: forget it now,
+        // so a long reasoning span does not leave every content delta scanning its tokens.
+        out.logprobs
+            .retain(|s| s.start < region_start || s.end > end);
+    } else {
+        emit_logprobs(out, |s| s.start < end && s.end > abs);
+    }
     let text = &raw[abs..end];
     if text.is_empty() {
         return;
     }
-    on_delta(if reasoning {
+    (out.on_delta)(if reasoning {
         Delta::Reasoning(text.to_owned())
     } else {
         Delta::Content(text.to_owned())
@@ -266,159 +835,5 @@ fn emit_region(
 }
 
 #[cfg(test)]
-mod chat_stream_tests {
-    use super::*;
-
-    /// Feed `pieces` through a `ChatStream` and collect every emitted delta (streaming + finish).
-    fn run(pieces: &[&str], allow_tools: bool) -> (String, String, Vec<(String, String)>) {
-        let mut out: Vec<Delta> = Vec::new();
-        let mut s = ChatStream::new(allow_tools);
-        {
-            let mut od = |d: Delta| out.push(d);
-            for p in pieces {
-                s.push(p, &mut od);
-            }
-        }
-        s.finish(&mut |d: Delta| out.push(d));
-        let (mut r, mut c, mut t) = (String::new(), String::new(), Vec::new());
-        for d in &out {
-            match d {
-                Delta::Reasoning(x) => r.push_str(x),
-                Delta::Content(x) => c.push_str(x),
-                Delta::ToolCall { name, arguments } => t.push((name.clone(), arguments.clone())),
-            }
-        }
-        (r, c, t)
-    }
-
-    #[test]
-    fn streams_channel_thought_then_final() {
-        // E2B/gpt-oss channel format: reasoning after the thought marker, content after the
-        // final-answer marker — streamed as Reasoning/Content like the <think> form.
-        let (r, c, t) = run(
-            &[
-                "<|channel>th",
-                "ought\nreaso",
-                "ning<chan",
-                "nel|>the answer",
-            ],
-            false,
-        );
-        assert_eq!(r.trim(), "reasoning");
-        assert_eq!(c.trim(), "the answer");
-        assert!(t.is_empty());
-    }
-
-    #[test]
-    fn prefilled_think_via_injected_opener() {
-        // Template-prefilled thinking (Qwen3.5): the caller injects "<think>" before the model's
-        // mid-reasoning output; the splitter then treats the head as Reasoning.
-        let (r, c, t) = run(&["<think>", "reasoning here", "</think>", "answer"], false);
-        assert_eq!(r.trim(), "reasoning here");
-        assert_eq!(c.trim(), "answer");
-        assert!(t.is_empty());
-    }
-
-    #[test]
-    fn streams_think_then_content() {
-        let (r, c, t) = run(
-            &["<think>", "reason", "ing", "</think>", "the ", "answer"],
-            true,
-        );
-        assert_eq!(r.trim(), "reasoning");
-        assert_eq!(c.trim(), "the answer");
-        assert!(t.is_empty());
-    }
-
-    #[test]
-    fn plain_content_no_think() {
-        let (r, c, _) = run(&["hello ", "world, this is a longer reply"], true);
-        assert!(r.trim().is_empty());
-        assert_eq!(c.trim(), "hello world, this is a longer reply");
-    }
-
-    #[test]
-    fn tool_call_buffered_and_parsed() {
-        let (r, _c, t) = run(
-            &[
-                "<think>plan</think>",
-                "<tool_call>\n{\"name\": \"run_bash\", \"arguments\": {\"command\": \"ls\"}}\n</tool_call>",
-            ],
-            true,
-        );
-        assert_eq!(r.trim(), "plan");
-        assert_eq!(t.len(), 1);
-        assert_eq!(t[0].0, "run_bash");
-        assert!(t[0].1.contains("ls"));
-    }
-
-    #[test]
-    fn tool_choice_none_keeps_tool_text_as_content() {
-        // allow_tools=false → a <tool_call> block is NOT extracted; it stays content.
-        let (_r, c, t) = run(&["<tool_call>{\"name\":\"x\"}</tool_call>"], false);
-        assert!(t.is_empty());
-        assert!(c.contains("tool_call"));
-    }
-
-    #[test]
-    fn pipe_form_tool_call_not_streamed_as_content() {
-        // gemma4/E2B/DG pipe form has no `<tool_call>` substring — it must still gate content
-        // and fire exactly once as a ToolCall (not leak as Content AND duplicate).
-        let (_r, c, t) = run(
-            &[
-                "<|tool_",
-                "call>call:get_weather{city:<|\"|>Par",
-                "is<|\"|>}",
-                "<tool_call|>",
-            ],
-            true,
-        );
-        assert!(
-            !c.contains("tool_call") && !c.contains("get_weather"),
-            "pipe markup leaked as content: {c:?}"
-        );
-        assert_eq!(t.len(), 1, "expected exactly one tool call, got {t:?}");
-        assert_eq!(t[0].0, "get_weather");
-    }
-
-    #[test]
-    fn bare_json_tool_call_not_streamed_as_content() {
-        // Llama-3 bare-JSON form: the whole body is one JSON object — no markers at all.
-        let (_r, c, t) = run(
-            &[
-                "{\"name\": \"get_weather\", ",
-                "\"parameters\": {\"city\": \"Paris\"}}",
-            ],
-            true,
-        );
-        assert!(c.trim().is_empty(), "bare json leaked as content: {c:?}");
-        assert_eq!(t.len(), 1, "expected exactly one tool call, got {t:?}");
-        assert_eq!(t[0].0, "get_weather");
-    }
-
-    #[test]
-    fn content_with_stray_brace_not_swallowed() {
-        // Ordinary prose that merely contains a brace mid-text must NOT be treated as a call.
-        let (_r, c, t) = run(
-            &[
-                "The config is {",
-                "\"a\": 1} and that is the whole story here, nothing more.",
-            ],
-            true,
-        );
-        assert!(t.is_empty(), "stray brace misparsed as tool call: {t:?}");
-        assert!(c.contains("The config is"), "content lost: {c:?}");
-        assert!(c.contains("whole story"), "content truncated: {c:?}");
-    }
-
-    #[test]
-    fn leading_brace_non_call_survives_as_content() {
-        // A leading `{` that is NOT a valid bare-JSON call must be flushed as content, not dropped.
-        let (_r, c, t) = run(
-            &["{not json here, just prose that opens with a brace}"],
-            true,
-        );
-        assert!(t.is_empty(), "non-call misparsed: {t:?}");
-        assert!(c.contains("not json here"), "content dropped: {c:?}");
-    }
-}
+#[path = "stream/stream_tests.rs"]
+mod chat_stream_tests;

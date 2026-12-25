@@ -13,12 +13,13 @@
 // itself is used ONLY to bound-check the flat index against the possibly-2-D dispatch grid's
 // padding workgroups (see main()) — the addressing math still never needs the row count.
 // `rows == 1` (decode) reduces to the original single-token addressing exactly (row is always 0).
-// See `Op::MoeFfn`'s small-m branch in `adapter.rs`.
+// See `small_m_ffn` in `adapter/lower/moe/small_m.rs`.
 // Reduction: subgroupAdd within each wave + one shared combine across the gl_NumSubgroups waves,
 // one barrier total, wave-size-agnostic (no pinned subgroup size) — same pattern as rmsnorm.comp /
 // mul_mat_vec_q.comp; see native_gemv_mrow.comp for why the m=1 native_gemv keeps its tree.
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#include "wave64.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 // `rows`: total dispatched-should-be workgroup count is rows*n_used*out_f — needed ONLY to bound-
@@ -87,9 +88,10 @@ float dqsub(uint gstart, uint xoff) {
 
 void main() {
     GRID_INIT; // barrier inside — must precede the (workgroup-uniform) early return below
-    // Flat-index recovery for a possibly-2-D dispatch grid — see linear_f16.comp's main() for why.
-    // `slot_global` (and the `ids[]` read it drives) can go out of range for a padding workgroup,
-    // so this needs an explicit bound (unlike native_gemv_rm/sg's per-output-only guard).
+    // Flat-index recovery for a possibly-2-D dispatch grid — see native_gemv_f16_anyk.comp's main()
+    // for why. `slot_global` (and the `ids[]` read it drives) can go out of range for a padding
+    // workgroup, so this needs an explicit bound (unlike native_gemv_rm/sg's per-output-only
+    // guard).
     uint unit = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     if (unit >= pc.rows * pc.n_used * pc.out_f) { return; }
     uint slot_global = unit / pc.out_f; // (row, slot) flattened — see the small-batch note above

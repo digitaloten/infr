@@ -1,0 +1,35 @@
+# Mixed prefill phases block switching the AMD RADV cards to the new gate
+
+2026-12-22.
+
+**Blocked on** plan 23 S9's rule for mixed phases: one passes when it is inside
+the strictest bound among its types, and the mix is still printed (owner,
+2026-12-22). It is being built on `intel/tolerance-stack`; on `main` the shadow
+gate still reports "mixed Linear data types", which fails once a card is in
+`SWITCHED_DEVICES`.
+
+- **RX 7900 XTX** (`d74f845f`, Mesa 26.3.2), prefill, F16-operand GEMMs beside
+  F32 or Int8 tails: Qwen3-0.6B, ERNIE-0.3B Q4 and Ternary-Bonsai-2-2B `Q2_0`
+  and `PQ2_0` (`gpu`, `gpu-ub32`; all but ERNIE also `gpu-float-ub32`),
+  Ternary-Bonsai-2-2B `PTQ1_0` (`gpu-ub32`), Qwen3-1.7B (`gpu-float-ub32`), LFM3
+  and Qwen3.5-0.8B (every int8 and float configuration with coopmat, on every
+  prompt).
+- **RX 9060 XT** (2026-12-24, `70cb7b8e`, Mesa 26.3.1), cells logged
+  `UNEXPECTED` for a mix, by prompt. Prefill:
+  - ERNIE-0.3B Q4: `gpu` 0; `gpu-ub32` 0 and 1.
+  - Qwen3-0.6B: `gpu` 0; `gpu-ub32` 0 and 1; `gpu-float-ub32` 1.
+  - LFM3 Q4: `gpu` 0; `gpu-ub32` 0.
+  - Qwen3-1.7B: `gpu-ub32` 1; `gpu-float-ub32` 1.
+  - Ternary-Bonsai-2-2B `Q2_0` and `PQ2_0`: `gpu` 0; `gpu-ub32` 0 and 1;
+    `gpu-float-ub32` 1. `PTQ1_0`: `gpu-ub32` 1.
+  - Qwen3.5-0.8B: every int8 and float configuration, on every prompt.
+
+  Decode: Qwen3.5-0.8B `gpu` and `gpu-ub32`, on every prompt. The cells that
+  match a mixed-phase entry are not listed; the 2026-12-12 sweep's are in
+  `docs/testing/gpu-tolerance.md`, "Mixed phases, by model".
+
+When the rule is on `main`: rerun both cards, enter what still fails as a known
+defect or fix it, and score Gemma-3 and the MoE models on the XTX, which that
+run left out. ERNIE's int8 decode, over its bound in that run, is inside it with
+the GPU's sum order emulated (same doc, "What computing the int8 Linears in the
+GPU's order moved").

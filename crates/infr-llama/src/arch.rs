@@ -12,6 +12,8 @@
 //! `tokenizer.ggml.pre == "qwen2"` names a pre-tokenizer regex. Those sites intentionally do NOT
 //! use these constants.
 
+use infr_core::graph::Activation;
+
 /// Llama family (Llama 3.x, Mistral dense, TinyLlama, R1-Distill-Llama). NORM (interleaved) rope
 /// from the converter's q/k permute; no qk-norm, no attention bias.
 pub const LLAMA: &str = "llama";
@@ -20,9 +22,35 @@ pub const LLAMA: &str = "llama";
 /// Qwen2-MoE-style DENSE shared expert summed IN (no per-token gate, unlike qwen35moe), and iRoPE:
 /// every `no_rope_layer_step`-th layer is NoPE (rope skipped, global attention) while rope layers
 /// carry chunked local attention; rope layers also apply a WEIGHTLESS per-head L2-norm to Q/K
-/// AFTER rope (`Llama4TextL2Norm`). Chunked-attention masking + NoPE attention-temperature scaling
-/// (both no-ops below the 8192-token chunk size) are CPU follow-ups — see `Config::from_gguf`.
+/// AFTER rope (`Llama4TextL2Norm`). Chunked-attention masking and the NoPE attention temperature
+/// are not implemented; the context is capped where the first of them would change the output —
+/// see `Config::faithful_ctx_limit`.
 pub const LLAMA4: &str = "llama4";
+/// SmolLM3 (Hugging Face's SmolLM3-3B): the [`LLAMA`] block verbatim (RMS pre-norms, separate
+/// Q/K/V, NORM/interleaved rope, parallel SiLU FFN, output tied to the embedding when
+/// `output.weight` is absent) except that every `Config::no_rope_step`-th layer skips rope (NoPE).
+/// Unlike [`LLAMA4`], the reference hardcodes that step rather than reading it from the file, and
+/// the NoPE layers change nothing else: no chunked attention, no temperature, no L2-norm, no MoE
+/// (`llama_model_smollm3`, `src/models/smollm3.cpp`).
+pub const SMOLLM3: &str = "smollm3";
+/// ERNIE 4.5 dense (Baidu's ERNIE-4.5-0.3B): the [`LLAMA`] block verbatim (RMS pre-norms,
+/// separate Q/K/V, NORM/interleaved rope, parallel SiLU FFN, output tied to the embedding when
+/// `output.weight` is absent). The converter writes Q/K without llama's permute and the reference
+/// ropes them NORM all the same, so no row permute applies here either; the head width
+/// (`attention.key_length`) is not `n_embd / n_head` in the 0.3B file. The reference loads
+/// optional `attn_q/k/v.bias` and adds them when present (so does infr: `Config::qkv_bias` follows
+/// the tensors; the 0.3B file has none), loads an optional `attn_output.bias` it never applies,
+/// and reads `rope.dimension_sections` only for the multimodal rope its text path does not use
+/// (`llama_model_ernie4_5`, `src/models/ernie4-5.cpp`). The MoE sibling is [`ERNIE4_5_MOE`].
+pub const ERNIE4_5: &str = "ernie4_5";
+/// ERNIE 4.5 MoE (Baidu's ERNIE-4.5-21B-A3B): the [`ERNIE4_5`] attention block with a routed FFN
+/// on every layer from `leading_dense_block_count` on that also falls on the
+/// `interleave_moe_layer_step` (both conditions, `Config::is_moe_layer`); the others keep the
+/// dense SiLU FFN. The router is softmax-gated with the selected weights renormalized and no
+/// weight scale, an optional per-layer `exp_probs_b` bias added to the softmax PROBABILITIES for
+/// selection only, and a shared expert summed in with no gate
+/// (`llama_model_ernie4_5_moe`, `src/models/ernie4-5-moe.cpp`).
+pub const ERNIE4_5_MOE: &str = "ernie4_5-moe";
 /// Qwen2/2.5 (incl. Qwen2.5-Coder, R1-Distill-Qwen). Llama path + q/k/v projection biases; ships
 /// HF rotate-half q/k order, so the loader permutes rows (`Config::permute_qk_neox`).
 pub const QWEN2: &str = "qwen2";
@@ -38,9 +66,12 @@ pub const GEMMA3: &str = "gemma3";
 /// in diffusion-gemma's dual FFN (`FfnW::DiffusionMoe`) via `Config::dual_moe`, autoregressive.
 pub const GEMMA4: &str = "gemma4";
 /// Qwen3.5/3.6 gated-DeltaNet hybrid (DENSE FFN) — runs through `Config::from_gguf`'s `qwen35`
-/// fields + `MixerW::DeltaNet` (see `crate::qwen35::Cfg` for the raw metadata parse). NOT
-/// llama.cpp's `qwen3next` (a sibling arch with a different DeltaNet V-broadcast pattern) — that
-/// one is still rejected on purpose. `QWEN35_MOE` below is the routed-expert sibling.
+/// fields + `MixerW::DeltaNet`. NOT llama.cpp's `qwen3next`, a sibling arch whose DeltaNet V heads
+/// broadcast in a different pattern: Qwen3-Next blocks them (`[k0_v0, k0_v1, k1_v2, k1_v3]`) while
+/// Qwen3.5 interleaves (`[k0_v0, k1_v1, k0_v2, k1_v3]`, the `h % n_khead` tiling the
+/// `Op::DeltaNet` kernels implement). A `qwen3next` GGUF through this code would produce silently
+/// wrong output, so `Config::from_gguf`'s arch gate rejecting it is load-bearing, not cosmetic.
+/// `QWEN35_MOE` below is the routed-expert sibling.
 pub const QWEN35: &str = "qwen35";
 /// Qwen3.6 MoE (35B-A3B etc. — same gated-DeltaNet hybrid as `QWEN35`, but a routed-expert MoE
 /// FFN on EVERY layer, delta or full-attention, plus a Qwen2-MoE-style shared expert gated by a
@@ -50,26 +81,27 @@ pub const QWEN35_MOE: &str = "qwen35moe";
 /// DiffusionGemma: block text-diffusion MoE on a Gemma-4 backbone (shares gemma4's heterogeneous
 /// per-layer dims, V-norm, freq_factors, softcap, sandwich norms), plus a per-layer DUAL FFN
 /// (dense GeGLU ∥ 128-expert MoE, summed) and encoder/decoder per-layer output scalars. See
-/// `docs/diffusion-gemma.md`.
+/// `docs/models/diffusion-gemma.md`.
 pub const DIFFUSION_GEMMA: &str = "diffusion-gemma";
 /// BitNet b1.58 (1bitLLM): the llama skeleton (NEOX rope like qwen2 — GGUF q/k stay in HF order,
 /// so the loader permutes rows via `Config::permute_qk_neox`; no qk-norm, no attention bias, tied
 /// lm_head, gated SwiGLU FFN) plus SubLN's two extra RMSNorms (`Config::sub_norm`): `attn_sub_norm`
 /// on the concatenated-heads attention output BEFORE the o-projection, and `ffn_sub_norm` on the
 /// FFN intermediate BEFORE `ffn_down`. Confirmed against llama.cpp's `build_bitnet`
-/// (`src/models/bitnet.cpp`): the FFN activation is SiLU (`LLM_FFN_SILU`/`LLM_FFN_PAR`), NOT
-/// squared-ReLU. Ships TQ2_0 ternary weights (native on CPU + Vulkan) — this is an arch-only add.
+/// (`src/models/bitnet.cpp`): the FFN activation is SiLU (`LLM_FFN_SILU`/`LLM_FFN_PAR`);
+/// Microsoft's [`BITNET_B158`] is the one with squared ReLU. Ships TQ2_0 ternary weights (native
+/// on CPU + Vulkan).
 pub const BITNET: &str = "bitnet";
 /// DeepSeek V1 (DeepSeek-LLM 7B/67B, DeepSeek-MoE-16B): the llama skeleton (NORM/interleaved rope,
 /// no qk-norm, no attention bias) plus a routed-expert softmax-gated MoE FFN (no top-k
 /// renormalization, no group-limited routing) with an ungated shared expert summed in plain.
-/// First `n_layer_dense_lead` layers are dense FFN; the rest are MoE. See docs/deepseek.md § Stage 1.
+/// First `n_layer_dense_lead` layers are dense FFN; the rest are MoE. See docs/models/deepseek.md § Stage 1.
 pub const DEEPSEEK: &str = "deepseek";
 /// DeepSeek V2/V2-Lite/V3/V3.1: adds MLA attention (absorbed form, K 576 wide, V 512 wide aliased
 /// from K, n_kv=1), YaRN rope scaling, group-limited MoE routing, router bias correction
 /// (`exp_probs_b`), and multi-function gating (softmax/sigmoid/sqrt-softplus/softmax-on-weights).
 /// The `deepseek2` GGUF arch string covers ALL of V2, V2-Lite, V3 (non-0324), and V3.1 —
-/// llama.cpp keeps them in one model class (`src/models/deepseek2.cpp`). See docs/deepseek.md
+/// llama.cpp keeps them in one model class (`src/models/deepseek2.cpp`). See docs/models/deepseek.md
 /// § Stage 2.
 pub const DEEPSEEK2: &str = "deepseek2";
 /// DeepSeek V3.2: [`DEEPSEEK2`]'s absorbed MLA + group-limited MoE verbatim, plus the per-layer
@@ -78,8 +110,8 @@ pub const DEEPSEEK2: &str = "deepseek2";
 /// `attention.q_lora_rank` is mandatory (there is no lite variant), so `Config::deepseek2` — the
 /// MLA/KV-geometry/MoE-shape gate — is TRUE for this string too and `Config::deepseek32` gates only
 /// what is new. llama.cpp keeps it in its own model class (`src/models/deepseek32.cpp`). The
-/// indexer's five per-layer tensors LOAD; nothing emits them yet, so a graph build refuses this
-/// arch. See docs/deepseek.md § Stage 3.
+/// indexer's per-layer tensors load and the seam emits the indexer, so this arch generates on
+/// the CPU and Vulkan backends. See docs/models/deepseek.md § Stage 3.
 pub const DEEPSEEK32: &str = "deepseek32";
 /// DeepSeek V4 (V4-Flash / V4-Pro): a genuinely different architecture, NOT an increment on
 /// [`DEEPSEEK2`]. There is no MLA here — no `kv_lora_rank`, no `wk_b`/`wv_b` — so `Config::deepseek2`
@@ -93,25 +125,48 @@ pub const DEEPSEEK32: &str = "deepseek32";
 /// Every layer is sliding-window (`set_swa_pattern(0)`), and there are no dense-lead layers and no
 /// NextN. llama.cpp keeps it in its own model class (`src/models/deepseek4.cpp`).
 ///
-/// The LOAD path is complete — config, every tensor — and nothing emits it yet, so a graph build
-/// refuses this arch. See docs/deepseek.md § Stage 4.
+/// The load path is complete — config, every tensor — and every tier generates: the pure
+/// sliding-window one on CPU and Vulkan, the compressed ones (ratio 4, CSA with the lightning
+/// indexer; ratio 128, HCA) on the CPU backend only. See docs/models/deepseek-v4.md § "Status".
 pub const DEEPSEEK4: &str = "deepseek4";
 /// Microsoft's official BitNet-b1.58 GGUFs (`microsoft/bitnet-b1.58-2B-4T-gguf`) declare
 /// `general.architecture = "bitnet-b1.58"` and prefix EVERY metadata key with it
-/// (`bitnet-b1.58.block_count`, …). Behaviorally identical to [`BITNET`] (same llama+SubLN
-/// skeleton); the only reason it's a distinct string is that the metadata prefix must match the
-/// file, so `Config::from_gguf` keeps `arch` verbatim for key lookups and treats this as bitnet via
-/// [`is_bitnet`]. These files ship i2_s ternary weights (host-dequant → f16 at load).
+/// (`bitnet-b1.58.block_count`, …). [`BITNET`]'s llama+SubLN skeleton with a gated squared ReLU
+/// FFN where that one has SiLU (`ffn_activation`). `Config::from_gguf` keeps `arch` verbatim for
+/// key lookups. These files ship i2_s ternary weights (host-dequant → f16 at load).
 pub const BITNET_B158: &str = "bitnet-b1.58";
+/// LFM3 (Liquid AI): gated short-convolution layers (`in_proj` → `B ⊙ X` → a causal depthwise
+/// conv with no activation → `C ⊙` → `out_proj`, `Op::ShortConv`) between attention layers that
+/// carry QK-norm, NEOX rope and a per-head SIGMOID output gate (`attn_gate`, `Op::HeadGate`).
+/// The attention layers mix full and sliding-window attention by a per-layer array, rope at
+/// `rope.freq_base_swa` on the window layers and with `rope_freqs` divisors on the full ones;
+/// sandwich norms and a SwiGLU FFN on every layer. The short convolution keeps a recurrent state
+/// like qwen35's DeltaNet (`Config::is_recurrent_layer`). llama.cpp: `src/models/lfm3.cpp` and
+/// `lfm-base.cpp`; the non-causal "d1" variant is refused.
+pub const LFM3: &str = "lfm3";
 
-/// True for either BitNet arch string ([`BITNET`] or [`BITNET_B158`]) — the two are behaviorally
-/// identical (llama skeleton + SubLN, NEOX rope); they differ only in the metadata key prefix.
+/// True for either BitNet arch string ([`BITNET`] or [`BITNET_B158`]): what the two share (llama
+/// skeleton + SubLN, NEOX rope). Their FFN activations differ (`ffn_activation`).
 pub fn is_bitnet(arch: &str) -> bool {
     arch == BITNET || arch == BITNET_B158
 }
 
+/// The activation of `arch`'s gated FFN, stated for every architecture in [`ALL`]; `None` for one
+/// infr does not run, so that a new architecture has no activation until one is written here.
+pub(crate) fn ffn_activation(arch: &str) -> Option<Activation> {
+    Some(match arch {
+        LLAMA | LLAMA4 | QWEN2 | QWEN3 | QWEN3_MOE | BITNET | DEEPSEEK | DEEPSEEK2 | DEEPSEEK32
+        | DEEPSEEK4 | QWEN35 | QWEN35_MOE | SMOLLM3 | ERNIE4_5 | ERNIE4_5_MOE | LFM3 => {
+            Activation::Silu
+        }
+        GEMMA3 | GEMMA4 | DIFFUSION_GEMMA => Activation::Gelu,
+        BITNET_B158 => Activation::ReluSquared,
+        _ => return None,
+    })
+}
+
 /// What `Config::from_gguf` — the shared TRANSFORMER-skeleton path — accepts, MINUS `QWEN35`
-/// (kept as its own match arm since `is_qwen35` gates a handful of qwen35-only fields — see
+/// (kept as its own match arm since `qwen35` gates a handful of qwen35-only fields — see
 /// `Config::from_gguf`). The split is by code path, not FFN sparsity: this list includes the
 /// routed-MoE `qwen3moe` (same attention/KV machinery, an expert FFN swapped in).
 pub const TRANSFORMER: &[&str] = &[
@@ -126,19 +181,91 @@ pub const TRANSFORMER: &[&str] = &[
     BITNET,
     BITNET_B158,
     DEEPSEEK,
+    SMOLLM3,
+    ERNIE4_5,
+    ERNIE4_5_MOE,
+    LFM3,
 ];
 
-/// Read `general.architecture` from a GGUF WITHOUT a full model load (mirrors
-/// [`crate::diffusion::is_diffusion_gemma`]'s cheap peek) — lets `infr run`/`serve` pick
-/// architecture-aware sampling defaults before paying a `SeamModel::load`. `None` if the file
-/// can't be opened or carries no architecture key.
-pub fn arch_of(path: &std::path::Path) -> Option<String> {
+/// The header of the model at `path`, for a peek that only asks what kind of model it is: `None`
+/// where infr does not read the file, which loading it reports. A file that cannot be read or is
+/// damaged is an error here, so a peek never answers for it.
+pub(crate) fn peek_header(path: &std::path::Path) -> infr_gguf::Result<Option<infr_gguf::Gguf>> {
+    use infr_gguf::Error;
+    match infr_gguf::Gguf::open(path) {
+        Ok(g) => Ok(Some(g)),
+        Err(Error::Unsupported { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The `general.sampling.*` keys [`SamplingHeader::declared`] holds. llama.cpp also applies the
+/// rest of the family (`min_p`, the penalties, `xtc_*`, `mirostat*`, `sequence`); see
+/// [`SamplingHeader::unapplied`].
+pub const APPLIED_SAMPLING_KEYS: [&str; 3] = [
+    "general.sampling.temp",
+    "general.sampling.top_k",
+    "general.sampling.top_p",
+];
+
+/// `(temp, top_k, top_p)` as a file declares them.
+pub type DeclaredSampling = (Option<f32>, Option<usize>, Option<f32>);
+
+/// What a GGUF's header says about sampling. Empty for a file infr does not read.
+#[derive(Debug, Default)]
+pub struct SamplingHeader {
+    /// `general.architecture`, which picks the architecture-aware sampling defaults.
+    pub arch: Option<String>,
+    /// The sampler the file itself declares: `general.sampling.temp` / `.top_k` / `.top_p`,
+    /// which llama.cpp's converter seeds from the source checkout's `generation_config.json`
+    /// (and which llama.cpp applies under any value the user set). Each field is independent; an
+    /// absent or mistyped one is `None`. A negative `top_k` is llama.cpp's "keep all" and maps to
+    /// infr's `0`.
+    pub declared: DeclaredSampling,
+    /// Every `general.sampling.*` key the file carries that infr does not apply, sorted. A file
+    /// that pairs a hot temperature with `min_p` or a repeat penalty gets the temperature
+    /// without its counterweight, so the caller warns with this list.
+    pub unapplied: Vec<String>,
+}
+
+/// Read [`SamplingHeader`] from the model at `path`: header only, no model load, so `infr
+/// run`/`serve` pick their sampling defaults before paying a `SeamModel::load`.
+///
+/// # Errors
+/// When the file cannot be read or is damaged.
+pub fn sampling_header(path: &std::path::Path) -> infr_gguf::Result<SamplingHeader> {
     use infr_core::WeightSource;
-    infr_gguf::Gguf::open(path).ok().and_then(|g| {
-        g.metadata()
-            .str("general.architecture")
-            .map(|s| s.to_string())
+    let Some(g) = peek_header(path)? else {
+        return Ok(SamplingHeader::default());
+    };
+    let meta = g.metadata();
+    let mut unapplied: Vec<String> = meta
+        .kv
+        .keys()
+        .filter(|k| {
+            k.starts_with("general.sampling.") && !APPLIED_SAMPLING_KEYS.contains(&k.as_str())
+        })
+        .cloned()
+        .collect();
+    unapplied.sort();
+    Ok(SamplingHeader {
+        arch: meta.str("general.architecture").map(str::to_string),
+        declared: declared_sampling(meta),
+        unapplied,
     })
+}
+
+fn declared_sampling(meta: &infr_core::loader::Metadata) -> DeclaredSampling {
+    use infr_core::loader::MetaValue;
+    let [temp, top_k, top_p] = APPLIED_SAMPLING_KEYS;
+    let float = |key| meta.get(key).and_then(MetaValue::as_f64).map(|x| x as f32);
+    let top_k = match meta.get(top_k) {
+        Some(MetaValue::I64(k)) if *k < 0 => Some(0),
+        v => v
+            .and_then(MetaValue::as_u64)
+            .and_then(|k| usize::try_from(k).ok()),
+    };
+    (float(temp), top_k, float(top_p))
 }
 
 /// Every architecture infr runs, across both paths.
@@ -159,4 +286,12 @@ pub const ALL: &[&str] = &[
     DEEPSEEK4,
     QWEN35,
     QWEN35_MOE,
+    SMOLLM3,
+    ERNIE4_5,
+    ERNIE4_5_MOE,
+    LFM3,
 ];
+
+#[cfg(test)]
+#[path = "arch_tests.rs"]
+mod tests;

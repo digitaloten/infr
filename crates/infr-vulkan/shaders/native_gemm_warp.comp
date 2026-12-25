@@ -1,8 +1,8 @@
 #version 460
 // Native-block prefill GEMM, LARGE WARPTILE: C[M,N] = A[M,K] · Wᵀ, W = [N,K] raw GGUF blocks
 // dequantized in-shader during staging. Same mul_mm-style 8-warp/256-thread warptile as
-// gemm_proj_warp (BM=64 × BN=256 → warp 32×64 → 2×4 register-blocked 16×16 coopmat frags) — the
-// extra warps hide the W-dequant latency, and the 4× wider N tile amortizes each staged
+// native_gemm_warp_f16 (BM=64 × BN=256 → warp 32×64 → 2×4 register-blocked 16×16 coopmat frags) —
+// the extra warps hide the W-dequant latency, and the 4× wider N tile amortizes each staged
 // A-row/decoded W-column over 4× more math than the 64×64 native_gemm. BK=32 (one whole quant
 // sub-block per column per stage: BN=256 columns / 256 threads → each thread runs dqblk once).
 // -DFMT_* selects the format. Requires requiredSubgroupSize=32, N%256, K%32.
@@ -11,15 +11,15 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_control_flow_attributes : require
-// -DBF16CM (opt-in, RDNA4 bf16 WMMA; see adapter.rs `bf16cm_ok`): swaps the coopmat A/B operand
-// type float16_t -> bfloat16_t and drops the f16 clamp on FMT_BF16 weights — bf16 keeps its full
-// 8-bit exponent range end to end (no value narrowed to f16's tighter max-normal 65504) since the
-// weight bits (already bf16-truncated f32, an exact decode) and f32 activations both cast
-// straight to bfloat16_t instead of routing through float16_t. Every OTHER structural choice
+// -DBF16CM (opt-in, RDNA4 bf16 WMMA; see the adapter's `bf16cm_ok`): swaps the coopmat A/B operand
+// type float16_t -> bfloat16_t, so FMT_BF16 weights keep bf16's full 8-bit exponent range end
+// to end: the weight bits (already bf16-truncated f32, an exact decode) and f32 activations both
+// cast straight to bfloat16_t. The default build casts them to float16_t and nothing saturates
+// the cast, so it loses bf16's range beyond f16's. Every OTHER structural choice
 // (staging, tiling, A_GLOBAL, dqblk, epilogue) is untouched: CMTYPE is a pure token substitution
 // for the coopmat operand type, so the default (non-BF16CM) build is byte-identical to before
 // this existed. Replaces the old standalone native_gemm_bf16cm.comp measurement kernel (retired —
-// this is the SAME tuned production warptile as the f16-clamped native_gemm_warp_bf16, so it
+// this is the SAME tuned production warptile as the f16-operand native_gemm_warp_bf16, so it
 // should match that kernel's speed while keeping bf16's accuracy).
 #ifdef BF16CM
 #extension GL_EXT_bfloat16 : require
@@ -27,10 +27,21 @@
 #else
 #define CMTYPE float16_t
 #endif
+#include "wave64.glsl"
+
+// -DFRESH_ACC (the `_fa` builds, selected at runtime by `gemm.coopmat_fresh_acc`): each BK k-tile
+// multiply-accumulates into zero-initialised tile accumulators `t`, which are then added into the
+// running accumulators `acc` with an elementwise f32 add after the tile's kf loop, so the matrix
+// unit's accumulate runs over BK elements of K at a time, not over the whole K range. That bounds
+// the one-signed bias RDNA4's WMMA accumulate adds per run (it floors every term, a bias that grows
+// with the run length; docs/backlog/rdna4-coopmat-accumulate.md) at the price of a second
+// accumulator set (the tile's CMS_M x CMS_N fragments are live twice) and one f32 add per fragment
+// per tile. Everything else (staging, tiling, split-K, the epilogue) is untouched, and a build
+// without it is byte-identical to the kernel before the define existed.
 
 // Cooperative-matrix FRAGMENT shape (the coopmat<> template dims), default 16x16x16 — the shape
 // every desktop RADV/NVIDIA device enumerates. -DCM_M=8 -DCM_N=8 (the `_cm8` builds, selected at
-// runtime only when the device enumerates 8x8x16 f16 AND INFR_CM_8X8=1 — Intel Arc/ANV XMX, which
+// runtime only when the device enumerates 8x8x16 f16 AND gemm.cm8=true — Intel Arc/ANV XMX, which
 // enumerates NO 16x16x16 f16 config) shrinks the A/B/acc fragments to 8x8x16; K stays 16 on both.
 // Everything downstream is derived: CMS_M/CMS_N (fragments per warp) = WM/CM_M and WN/CM_N, the
 // frag-granular LDS offsets/loop strides use CM_M/CM_N/CM_K, and the warptile constants
@@ -120,7 +131,7 @@ const uint SAK = BK + 8u;
 const uint SBK = BK + 8u;     // Bs is [BN][BK]
 
 // w_base: element offset into the weight grid (for stacked MoE experts: expert_id * out_f * in_f).
-// -DSTREAMED (dense layer streaming, see pager.rs `DensePagerSession` and native_gemm.comp's arm):
+// -DSTREAMED (dense layer streaming, see pager/dense.rs `DensePagerSession` and native_gemm.comp's arm):
 // the weight is read from the arena pool by 64-bit device address (native_weight_addr.glsl) instead
 // of the bound binding-1 SSBO — `arena_lo`/`arena_hi` (appended LAST so the split-K fields keep
 // their offsets) carry the resident slot's base BYTE address; the NW(i) chokepoint in
@@ -230,6 +241,14 @@ void main() {
             }
         }
         barrier();
+#ifdef FRESH_ACC
+        coopmat<float, gl_ScopeSubgroup, CM_M, CM_N, gl_MatrixUseAccumulator> t[CMS_M][CMS_N];
+        [[unroll]] for (uint i = 0u; i < CMS_M; i++) {
+            [[unroll]] for (uint j = 0u; j < CMS_N; j++) {
+                t[i][j] = coopmat<float, gl_ScopeSubgroup, CM_M, CM_N, gl_MatrixUseAccumulator>(0.0);
+            }
+        }
+#endif
         [[unroll]] for (uint kf = 0u; kf < BK; kf += CM_K) {
             coopmat<CMTYPE, gl_ScopeSubgroup, CM_M, CM_K, gl_MatrixUseA> af[CMS_M];
             [[unroll]] for (uint i = 0u; i < CMS_M; i++) {
@@ -249,10 +268,21 @@ void main() {
                 coopMatLoad(bf, Bs, (warp_c * WN + j * CM_N) * SBK + kf, SBK,
                             gl_CooperativeMatrixLayoutColumnMajor);
                 [[unroll]] for (uint i = 0u; i < CMS_M; i++) {
+#ifdef FRESH_ACC
+                    t[i][j] = coopMatMulAdd(af[i], bf, t[i][j]);
+#else
                     acc[i][j] = coopMatMulAdd(af[i], bf, acc[i][j]);
+#endif
                 }
             }
         }
+#ifdef FRESH_ACC
+        [[unroll]] for (uint i = 0u; i < CMS_M; i++) {
+            [[unroll]] for (uint j = 0u; j < CMS_N; j++) {
+                acc[i][j] = acc[i][j] + t[i][j];
+            }
+        }
+#endif
         barrier();
     }
 

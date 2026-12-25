@@ -1,57 +1,217 @@
 #version 460
-// Non-coopmat shared-memory fma flash-attention for PREFILL (the "nc_fa" tier, adapter.rs
-// `nc_fa_ok`): fused tile QK^T → online softmax → PV accumulate, NO materialized [m,kv] scores.
-// This is the attention companion of native_gemm_fma.comp — R1 un-gated the prefill GEMMs for
-// devices without a usable 16x16x16 f16 coopmat (Intel Arc/ANV), which left the scalar per-row
-// `attention_kv` as their ONLY full-tile prefill attention (31% of knob pp512 on Qwen3-14B, worse
-// at depth). Every flash/nonfa prefill kernel here is coopmat SPIR-V, so before this kernel a
-// non-coopmat device ran ALL prefill attention rows one at a time.
+// Non-coopmat shared-memory fma flash-attention for PREFILL (the "nc_fa" tier,
+// adapter/lower/attention/route.rs `nc_fa_ok`): fused tile QK^T → online softmax → PV accumulate,
+// NO materialized [m,kv] scores. This is the attention companion of native_gemm_fma.comp — R1
+// un-gated the prefill GEMMs for devices without a usable 16x16x16 f16 coopmat (Intel Arc/ANV),
+// which left the scalar per-row `attn_kv` as their ONLY full-tile prefill attention (31% of knob
+// pp512 on Qwen3-14B, worse at depth). Every flash/nonfa prefill kernel here is coopmat SPIR-V, so
+// before this kernel a non-coopmat device ran ALL prefill attention rows one at a time.
 //
-// Design constraints (Intel Arc audit; tuned blind on RADV under INFR_NO_COOPMAT=1):
-//  • NO subgroup ops anywhere — accumulation is per-thread registers + shared staging, and no
-//    layout depends on gl_SubgroupSize (Arc enumerates 8-32; ANV may pick any).
-//  • SMALL row tile: BM=32 (16 for the hd=512 build) × BN=64 kv block, 256 threads — Alchemist
-//    SIMD8 EUs spill easily and prefer more, smaller workgroups. Registers stay modest: the QK
-//    phase holds E=BN·BM/256 score accumulators (8/4), the PV phase 32/TPR partial sums (≤4).
-//  • Shared ≤64 KB: Qs+KVs BK-chunk staging (the native_gemm_fma warptile pattern) + Ss score
-//    tile + Os accumulator = 37.6 KB (hd≤128) / 54.0 KB (hd≤256) / 47.6 KB (hd=512, BM=16).
+// Design constraints (Intel Arc audit):
+//  • NO subgroup ops anywhere — reductions go through shared memory, and no layout depends on
+//    gl_SubgroupSize (Arc enumerates 8-32; ANV may pick any).
+//  • SMALL row tile: BM=32 (16 for the hd=512 build) × BN=64 kv block, 256 threads; the GQA
+//    builds can take BM=64 (`-DROWS64`, `attn_nc_fa.rows`), which needs more than 32 KB.
+//  • Shared within the 32 KB every Vulkan device guarantees (`maxComputeSharedMemorySize`), except
+//    the gated ROWS64 builds (above): K and V are staged as the f16 bits they arrive as (a uvec2
+//    per 4 dims, so the module needs no f16 capability) and widened to f32 where they are read
+//    (exact, `unpackHalf2x16`), K in KC-dim chunks and V in VC-dim chunks into the same
+//    buffer, and the output accumulator lives in registers. Q is staged once per tile as f16
+//    (also exact) where the whole tile fits (`Q_ONCE`), else in KC-dim chunks per block.
 //  • Barriers AFTER all shared reads of an iteration (the mmq race lesson) — a fast thread must
 //    never restage Qs/KVs/Ss while a slow one still reads the previous block's values.
+//
+// Register blocking, which is what makes the tier fast on a small GPU: shared-memory reads, not
+// arithmetic, bound the earlier one-score-column-per-load form. Each thread computes RS query
+// rows × 2 key columns of the score tile from vec4 reads (RS + 2 reads per 4·2·RS fmas), and
+// RO rows × 4 dims of the output per V chunk. The P·V loop runs over keys outside and the
+// thread's RO rows inside: each V vec4 read from shared serves all RO rows, and each row's
+// probabilities come as one vec4 read per 4 keys (RO + 4 reads per 16·RO fmas per 4 keys). The
+// softmax runs SM_T threads per row with the row max and sum combined through shared memory.
+// Every score and output sum keeps the order of the scalar form it replaced (k ascending, keys
+// ascending within a block), so only the block partial's fold into the accumulator moved.
 //
 // Semantics mirror attn_partial.comp exactly (the kernel this tier replaces at rows≥64):
 //  • causal: row r (absolute position pos+qr0+r) attends keys ≤ its own position;
 //  • sliding window (window>0): keys ≥ pos_r+1−window; the block loop starts at ROW 0's window
-//    base — later rows' bases are ≤ BM−1 positions higher, always inside the first BN block;
+//    base — later rows' bases are ≤ BM_ONE−1 positions higher, always inside the first BN block;
 //  • ring KV (SWA caches sized below ctx): position j lives at cache row j % (cap/(nkv·hd)) —
-//    the same `cap` push-constant mapping as attn_partial's RROW (identity on full-ctx caches).
+//    the same `cap` push-constant mapping as attn_ring.glsl's RROW (identity on full-ctx caches).
 //    The ring only recycles rows the window mask already excludes, so a recycled row's (real,
 //    newer) K value is always masked to −1e30 before softmax;
+//  • a masked key contributes nothing even where its V is not finite (0·inf would be NaN): the
+//    P·V sum selects 0 in place of a masked key's V (PV_GROUP) in every block that holds one, as
+//    attn_partial and the host reference never read them, and ggml-cpu's flash_attn_ext skips a
+//    masked key;
+//  • a row with no live key (its l stays 0) outputs 0, as `l > 0 ? acc/l : 0` gives;
 //  • scale: caller-supplied (gemma4 pushes 1.0); 0 → the 1/√hd default;
 //  • GQA: head h reads kv head h/(nh/nkv).
+//
+// GQA-shared tiles (`-DGQA_G=2|4`, `attn_nc_fa.gqa_heads`): one workgroup takes GQA_G heads of
+// one kv group, BM/GQA_G query rows each, so every staged K/V block serves GQA_G heads' rows
+// instead of one; the G=1 build re-reads the group's K/V prefix once per head. The host only
+// takes a G that divides nh/nkv, so the GQA_G heads of a tile always share a kv head. The output
+// is bit-identical to the G=1 build: every row's sums run in the same order, and the tile walks
+// the same 64-key blocks G=1 walks for that row. The block start is the window base of the G=1
+// tile the row would sit in (its rows floor(row/BM_ONE)·BM_ONE ..), not of this tile's first row,
+// so a windowed layer folds the online softmax at the same block boundaries; the block end is this
+// tile's own causal end, which only drops trailing blocks wholly past every row's position. Such
+// a block is an exact no-op on a row (p = 0, rmax = mold, corr = exp(0) = 1, part = +0), so
+// dropping it changes no bit; its keys are masked for every row, so a non-finite V there is
+// selected as 0 (PV_GROUP) and leaves the row finite in both builds.
+//
+// Doubled row tile (`-DROWS64`, `attn_nc_fa.rows = 64`, GQA builds only): BM=64, so a tile holds
+// 64/GQA_G rows of each head, no more than the 32 of a G=1 tile, and its rows still sit in ONE G=1
+// tile (BM_ONE rows) — hence the same block start and the same folds as the BM=32 build. A G=1 tile
+// of 64 rows would span two G=1 tiles whose window bases differ by 32 keys, so folds could not
+// match on a windowed layer and there is no such build. The softmax keeps SM_T threads per row
+// (each takes SM_PASSES rows in turn), so a row's sum keeps its association; the QK and PV sums
+// are per element and do not depend on how many rows a thread holds. Shared memory is above the
+// 32 KB every device guarantees: the host (`kernels::attn_nc_fa_rows`) takes this build only where
+// `maxComputeSharedMemorySize` covers it.
 // Q/K/V f16, O f32. hd%4 (vec4 loads), hd ≤ HD_MAX. q/dst rows NOT required padded: q rows ≥
 // q_len stage as zeros and dst pad rows are never written (no Internal-buffer requirement).
 // KV dtype scope: f16 only — at prefill rows>1 the adapter already dequants q8/block-quant KV
 // sides to the f16 ring-layout scratch, so `k_q8_eff`/`v_q8_eff` are false by construction
 // there; the gate keeps them excluded explicitly (no native-q8 read variant of this kernel).
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_control_flow_attributes : require
 
 #ifndef HD_MAX
 #define HD_MAX 128
 #endif
 #if HD_MAX > 256
-#define BM 16u // hd=512: halve the row tile so Os stays 32 KB
+#define BM_ONE 16u // hd=512: halve the row tile to keep the output registers per thread
 #else
-#define BM 32u
+#define BM_ONE 32u // rows of the one-head tile, whose window base every build's blocks follow
+#endif
+#ifdef ROWS64
+#if HD_MAX > 256
+#error ROWS64 is not built for hd=512
+#endif
+#ifndef GQA_G
+#error ROWS64 needs GQA_G: a one-head 64-row tile spans two window bases
+#endif
+#define BM 64u
+#else
+#define BM BM_ONE
+#endif
+#ifdef GQA_G
+// Query rows per head in a tile; the tile's rows are head-major (r / BMG is the head).
+#define BMG (BM / GQA_G)
+uint gqa_guard[BM % GQA_G == 0u ? 1 : -1];
+// The tile's rows of one head must sit in a single one-head tile (see tbase below).
+uint gqa_tile_guard[(BMG <= BM_ONE && BM_ONE % BMG == 0u) ? 1 : -1];
 #endif
 
-const uint BN = 64u; // kv positions per block
-const uint BK = 32u; // staged dims per QK chunk (= staged dims per PV chunk)
+const uint BN = 64u;            // kv positions per block
+const uint PV_UNROLL = 8u;      // keys the P·V loop unrolls at a time
+// GLSL has no static_assert, so a negative array size is the compile-time check: BN must be a
+// multiple of the unroll step, or the inner loop reads past the block, and the step a multiple
+// of 4, since each group reads one aligned vec4 of 4 keys' probabilities.
+uint pv_unroll_guard[(BN % PV_UNROLL == 0u && PV_UNROLL % 4u == 0u) ? 1 : -1];
 const uint THREADS = 256u;
-const uint SK = BK + 1u; // +1 pad de-conflicts strided column reads
-const uint TPR = THREADS / BM; // threads cooperating on one query row (8 / 16)
-const uint E = BN / TPR; // score columns per thread (8 / 4)
+const uint KC = 32u;            // dims per QK chunk
+const uint VC = 64u;            // dims per PV chunk
+const uint QP4 = KC / 4u + 1u;  // uvec2 pitch (4 dims) of a K chunk row (+1 spreads banks)
+#if HD_MAX == 128 || HD_MAX == 512
+// The tile's whole Q fits next to the f16 K/V buffer within the shared memory budget of this
+// build; the hd=256 builds (BM × 256 dims) would not fit, and keep the per-block chunk.
+#define Q_ONCE
+#endif
+#ifdef Q_ONCE
+// A Q row is read by every 32 consecutive lanes at once (rg is uniform across them), so the
+// pitch needs no padding to spread banks.
+const uint QS_PITCH = HD_MAX / 4u;
+#define QS_COL(k0) ((k0) >> 2u)
+#else
+const uint QS_PITCH = QP4;
+#define QS_COL(k0) 0u
+#endif
+const uint VP4 = VC / 4u;       // uvec2 pitch (4 dims) of a V chunk row
+const uint SP = BN + 4u;        // float pitch of a score row (+4 keeps rows 16-byte aligned)
+const uint SP4 = SP / 4u;       // vec4 pitch of a score row
+// A score row must hold whole vec4s, or the vec4 view of Ss splits a row.
+uint sp_guard[SP % 4u == 0u ? 1 : -1];
+// QK: thread (rg, cg) owns rows rg·RS .. +RS and key columns cg, cg + BN/2.
+const uint QK_COLS = BN / 2u;
+const uint RS = BM / (THREADS / QK_COLS);
+
+// 4 f16 values, two per word, widened to f32 exactly.
+vec4 f16x4_widen(uvec2 u) {
+    return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+}
+
+// The P·V sum over one block's keys, GROUP(j) per group of 4 keys j .. j+3 in ascending order.
+#ifdef PV_FULL_UNROLL
+// The driver may unroll all BN keys (`attn_nc_fa.pv_unroll8 = false`), for a device where
+// hoisting every load does not spill.
+#define PV_KEYS(GROUP)                                                                         \
+    for (uint j = 0u; j < BN; j += 4u) {                                                       \
+        GROUP(j);                                                                              \
+    }
+#else
+// Unrolled PV_UNROLL keys at a time: a full BN-key unroll hoists every load and spills past
+// 256 VGPRs on RADV GCN, which costs more than the hoisting buys. Same keys in the same order
+// as the PV_FULL_UNROLL loop.
+#define PV_KEYS(GROUP)                                                                         \
+    [[dont_unroll]] for (uint j = 0u; j < BN; j += PV_UNROLL) {                                \
+        [[unroll]] for (uint jj = 0u; jj < PV_UNROLL; jj += 4u) {                              \
+            GROUP(j + jj);                                                                     \
+        }                                                                                      \
+    }
+#endif
+// P·V groups: keys outside, the thread's rows inside, so one V read serves every row. Each
+// row's `part[i]` takes its keys in ascending order, one fma per key, from +0, which is the
+// order of a loop over that row alone. Both accumulate with an explicit fma, so the rounding does
+// not depend on the compiler's choice of whether to contract a multiply and an add, and the two
+// agree bit for bit wherever every V is finite.
+// PV_GROUP_LIVE: a block whose keys are all live for every row of the tile (`blk_live`), which is
+// most blocks at depth.
+#define PV_GROUP_LIVE(j)                                                                       \
+    {                                                                                          \
+        vec4 p4[RO];                                                                           \
+        [[unroll]] for (uint i = 0u; i < RO; i++) {                                            \
+            p4[i] = Ss[(rp * RO + i) * SP4 + ((j) >> 2u)];                                     \
+        }                                                                                      \
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {                                            \
+            vec4 v = f16x4_widen(KVs[((j) + k) * VP4 + dq]);                                   \
+            [[unroll]] for (uint i = 0u; i < RO; i++) {                                        \
+                part[i] = fma(vec4(p4[i][k]), v, part[i]);                                     \
+            }                                                                                  \
+        }                                                                                      \
+    }
+// PV_GROUP: a key outside a row's live keys [klo[i], khi[i]] is dropped by a select on its V, not
+// by multiplying by p = 0: that product is NaN for a non-finite V, and the select excludes the
+// key whatever the driver does with a NaN. The select is per row, so a V that one row masks is
+// still read by a row that holds the key live. There p is exactly +0, so the select adds +0 in
+// place of the product's ±0, and `part` starts at +0 and is never -0 (a sum is -0 only if both
+// terms are), so part + (±0) == part.
+#define PV_GROUP(j)                                                                            \
+    {                                                                                          \
+        vec4 p4[RO];                                                                           \
+        [[unroll]] for (uint i = 0u; i < RO; i++) {                                            \
+            p4[i] = Ss[(rp * RO + i) * SP4 + ((j) >> 2u)];                                     \
+        }                                                                                      \
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {                                            \
+            vec4 v = f16x4_widen(KVs[((j) + k) * VP4 + dq]);                                   \
+            [[unroll]] for (uint i = 0u; i < RO; i++) {                                        \
+                uint kp = b0 + (j) + k;                                                        \
+                part[i] = fma(vec4(p4[i][k]), (kp >= klo[i] && kp <= khi[i]) ? v : vec4(0.0),  \
+                              part[i]);                                                        \
+            }                                                                                  \
+        }                                                                                      \
+    }
+
+// PV: thread (rp, dq) owns rows rp·RO .. +RO and dims dq·4 .. +4 of each V chunk.
+const uint PV_DQ = VC / 4u;
+const uint RO = BM / (THREADS / PV_DQ);
+const uint NVC = HD_MAX / VC;   // V chunks in the widest head this build takes
+// Softmax: SM_T threads per row, SM_C key columns each, fixed by the one-head tile so a row's sum
+// has the same association at every BM; a BM=64 tile makes SM_PASSES passes over its rows.
+const uint SM_T = THREADS / BM_ONE;
+const uint SM_C = BN / SM_T;
+const uint SM_RPASS = THREADS / SM_T; // rows one pass covers
+const uint SM_PASSES = BM / SM_RPASS;
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -66,168 +226,296 @@ layout(push_constant) uniform PC {
     float scale; // 0 → 1/√hd
     uint cap; // total cache ELEMENTS (ring row mapping); matches attn_partial's push
 } pc;
-layout(binding = 0) readonly buffer QB { f16vec4 q4[]; }; // [q_len, nh, hd]
-layout(binding = 1) readonly buffer KB { f16vec4 k4[]; }; // [rcap, nkv, hd] (ring rows)
-layout(binding = 2) readonly buffer VB { f16vec4 v4[]; }; // [rcap, nkv, hd]
+layout(binding = 0) readonly buffer QB { uvec2 q4[]; }; // [q_len, nh, hd]
+layout(binding = 1) readonly buffer KB { uvec2 k4[]; }; // [rcap, nkv, hd] (ring rows)
+layout(binding = 2) readonly buffer VB { uvec2 v4[]; }; // [rcap, nkv, hd]
 layout(binding = 3) writeonly buffer OB { float o[]; };   // [q_len, nh, hd]
 
-shared float Qs[BM * SK];      // BK-dim chunk of the query tile
-shared float KVs[BN * SK];     // BK-dim chunk of the K block, then 32-dim chunks of V
-shared float Ss[BM * BN];      // raw scores, then probabilities
-shared float Os[BM * HD_MAX];  // O accumulator (rescaled online)
-shared float mrow[BM];         // running row max
-shared float lrow[BM];         // running row sum
-shared float corr[BM];         // per-row rescale for the current block
+shared uvec2 Qs[BM * QS_PITCH];   // the query tile (Q_ONCE), else a KC-dim chunk of it
+shared uvec2 KVs[BN * VP4];      // KC-dim chunk of the K block, then VC-dim chunks of V
+shared vec4 Ss[BM * SP4];       // masked scores, then probabilities; SS(i) is float i of the tile
+shared float redm[BM * SM_T];   // per-thread partial row max
+shared float reds[BM * SM_T];   // per-thread partial row sum
+shared float mrow[BM];          // running row max
+shared float lrow[BM];          // running row sum
+shared float corr[BM];          // per-row rescale for the current block
+
+// Float i of the score tile, the row pitch being SP floats; vec4 reads of 4 keys use Ss directly.
+#define SS(i) Ss[(i) >> 2u][(i) & 3u]
 
 void main() {
+#ifdef GQA_G
+    uint ngrp = pc.nh / GQA_G;
+    uint qt = gl_WorkGroupID.x / ngrp;
+    uint h0 = (gl_WorkGroupID.x % ngrp) * GQA_G; // first of the tile's heads
+    uint qr0 = qt * BMG;                          // first query row of every head here
+    uint tbase = (qr0 / BM_ONE) * BM_ONE;         // first row of the G=1 tile holding these rows
+    uint kvh = h0 / (pc.nh / pc.nkv);
+#else
     uint qt = gl_WorkGroupID.x / pc.nh;
     uint h = gl_WorkGroupID.x % pc.nh;
     uint qr0 = qt * BM;
     uint kvh = h / (pc.nh / pc.nkv);
+#endif
     uint li = gl_LocalInvocationIndex;
     uint hd = pc.hd;
     uint hd4 = hd >> 2u;
     float scale = pc.scale > 0.0 ? pc.scale : 1.0 / sqrt(float(hd));
-    // Ring row capacity (attn_partial's RROW): position j lives at cache row j % rcap. Identity
+    // Ring row capacity (attn_ring.glsl's RROW): position j lives at cache row j % rcap. Identity
     // on a full-context cache (every live j < kv_len <= rcap).
-    uint rcap = (pc.cap > 0u) ? pc.cap / (pc.nkv * hd) : 0u;
-#define RROW(j) ((rcap > 0u) ? ((j) % rcap) : (j))
+#include "attn_ring.glsl"
+    uint rcap = ATTN_RING_CAPACITY(hd);
 
-    for (uint i = li; i < BM * hd; i += THREADS) { Os[i] = 0.0; }
     if (li < BM) {
         mrow[li] = -1e30;
         lrow[li] = 0.0;
     }
+    // A tile with no live block reads lrow straight after this, with no barrier in between.
     barrier();
+#ifdef Q_ONCE
+    // stage Qs once: BM rows × HD_MAX dims (rows >= q_len and dims >= hd stage zeros — q is sized
+    // q_len rows, NOT tile-padded). Nothing writes Qs after this, so the barrier below orders it
+    // against every block's reads.
+    for (uint idx = li; idx < BM * QS_PITCH; idx += THREADS) {
+        uint r = idx / QS_PITCH;
+        uint c4 = idx % QS_PITCH;
+#ifdef GQA_G
+        uint gr = qr0 + r % BMG;
+        uint h = h0 + r / BMG;
+#else
+        uint gr = qr0 + r;
+#endif
+        Qs[idx] = (gr < pc.q_len && c4 < hd4) ? q4[(gr * pc.nh + h) * hd4 + c4] : uvec2(0u);
+    }
+    barrier();
+#endif
 
-    // This thread's fixed score coordinates: query row `tr`, columns tj0*E .. +E.
-    uint tr = li / TPR;
-    uint tj0 = li % TPR;
-    uint qpos = pc.pos + qr0 + tr;
-    uint lo_r = (pc.window > 0u && qpos + 1u > pc.window) ? qpos + 1u - pc.window : 0u;
+    uint cg = li % QK_COLS;
+    uint rg = li / QK_COLS;
+    uint dq = li % PV_DQ;
+    uint rp = li / PV_DQ;
+    uint srow = li / SM_T;
+    uint spart = li % SM_T;
+
+    // The QK rows' causal ends and window bases.
+    uint qpos[RS];
+    uint lo_r[RS];
+    [[unroll]] for (uint i = 0u; i < RS; i++) {
+#ifdef GQA_G
+        qpos[i] = pc.pos + qr0 + (rg * RS + i) % BMG;
+#else
+        qpos[i] = pc.pos + qr0 + rg * RS + i;
+#endif
+        lo_r[i] = (pc.window > 0u && qpos[i] + 1u > pc.window) ? qpos[i] + 1u - pc.window : 0u;
+    }
+
+    vec4 acc_o[RO][NVC];
+    [[unroll]] for (uint i = 0u; i < RO; i++) {
+        [[unroll]] for (uint c = 0u; c < NVC; c++) {
+            acc_o[i][c] = vec4(0.0);
+        }
+    }
 
     // kv block range: [row 0's window base, last row's causal end). Later rows' window bases are
-    // at most BM-1 > 0 positions above the base — always inside the first block (BM <= 32 < BN).
+    // at most BM_ONE-1 > 0 positions above the base — always inside the first block
+    // (BM_ONE <= 32 < BN).
+#ifdef GQA_G
+    uint lo_tile = (pc.window > 0u && pc.pos + tbase + 1u > pc.window)
+                       ? pc.pos + tbase + 1u - pc.window
+                       : 0u;
+    uint kvend = min(pc.kv_len, pc.pos + qr0 + BMG);
+#else
     uint lo_tile = (pc.window > 0u && pc.pos + qr0 + 1u > pc.window)
                        ? pc.pos + qr0 + 1u - pc.window
                        : 0u;
     uint kvend = min(pc.kv_len, pc.pos + qr0 + BM);
+#endif
 
     for (uint b0 = lo_tile; b0 < kvend; b0 += BN) {
-        // ── S = Q·Kᵀ over BK-dim chunks (native_gemm_fma's staging pattern) ──
-        float accs[E];
-        [[unroll]] for (uint e = 0u; e < E; e++) accs[e] = 0.0;
-        for (uint k0 = 0u; k0 < hd; k0 += BK) {
-            // stage Qs: BM rows × BK dims as vec4s (one per thread for BM=32; rows >= q_len and
-            // dims >= hd stage zeros — q is sized q_len rows, NOT tile-padded)
-            for (uint idx = li; idx < BM * (BK / 4u); idx += THREADS) {
-                uint r = idx / (BK / 4u);
-                uint c4 = idx % (BK / 4u);
+        // ── S = Q·Kᵀ over KC-dim chunks ──
+        float s[RS][2];
+        [[unroll]] for (uint i = 0u; i < RS; i++) {
+            s[i][0] = 0.0;
+            s[i][1] = 0.0;
+        }
+        for (uint k0 = 0u; k0 < hd; k0 += KC) {
+#ifndef Q_ONCE
+            // stage Qs: BM rows × KC dims (rows >= q_len and dims >= hd stage zeros — q is sized
+            // q_len rows, NOT tile-padded)
+            for (uint idx = li; idx < BM * (KC / 4u); idx += THREADS) {
+                uint r = idx / (KC / 4u);
+                uint c4 = idx % (KC / 4u);
+#ifdef GQA_G
+                uint gr = qr0 + r % BMG;
+                uint h = h0 + r / BMG;
+#else
                 uint gr = qr0 + r;
+#endif
                 uint d = k0 + c4 * 4u;
-                vec4 qv = (gr < pc.q_len && d < hd)
-                              ? vec4(q4[(gr * pc.nh + h) * hd4 + (d >> 2u)])
-                              : vec4(0.0);
-                uint b = r * SK + c4 * 4u;
-                Qs[b] = qv.x;
-                Qs[b + 1u] = qv.y;
-                Qs[b + 2u] = qv.z;
-                Qs[b + 3u] = qv.w;
+                Qs[r * QS_PITCH + c4] = (gr < pc.q_len && d < hd)
+                                            ? q4[(gr * pc.nh + h) * hd4 + (d >> 2u)]
+                                            : uvec2(0u);
             }
-            // stage KVs: BN keys × BK dims (positions >= kv_len stage zeros; ring rows via RROW)
-            for (uint idx = li; idx < BN * (BK / 4u); idx += THREADS) {
-                uint j = idx / (BK / 4u);
-                uint c4 = idx % (BK / 4u);
+#endif
+            // stage K: BN keys × KC dims (positions >= kv_len stage zeros; ring rows via RROW)
+            for (uint idx = li; idx < BN * (KC / 4u); idx += THREADS) {
+                uint j = idx / (KC / 4u);
+                uint c4 = idx % (KC / 4u);
                 uint kpos = b0 + j;
                 uint d = k0 + c4 * 4u;
-                vec4 kv = (kpos < pc.kv_len && d < hd)
-                              ? vec4(k4[(RROW(kpos) * pc.nkv + kvh) * hd4 + (d >> 2u)])
-                              : vec4(0.0);
-                uint b = j * SK + c4 * 4u;
-                KVs[b] = kv.x;
-                KVs[b + 1u] = kv.y;
-                KVs[b + 2u] = kv.z;
-                KVs[b + 3u] = kv.w;
+                KVs[j * QP4 + c4] = (kpos < pc.kv_len && d < hd)
+                                        ? k4[(RROW(kpos) * pc.nkv + kvh) * hd4 + (d >> 2u)]
+                                        : uvec2(0u);
             }
             barrier();
-            for (uint kk = 0u; kk < BK; kk++) {
-                float av = Qs[tr * SK + kk];
-                [[unroll]] for (uint e = 0u; e < E; e++) {
-                    accs[e] += av * KVs[(tj0 * E + e) * SK + kk];
+            [[unroll]] for (uint c4 = 0u; c4 < KC / 4u; c4++) {
+                vec4 ka = f16x4_widen(KVs[cg * QP4 + c4]);
+                vec4 kb = f16x4_widen(KVs[(cg + QK_COLS) * QP4 + c4]);
+                [[unroll]] for (uint i = 0u; i < RS; i++) {
+                    vec4 qv = f16x4_widen(Qs[(rg * RS + i) * QS_PITCH + QS_COL(k0) + c4]);
+                    s[i][0] += qv.x * ka.x;
+                    s[i][0] += qv.y * ka.y;
+                    s[i][0] += qv.z * ka.z;
+                    s[i][0] += qv.w * ka.w;
+                    s[i][1] += qv.x * kb.x;
+                    s[i][1] += qv.y * kb.y;
+                    s[i][1] += qv.z * kb.z;
+                    s[i][1] += qv.w * kb.w;
                 }
             }
             // AFTER all shared reads of this chunk (mmq race lesson).
             barrier();
         }
         // mask (causal end, window base, kv end) and publish this block's scores
-        [[unroll]] for (uint e = 0u; e < E; e++) {
-            uint j = tj0 * E + e;
-            uint kpos = b0 + j;
-            bool dead = kpos >= pc.kv_len || kpos > qpos || kpos < lo_r;
-            Ss[tr * BN + j] = dead ? -1e30 : accs[e] * scale;
+        [[unroll]] for (uint i = 0u; i < RS; i++) {
+            [[unroll]] for (uint e = 0u; e < 2u; e++) {
+                uint j = cg + e * QK_COLS;
+                uint kpos = b0 + j;
+                bool dead = kpos >= pc.kv_len || kpos > qpos[i] || kpos < lo_r[i];
+                SS((rg * RS + i) * SP + j) = dead ? -1e30 : s[i][e] * scale;
+            }
         }
         barrier();
 
-        // ── online softmax for this block (one thread per row) ──
-        if (li < BM) {
-            float rmax = mrow[li];
-            for (uint j = 0u; j < BN; j++) { rmax = max(rmax, Ss[li * BN + j]); }
-            float cf = exp(mrow[li] - rmax);
-            float rsum = 0.0;
-            for (uint j = 0u; j < BN; j++) {
-                float s = Ss[li * BN + j];
+        // ── online softmax for this block: SM_T threads per row, SM_PASSES rows each ──
+        float sv[SM_PASSES][SM_C];
+        [[unroll]] for (uint p = 0u; p < SM_PASSES; p++) {
+            uint row = srow + p * SM_RPASS;
+            float pmax = -1e30;
+            [[unroll]] for (uint c = 0u; c < SM_C; c++) {
+                sv[p][c] = SS(row * SP + spart * SM_C + c);
+                pmax = max(pmax, sv[p][c]);
+            }
+            redm[row * SM_T + spart] = pmax;
+        }
+        barrier();
+        float rmaxs[SM_PASSES];
+        [[unroll]] for (uint p = 0u; p < SM_PASSES; p++) {
+            uint row = srow + p * SM_RPASS;
+            float rmax = mrow[row];
+            [[unroll]] for (uint t = 0u; t < SM_T; t++) {
+                rmax = max(rmax, redm[row * SM_T + t]);
+            }
+            rmaxs[p] = rmax;
+            float psum = 0.0;
+            [[unroll]] for (uint c = 0u; c < SM_C; c++) {
                 // dead scores stay EXACTLY zero even in an all-dead block (where rmax would be
                 // -1e30 and exp(s - rmax) = exp(0) = 1 — pad rows / window edges hit this).
-                float p = (s > -1e29) ? exp(s - rmax) : 0.0;
-                Ss[li * BN + j] = p;
-                rsum += p;
+                float pr = (sv[p][c] > -1e29) ? exp(sv[p][c] - rmax) : 0.0;
+                SS(row * SP + spart * SM_C + c) = pr;
+                psum += pr;
             }
-            lrow[li] = lrow[li] * cf + rsum;
-            mrow[li] = rmax;
-            corr[li] = cf;
+            reds[row * SM_T + spart] = psum;
         }
         barrier();
-
-        // rescale the accumulator by this block's correction factor
-        for (uint i = li; i < BM * hd; i += THREADS) { Os[i] *= corr[i / hd]; }
-        barrier();
-
-        // ── O += P·V over 32-dim chunks of V (KVs restaged per chunk) ──
-        for (uint d0 = 0u; d0 < hd; d0 += 32u) {
-            for (uint idx = li; idx < BN * 8u; idx += THREADS) {
-                uint j = idx / 8u;
-                uint c4 = idx % 8u;
-                uint kpos = b0 + j;
-                uint d = d0 + c4 * 4u;
-                vec4 vv = (kpos < pc.kv_len && d < hd)
-                              ? vec4(v4[(RROW(kpos) * pc.nkv + kvh) * hd4 + (d >> 2u)])
-                              : vec4(0.0);
-                uint b = j * SK + c4 * 4u;
-                KVs[b] = vv.x;
-                KVs[b + 1u] = vv.y;
-                KVs[b + 2u] = vv.z;
-                KVs[b + 3u] = vv.w;
-            }
-            barrier();
-            // row tr, dims d0 + tj0 + TPR·u — fixed disjoint ownership, no atomics needed
-            [[unroll]] for (uint u = 0u; u < 32u / TPR; u++) {
-                uint dl = tj0 + TPR * u;
-                if (d0 + dl < hd) {
-                    float s = 0.0;
-                    for (uint j = 0u; j < BN; j++) { s += Ss[tr * BN + j] * KVs[j * SK + dl]; }
-                    Os[tr * hd + d0 + dl] += s;
+        if (spart == 0u) {
+            [[unroll]] for (uint p = 0u; p < SM_PASSES; p++) {
+                uint row = srow + p * SM_RPASS;
+                float rsum = 0.0;
+                [[unroll]] for (uint t = 0u; t < SM_T; t++) {
+                    rsum += reds[row * SM_T + t];
                 }
+                float cf = exp(mrow[row] - rmaxs[p]);
+                lrow[row] = lrow[row] * cf + rsum;
+                mrow[row] = rmaxs[p];
+                corr[row] = cf;
             }
-            barrier();
+        }
+
+        // Whether every key of this block is live for every row of the tile, pad rows included:
+        // the block starts at or after the highest window base of the tile's rows and ends at or
+        // before the lowest causal end (and kv_len - 1). Uniform across the workgroup, so the
+        // choice of PV_GROUP_LIVE or PV_GROUP below does not diverge. Any block that holds a key
+        // masked for some row fails it and takes the select.
+#ifdef GQA_G
+        uint qp_hi = pc.pos + qr0 + BMG - 1u;
+#else
+        uint qp_hi = pc.pos + qr0 + BM - 1u;
+#endif
+        uint klo_hi = (pc.window > 0u && qp_hi + 1u > pc.window) ? qp_hi + 1u - pc.window : 0u;
+        uint khi_lo = min(pc.pos + qr0, pc.kv_len - 1u);
+        bool blk_live = b0 >= klo_hi && b0 + (BN - 1u) <= khi_lo;
+
+        // ── O = O·corr + P·V over VC-dim chunks of V (KVs restaged per chunk) ──
+        [[unroll]] for (uint c = 0u; c < NVC; c++) {
+            uint d0 = c * VC;
+            if (d0 < hd) {
+                for (uint idx = li; idx < BN * VP4; idx += THREADS) {
+                    uint j = idx / VP4;
+                    uint c4 = idx % VP4;
+                    uint kpos = b0 + j;
+                    uint d = d0 + c4 * 4u;
+                    KVs[j * VP4 + c4] = (kpos < pc.kv_len && d < hd)
+                                            ? v4[(RROW(kpos) * pc.nkv + kvh) * hd4 + (d >> 2u)]
+                                            : uvec2(0u);
+                }
+                barrier();
+                vec4 part[RO];
+                uint klo[RO];
+                uint khi[RO];
+                [[unroll]] for (uint i = 0u; i < RO; i++) {
+                    uint r = rp * RO + i;
+                    part[i] = vec4(0.0);
+#ifdef GQA_G
+                    uint qp = pc.pos + qr0 + r % BMG;
+#else
+                    uint qp = pc.pos + qr0 + r;
+#endif
+                    klo[i] = (pc.window > 0u && qp + 1u > pc.window) ? qp + 1u - pc.window : 0u;
+                    khi[i] = min(qp, pc.kv_len - 1u);
+                }
+                if (blk_live) {
+                    PV_KEYS(PV_GROUP_LIVE)
+                } else {
+                    PV_KEYS(PV_GROUP)
+                }
+                [[unroll]] for (uint i = 0u; i < RO; i++) {
+                    acc_o[i][c] = acc_o[i][c] * corr[rp * RO + i] + part[i];
+                }
+                barrier();
+            }
         }
     }
 
-    for (uint i = li; i < BM * hd; i += THREADS) {
-        uint r = i / hd;
+    [[unroll]] for (uint i = 0u; i < RO; i++) {
+        uint r = rp * RO + i;
+#ifdef GQA_G
+        uint gr = qr0 + r % BMG;
+        uint h = h0 + r / BMG;
+#else
         uint gr = qr0 + r;
-        if (gr < pc.q_len) {
-            float l = lrow[r];
-            o[(gr * pc.nh + h) * hd + (i % hd)] = (l > 0.0) ? Os[i] / l : 0.0;
+#endif
+        float l = lrow[r];
+        [[unroll]] for (uint c = 0u; c < NVC; c++) {
+            uint d = c * VC + dq * 4u;
+            if (gr < pc.q_len && d < hd) {
+                vec4 v = (l > 0.0) ? acc_o[i][c] / l : vec4(0.0);
+                uint at = (gr * pc.nh + h) * hd + d;
+                o[at] = v.x;
+                o[at + 1u] = v.y;
+                o[at + 2u] = v.z;
+                o[at + 3u] = v.w;
+            }
         }
     }
 }

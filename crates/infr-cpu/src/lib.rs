@@ -7,50 +7,89 @@
 //! norm weights are dequant-cached; the model writes (KV / conv / recurrent state, per-step IO) use
 //! small owned buffers. It exists to (a) run every model without a GPU and (b) serve as the oracle
 //! the GPU backends are validated against.
-#![allow(clippy::needless_range_loop)]
 
+#![warn(unsafe_op_in_unsafe_fn)]
+
+mod attn_emu;
+mod attn_kv;
+mod indexer;
+#[doc(hidden)]
+pub mod indexer_tap;
 pub mod kvquant;
+pub mod linear_tap;
+mod op_hash;
+pub mod op_probe;
+pub mod op_tap;
 pub mod paged;
+#[cfg(test)]
+mod paged_moe_tests;
 mod pool;
+mod prefill;
 pub mod turbo;
 
+mod buffer;
+mod dequant;
+mod dequant_row;
+pub mod emulation;
+mod exec;
 mod kernels;
 mod moe;
+mod paged_weights;
 mod quant;
+mod recycle;
 mod repack;
+mod simd;
 
+pub use buffer::CpuBuffer;
+use buffer::{Bank, CpuStore, check_relock, cpu_buf, next_buffer_uid, try_cpu_buf};
+pub(crate) use dequant::{
+    bytes_to_f32, dequant_cache_prefix, dequant_prefix_q8_0, f32_row, tensor_slice,
+};
+use emulation::LinearEmu;
+use exec::ATTN_QUERY_BLOCK;
+pub use exec::CpuPlan;
+pub(crate) use exec::blk32_batch;
+pub use exec::eb_sample_rows;
+pub use exec::q4k_expert_repack_available;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use exec::q8_0_decodes_once;
 use infr_core::backend::{Backend, Bindings, Buffer, BufferUsage, Capabilities, GraphPlan, Plan};
 use infr_core::config::Config;
 use infr_core::error::Result;
 use infr_core::exec::Provision;
-use infr_core::graph::{Activation, AttnMask, Graph, MoeGating, Op};
+use infr_core::graph::{Activation, AttnMask, Graph, Op};
+use infr_core::math;
+use infr_core::precision::Part;
 use infr_core::tensor::{DType, TensorId};
-use infr_gguf::dequant::dequant_block;
 use infr_gguf::TensorBytes;
+use infr_gguf::dequant::dequant_block;
+use paged_weights::demote_paged_reads;
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use kernels::{
-    dot, dot_bf16, dot_f16, gated_act_fn, vec_dot_iq1m, vec_dot_iq1m_batch, vec_dot_iq1s,
-    vec_dot_iq1s_batch, vec_dot_iq2s, vec_dot_iq2s_batch, vec_dot_iq2xs, vec_dot_iq2xs_batch,
-    vec_dot_iq2xxs, vec_dot_iq2xxs_batch, vec_dot_iq3s, vec_dot_iq3s_batch, vec_dot_iq3xxs,
-    vec_dot_iq3xxs_batch, vec_dot_iq4nl_32_batch, vec_dot_iq4xs, vec_dot_iq4xs_batch,
-    vec_dot_mxfp4_32_batch, vec_dot_nvfp4_batch, vec_dot_q2_0_batch, vec_dot_q2k,
-    vec_dot_q2k_batch, vec_dot_q3k, vec_dot_q3k_batch, vec_dot_q4_0_32_batch,
-    vec_dot_q4_1_32_batch, vec_dot_q4k, vec_dot_q4k_batch, vec_dot_q4k_batch2, vec_dot_q4k_batch8,
-    vec_dot_q5_0_32_batch, vec_dot_q5_1_32_batch, vec_dot_q5k, vec_dot_q5k_batch, vec_dot_q6k,
-    vec_dot_q6k_batch, vec_dot_q8_0, vec_dot_q8_0_32_batch, vec_dot_q8_0_batch, vec_dot_tq1_0,
-    vec_dot_tq1_0_batch, vec_dot_tq2_0, vec_dot_tq2_0_batch,
+    Dots, HiBatch, gated_act_row, vec_dot_hi, vec_dot_iq1m_batch, vec_dot_iq1s_batch,
+    vec_dot_iq2s_batch, vec_dot_iq2xs_batch, vec_dot_iq2xxs_batch, vec_dot_iq3s_batch,
+    vec_dot_iq3xxs_batch, vec_dot_iq4nl_32_batch, vec_dot_iq4xs_batch, vec_dot_mxfp4_32_batch,
+    vec_dot_nvfp4_batch, vec_dot_ptq1_0_batch, vec_dot_q1_0_batch, vec_dot_q2_0_batch,
+    vec_dot_q2k_batch, vec_dot_q3k_batch, vec_dot_q4_0_32_batch, vec_dot_q4_1_32_batch,
+    vec_dot_q4k_batch, vec_dot_q4k_batch2, vec_dot_q4k_batch8, vec_dot_q5_0_32_batch,
+    vec_dot_q5_1_32_batch, vec_dot_q5k_batch, vec_dot_q6k_batch, vec_dot_q8_0_32_batch,
+    vec_dot_q8_0_batch, vec_dot_q8_any, vec_dot_tq1_0_batch, vec_dot_tq2_0_batch,
 };
-use moe::{expert_acts_kind, expert_gemm_range, ActsKind, ExpertActs};
-use quant::{quantize_q8, quantize_q8_32, Q8x32, Q8};
+use moe::{ActsKind, ExpertActs, expert_acts_kind, expert_gemm_range};
+use quant::{Q8, Q8x32, quantize_q8, quantize_q8_32};
 #[cfg(target_arch = "x86_64")]
-use repack::{q4k_pack, q6k_gemm_group, q6k_pack, Q6kPack};
-use repack::{Q4kPack, Repack6CacheState, RepackCacheState};
+use repack::q4k_pack;
+use repack::{Q4kPack, RepackCacheState};
 
 /// Dequantized-weight cache: `(buffer address, byte-len, dtype) -> Arc<f32>`. See `weight_cache`.
 type WeightCache = HashMap<(u64, DType), Arc<Vec<f32>>>;
+
+/// RoPE frequency tables ([`math::rope_freqs`]) keyed by `(theta.to_bits(), rope_dim)`, the only
+/// inputs a table depends on (a per-pair divisor is applied per angle, not baked in).
+type RopeFreqCache = HashMap<(u32, usize), Arc<[f32]>>;
 
 // ─── Q8_0 integer dot kernels ─────────────────────────────────────────────────
 //
@@ -112,121 +151,6 @@ type WeightCache = HashMap<(u64, DType), Arc<Vec<f32>>>;
 // scalar only (no SIMD; this path is memory/allocation-bound, not compute-bound, so a plain scalar
 // loop over int8 bytes already beats dequantizing the whole row to f32 first).
 
-/// Hands out a process-unique [`CpuBuffer::uid`]. Monotonic and never reused, which is the whole
-/// point: an address IS reused (a freed buffer's allocation, or a fresh mmap landing where the
-/// previous model's was), so a cache keyed on one can hand back another weight's data.
-fn next_buffer_uid() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-/// A host buffer. Weights are **mapped** — a zero-copy [`TensorBytes`] view straight into the GGUF
-/// mmap (read-only, no `memcpy`, no owned RAM). Everything the model writes (KV / conv / recurrent
-/// state, per-step IO) is **owned** — a plain byte vec behind a `Mutex` (so `&dyn Buffer` stays
-/// `Send + Sync` and writes are safe). `&dyn Buffer` reads go through [`CpuBuffer::read`].
-pub struct CpuBuffer {
-    /// This buffer's identity for the backend's derived-data caches (`weight_cache`, the repack
-    /// caches). It is a `uid` and not an address because those caches outlive a model: a reused
-    /// `CpuBackend` (serve model reload) frees every buffer and maps a new file, and a stale entry
-    /// keyed by an address the allocator or the kernel handed out again would be returned for a
-    /// DIFFERENT weight — plausible numbers, no error. A uid is never handed out twice.
-    uid: u64,
-    store: CpuStore,
-}
-
-enum CpuStore {
-    Owned(Mutex<Vec<u8>>),
-    Mapped(TensorBytes),
-    /// Read from the model file into the host arena on demand (`paging.dram`). The bytes are only
-    /// valid while pinned, which is why every op pins what it reads before running — see
-    /// [`CpuBackend::pin_op_weights`].
-    Paged {
-        store: Arc<paged::PagedWeights>,
-        id: paged::PagedId,
-        nbytes: usize,
-    },
-}
-
-/// A uniform read view over any storage (a `MutexGuard` for owned, the slice for mapped, a pin for
-/// paged); all deref to `[u8]`.
-enum CpuRead<'a> {
-    Owned(std::sync::MutexGuard<'a, Vec<u8>>),
-    Mapped(&'a TensorBytes),
-    /// Holds the block resident for as long as the view lives.
-    Pinned(infr_core::hostpager::Pin<'a>),
-}
-
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-impl std::ops::Deref for CpuRead<'_> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        match self {
-            CpuRead::Owned(g) => g,
-            CpuRead::Mapped(t) => t,
-            CpuRead::Pinned(p) => p,
-        }
-    }
-}
-
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-impl CpuBuffer {
-    /// A writable buffer over `bytes` (KV, recurrent state, per-step IO).
-    fn owned_buf(bytes: Vec<u8>) -> Self {
-        Self {
-            uid: next_buffer_uid(),
-            store: CpuStore::Owned(Mutex::new(bytes)),
-        }
-    }
-    /// A read-only zero-copy view of a GGUF mmap region (weights).
-    fn mapped_buf(bytes: TensorBytes) -> Self {
-        Self {
-            uid: next_buffer_uid(),
-            store: CpuStore::Mapped(bytes),
-        }
-    }
-    /// Read view of the bytes (zero-copy for mapped weights; mutex guard for owned buffers; a pin
-    /// for paged ones).
-    ///
-    /// # Panics
-    /// If a PAGED weight is not resident. This path cannot read from disk — it has no way to
-    /// report an I/O failure — so residency is established first, by the op's pin pre-step
-    /// ([`CpuBackend::pin_op_weights`]), which runs before any op body and does return errors. A
-    /// panic here means an op read a weight its `Op::io()` did not list.
-    fn read(&self) -> CpuRead<'_> {
-        match &self.store {
-            CpuStore::Owned(m) => CpuRead::Owned(m.lock().unwrap()),
-            CpuStore::Mapped(t) => CpuRead::Mapped(t),
-            CpuStore::Paged { store, id, .. } => CpuRead::Pinned(store.try_pin(*id).expect(
-                "cpu backend: a paged weight was read without being pinned first — the op's \
-                 Op::io() reads must name every weight its body reads",
-            )),
-        }
-    }
-    /// Mutable owned storage; panics for mapped (read-only) weights.
-    fn owned(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
-        match &self.store {
-            CpuStore::Owned(m) => m.lock().unwrap(),
-            CpuStore::Mapped(_) | CpuStore::Paged { .. } => {
-                panic!("cpu backend: write to a read-only weight buffer")
-            }
-        }
-    }
-}
-
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-impl Buffer for CpuBuffer {
-    fn len_bytes(&self) -> usize {
-        match &self.store {
-            CpuStore::Owned(m) => m.lock().unwrap().len(),
-            CpuStore::Mapped(t) => t.len(),
-            CpuStore::Paged { nbytes, .. } => *nbytes,
-        }
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
 pub struct CpuBackend {
     /// Dequantized-weight cache keyed by the bound buffer's `(uid, dtype)` (weights are bound the
     /// same every step, so dequant once and reuse). Only the small norm weights (`RmsNorm` /
@@ -236,63 +160,159 @@ pub struct CpuBackend {
     /// a different weight, and an address key would then return the previous model's f32 (see
     /// [`CpuBuffer::uid`]).
     weight_cache: Mutex<WeightCache>,
+    /// RoPE frequency tables, built once per distinct `(theta, rope_dim)` for the backend's life:
+    /// each entry costs one correctly rounded `powf` per pair, which a one-row decode op would
+    /// otherwise pay on every call. A model has a table per distinct base (gemma-3: the local
+    /// and the global one), so this stays a handful of entries.
+    rope_freq_cache: Mutex<RopeFreqCache>,
     /// (layer, expert)-granular repack cache for the interleaved-x8 Q4_K GEMM ([`Q4kPack`]):
     /// keyed by the expert weight slice's [`repack::PackKey`] (same identity argument as
     /// `weight_cache`, extended to a slice WITHIN a buffer). ggml pays
     /// its `block_q4_Kx8` repack once at LOAD; this pays it once per (expert, session) instead
-    /// of once per CALL. Byte-budgeted (`kernels.cpu.repack_mb`, default 4096 MiB): over budget,
+    /// of once per CALL. Byte-budgeted (`kernels.cpu.repack_mib`, default 4096 MiB): over budget,
     /// packs are built transient and not inserted. The `usize` is the current cached-bytes total.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        expect(dead_code, reason = "only the x86-64 VNNI route fills the cache")
+    )]
     repack_cache: Mutex<RepackCacheState>,
-    /// Q6_K sibling of `repack_cache` (same keying and budget knob; separate accounting) — holds
-    /// e.g. the tied Q6_K lm_head's ~740 MB pack, built once per session.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    repack6_cache: Mutex<Repack6CacheState>,
-    /// Persistent spin-pool for the op interpreter's parallel loops (see `pool.rs`, threadpool
-    /// restructure phase 2). Built on first use so backends constructed for tests/tiny work
-    /// never spawn threads. MoeFfn's nested per-expert fan-out stays on rayon (phase 3).
+    /// Persistent spin-pool for the op interpreter's parallel loops (see `pool.rs`). Built on first
+    /// use so backends constructed for tests/tiny work never spawn threads; `execute` builds it up
+    /// front only for a graph with an `Op::Linear`, to place the dispatching thread for the walk.
     pool: std::sync::OnceLock<pool::SpinPool>,
+    /// The prefill `Op::Linear` cache blocking ([`prefill::Tiling`]) for `pool`'s threads, worked
+    /// out with the pool and dropped with it.
+    tiling: std::sync::OnceLock<prefill::Tiling>,
     /// The engine configuration this backend reads its knobs from — one value, held for the
-    /// backend's whole life, borrowed (never cloned) at every read site (`docs/config-plan.md`
-    /// R4/R6). The knobs it reads are `kernels.cpu.{spin,spinpool,repack_mb,reference}`,
-    /// `prof.prof_ops` and `debug.moe_counts{,_dump}`.
+    /// backend's whole life, borrowed (never cloned) at every read site. The knobs it reads are
+    /// the `kernels.cpu` ones ([`infr_core::config::CpuCfg`]), `prof.prof_ops` and
+    /// `debug.moe_counts{,_dump}` and `debug.cpu_op_hash`.
     ///
-    /// Every construction site inside this repo goes through [`CpuBackend::new_with`] (S4 threaded
-    /// the seam's `Arc<Config>` into them). [`CpuBackend::new`] survives as the ENV-SOURCED twin
-    /// for a library caller that has no config of its own: ONE
-    /// [`infr_core::config::Config::load_from_env`] per backend, in place of the scattered
-    /// per-read `std::env::var` calls it replaced. It is not a bridge to be deleted — it is the
-    /// documented no-argument constructor.
+    /// Every construction site inside this repo goes through [`CpuBackend::new_with`] (the seam
+    /// threads its `Arc<Config>` into them). [`CpuBackend::new`] is the documented no-argument
+    /// constructor for a library caller that has no config of its own: ONE
+    /// [`infr_core::config::Config::load_from_env`] per backend.
     cfg: Arc<Config>,
+    /// Query rows one `Op::Attention` task runs for one head: [`ATTN_QUERY_BLOCK`]. A field so a
+    /// test can set 1, the unblocked one-pair-per-task decomposition.
+    attn_query_block: usize,
+    /// Whether `Op::Attention` reads an f16 or f32 KV cache in place when it can. A field so a
+    /// test can switch it off and get the prefix materialized to f32, the other path.
+    attn_kv_in_place: bool,
+    /// This backend's identity for the per-op hash tap (`debug.cpu_op_hash`, [`op_hash`]): its
+    /// backend ordinal and the number of the next graph it records.
+    op_hash: op_hash::TapCounter,
+    /// The emulated reference's roundings ([`Self::reference_emulating`]); `None` for every other
+    /// backend.
+    emulation: Option<Arc<emulation::Emulation>>,
+    /// What [`Backend::capabilities`] reports as `combined_gu`: pinned by
+    /// [`Self::reference_emulating`] to the emulated GPU's, so the runner fuses gate and up the
+    /// way that GPU's graphs did.
+    combined_gu: bool,
+    /// What [`Backend::capabilities`] reports as `gated_rmsnorm`: pinned by
+    /// [`Self::reference_emulating`] to whether the emulated GPU run fused the silu-gated
+    /// RMSNorm, so the runner emits `Op::GatedRmsNorm` where that run did.
+    gated_rmsnorm: bool,
+    /// The last refusal an emulated run made ([`Self::emulation_refusal`]).
+    emulation_refusal: Mutex<Option<String>>,
+    /// The phase [`Backend::op_phase`] last set, which the emulation's table is keyed by:
+    /// `false` prefill, `true` decode.
+    decode_phase: std::sync::atomic::AtomicBool,
+    /// The forwards an emulated reference has executed of each graph ([`precision::graph_id`])
+    /// in each phase, which number its forwards as the GPU's precision log numbered the run's:
+    /// the table can hold an op forward by forward.
+    ///
+    /// [`precision::graph_id`]: infr_core::precision::graph_id
+    emulated_forwards: Mutex<HashMap<(infr_core::precision::Phase, u64), u32>>,
+    /// A test's deliberate fault: `Op::MoeFfn` reads a bank held whole at twice its expert
+    /// stride, so its upper experts slice past the bank's end inside the pool's tasks.
+    #[cfg(test)]
+    double_whole_bank_stride: std::sync::atomic::AtomicBool,
+    /// A test's route pin: prefill `Op::Linear` skips the packed GEMM, so a host that has it can
+    /// still run the per-row and 8-row Q4_K / Q5_K / Q6_K routes.
+    #[cfg(test)]
+    per_row_only: std::sync::atomic::AtomicBool,
+    /// How many prefill `Op::Linear`s ran on the decode-once kernels ([`Self::linear_rows`]), so
+    /// a test can tell which route a weight took.
+    #[cfg(test)]
+    decoded_linears: std::sync::atomic::AtomicUsize,
+    /// How many sides (K or V) of `Op::Attention` were read in place rather than materialized to
+    /// f32, so a test can tell which path a cache took.
+    #[cfg(test)]
+    kv_sides_in_place: std::sync::atomic::AtomicUsize,
+    /// How many prefill `Op::MoeFfn` expert GEMM tasks ran cache blocked
+    /// ([`Self::moe_blocked_tasks`]).
+    moe_blocked_tasks: std::sync::atomic::AtomicUsize,
+    /// The same tasks by the route each ran blocked on, so a test can tell which routes ran.
+    #[cfg(test)]
+    moe_blocked_routes: Mutex<HashMap<moe::ExpertRoute, usize>>,
 }
 
-/// `default()` is `new()` — the env-sourced bridge, NOT `Config::default()`. Keeping them the same
-/// value is what makes this slice behaviour-preserving: before S3 `CpuBackend` derived `Default`
-/// and `new()` was `default()`, and every knob was read from the environment further down.
+/// `default()` is `new()`, which reads its config from the environment, NOT from
+/// `Config::default()`: every way to build a backend with no config reads the same knobs.
 impl Default for CpuBackend {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl CpuBackend {
     /// A backend on the shipped configuration, with the environment folded in (see the `cfg`
     /// field). Prefer [`Self::new_with`] when you have a `Config`; nothing in this repo calls this.
+    ///
+    /// # Panics
+    ///
+    /// When an `INFR_*` variable holds a value the engine rejects (a malformed number, say):
+    /// the message names the variable. It never falls back to the defaults, which would drop the
+    /// setting unannounced. A caller that must handle the error builds the config with
+    /// [`Config::load_from_env`] and calls [`Self::new_with`].
     pub fn new() -> Self {
-        Self::new_with(Arc::new(Config::load_from_env()))
+        Self::new_with(Arc::new(Self::config_from_env()))
     }
 
-    /// A backend that reads its knobs from `cfg`. This is the constructor the campaign is heading
-    /// for: no environment, no globals, no process-wide ordering hazard — two backends with
-    /// different configurations can coexist in one test.
+    /// A backend that reads its knobs from `cfg`: no environment, so backends with different
+    /// configurations can coexist in one test, with ONE exception: `kernels.cpu.max_tier` is a
+    /// process-wide debug switch. Every construction applies it ([`infr_core::simd::set_max`];
+    /// unset = no ceiling, the widest tier the CPU has; a ceiling above the CPU's widest runs the
+    /// widest, and so does another architecture's tier, with a warning), so the backend built last
+    /// decides the SIMD tier of every kernel and math slice for every backend in the process. Only
+    /// speed is at stake: every tier gives the same bits.
     pub fn new_with(cfg: Arc<Config>) -> Self {
+        if let Some(t) = cfg.kernels.cpu.max_tier.filter(|t| !t.native()) {
+            tracing::warn!(
+                "kernels.cpu.max_tier = {:?} is not a tier of this CPU's architecture: no ceiling",
+                t.name()
+            );
+        }
+        infr_core::simd::set_max(cfg.kernels.cpu.max_tier);
         Self {
             weight_cache: Mutex::default(),
+            rope_freq_cache: Mutex::default(),
             repack_cache: Mutex::default(),
-            repack6_cache: Mutex::default(),
             pool: std::sync::OnceLock::new(),
+            tiling: std::sync::OnceLock::new(),
             cfg,
+            attn_query_block: ATTN_QUERY_BLOCK,
+            attn_kv_in_place: true,
+            op_hash: op_hash::TapCounter::default(),
+            emulation: None,
+            combined_gu: false,
+            gated_rmsnorm: false,
+            emulation_refusal: Mutex::default(),
+            decode_phase: std::sync::atomic::AtomicBool::new(false),
+            emulated_forwards: Mutex::default(),
+            #[cfg(test)]
+            double_whole_bank_stride: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            per_row_only: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            decoded_linears: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            kv_sides_in_place: std::sync::atomic::AtomicUsize::new(0),
+            moe_blocked_tasks: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            moe_blocked_routes: Mutex::default(),
         }
     }
 
@@ -300,27 +320,35 @@ impl CpuBackend {
     /// its weight to f32 and takes a plain f32 dot, so the only error left is the weight's own
     /// quantization. The production path instead quantizes the ACTIVATIONS to int8 (the
     /// llama.cpp `vec_dot_*_q8_K` regime) — same arithmetic ggml uses, and ~2-3 orders of
-    /// magnitude cheaper, but it carries ~4e-3 relative error on every dtype. That error is
-    /// invisible at Q4_K+ yet flips greedy tokens at Q2_K, which is why a GPU-vs-CPU token
-    /// comparison must use THIS mode as its oracle rather than the production kernels (see
+    /// magnitude cheaper, but it carries ~4e-3 relative error on every dtype. That error flips
+    /// greedy tokens at Q2_K, and at Q4_K it can still flip a near tie, which is why a GPU-vs-CPU
+    /// token comparison must use THIS mode as its oracle rather than the production kernels (see
     /// `gpu_seam_matches_cpu_qwen3_q2k`): the GPU's f32 dequant GEMV is ~1e-7 against the host
-    /// decode, so the int8 CPU leg was the drifting one.
+    /// decode, so an int8 CPU leg is the one that drifts.
     ///
     /// Reference mode is for oracles and triage only — it is far slower and it is NOT what the
     /// CPU goldens pin (`cpu_golden_qwen3` = the production int8 path).
     ///
-    /// Since S3 the mode is the `kernels.cpu.reference` config field and this is the shorthand for
-    /// setting it — `new()`'s configuration with that one field flipped, so an oracle run still
-    /// honours the same `kernels.cpu.*` knobs the production backend does. It has no env key and
-    /// never had one: the caller chooses the mode, which is the shape the rest of the campaign
-    /// converges on.
+    /// The mode is the `kernels.cpu.reference` config field and this is the shorthand for setting
+    /// it — `new()`'s configuration with that one field flipped, so an oracle run still honours the
+    /// same `kernels.cpu.*` knobs the production backend does. It has no env key: the caller
+    /// chooses the mode.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`], when an `INFR_*` variable holds a value the engine rejects.
     pub fn reference() -> Self {
-        Self::reference_with(Arc::new(Config::load_from_env()))
+        Self::reference_with(Arc::new(Self::config_from_env()))
+    }
+
+    /// [`Config::load_from_env`], or a panic naming the rejected variable.
+    fn config_from_env() -> Config {
+        Config::load_from_env().unwrap_or_else(|e| panic!("invalid INFR_* environment: {e}"))
     }
 
     /// [`Self::reference`] on a CALLER-supplied configuration — the same `kernels.cpu.reference`
     /// flip, applied to the config the caller already holds instead of one built from the
-    /// environment. S4's seam uses this (it owns an `Arc<Config>` and must not re-read the
+    /// environment. The seam uses this (it owns an `Arc<Config>` and must not re-read the
     /// environment); `reference()` stays as the shorthand for callers that have none.
     pub fn reference_with(cfg: Arc<Config>) -> Self {
         let mut cfg = (*cfg).clone();
@@ -328,22 +356,137 @@ impl CpuBackend {
         Self::new_with(Arc::new(cfg))
     }
 
+    /// [`Self::reference_with`] computing what a GPU run declared it computed: each op's
+    /// activations, weights and KV store sources rounded as `emulation` says
+    /// ([`emulation::Emulation`]). `combined_gu` is the emulated GPU's
+    /// [`Capabilities::combined_gu`] and `gated_rmsnorm` whether that run fused the silu-gated
+    /// RMSNorm ([`Capabilities::gated_rmsnorm`]), which this backend reports so the runner builds
+    /// the graphs that GPU ran. A graph op the table has no entry for makes `execute` fail.
+    pub fn reference_emulating(
+        cfg: Arc<Config>,
+        emulation: Arc<emulation::Emulation>,
+        combined_gu: bool,
+        gated_rmsnorm: bool,
+    ) -> Self {
+        Self {
+            emulation: Some(emulation),
+            combined_gu,
+            gated_rmsnorm,
+            ..Self::reference_with(cfg)
+        }
+    }
+
+    /// An error unless this emulated reference executed, of every graph the emulated GPU run
+    /// counted, as many forwards as that run did: what a caller checks once the emulated run is
+    /// over, since each forward's own check sees only that it did not run too many. `Ok` for any
+    /// other backend.
+    pub fn emulated_forwards_check(&self) -> std::result::Result<(), String> {
+        match &self.emulation {
+            Some(e) => e.check_forwards_run(
+                &self
+                    .emulated_forwards
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
+            None => Ok(()),
+        }
+    }
+
+    /// The error of an emulated run that its table cannot reproduce (an op or part the report
+    /// did not file, a rounding no arm emulates), recorded so that a caller can tell it from any
+    /// other failure of the run: the runner turns every backend error into text.
+    fn refuse(&self, msg: String) -> infr_core::error::Error {
+        *self
+            .emulation_refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(msg.clone());
+        infr_core::error::Error::Backend(msg)
+    }
+
+    /// The reason this backend last refused an emulated run, taking it: `None` when it made no
+    /// refusal, so that a failed run was something else.
+    pub fn emulation_refusal(&self) -> Option<String> {
+        self.emulation_refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Drop the spin pool and its threads; the next [`Backend::execute`] that needs one builds a
+    /// new one. For a caller that keeps this backend between generations for its caches but not its
+    /// threads: a pool kept across requests can prefill slower than one built per request, and an
+    /// idle backend then holds no threads either.
+    pub fn release_pool(&mut self) {
+        self.pool = std::sync::OnceLock::new();
+        self.tiling = std::sync::OnceLock::new();
+    }
+
+    /// How many prefill `Op::MoeFfn` expert GEMM tasks this backend has run cache blocked
+    /// (`kernels.cpu.moe_blocking`) over its whole life, cumulative across graphs, so a caller
+    /// can confirm the blocking reached its buckets.
+    pub fn moe_blocked_tasks(&self) -> usize {
+        self.moe_blocked_tasks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The number of threads a job on this backend's pool runs on (the caller and the workers),
+    /// once an [`Backend::execute`] has built it: the rayon pool size of the thread that built
+    /// it. `None` before. Lets a test confirm the thread count it asked for is the one it got.
+    pub fn pool_threads(&self) -> Option<usize> {
+        self.pool.get().map(pool::SpinPool::threads)
+    }
+
     fn pool(&self) -> &pool::SpinPool {
         self.pool
             .get_or_init(|| pool::SpinPool::new(&self.cfg.kernels.cpu))
     }
 
-    /// The repack caches' byte budget (`kernels.cpu.repack_mb`, MiB → bytes). One spelling for both
-    /// [`Self::q4k_pack_for`] and [`Self::q6k_pack_for`], which had the same parse twice.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    /// The prefill `Op::Linear` blocking for this backend's pool: the caches one of its threads
+    /// gets ([`infr_plat::cache::Caches::per_thread`]) and the `kernels.cpu.prefill_*` sizes.
+    fn tiling(&self) -> &prefill::Tiling {
+        self.tiling.get_or_init(|| {
+            let caches = infr_plat::cache::Caches::detect();
+            let threads = self.pool().threads();
+            let share = caches.per_thread(threads, infr_plat::cpu::allowed_logical());
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::debug!(
+                    "cpu prefill tiling: {:?} caches, {} logical, {threads} threads: {share:?}",
+                    caches.source,
+                    caches.logical
+                );
+            });
+            prefill::Tiling::new(share, threads, &self.cfg.kernels.cpu)
+        })
+    }
+
+    /// The packed GEMM's token tile: `kernels.cpu.packed_tile`, else
+    /// [`repack::DEFAULT_PACKED_TILE`].
+    fn packed_tile(&self) -> repack::PackedTile {
+        self.cfg
+            .kernels
+            .cpu
+            .packed_tile
+            .unwrap_or(repack::DEFAULT_PACKED_TILE)
+    }
+
+    /// The repack cache's byte budget (`kernels.cpu.repack_mib`, MiB → bytes), read by
+    /// [`Self::q4k_pack_for`].
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        allow(
+            dead_code,
+            reason = "only the x86-64 pack cache reads the budget in the library; a test reads it everywhere"
+        )
+    )]
     pub(crate) fn repack_budget_bytes(&self) -> usize {
-        self.cfg.kernels.cpu.repack_mb * 1024 * 1024
+        self.cfg.kernels.cpu.repack_mib * 1024 * 1024
     }
 
     /// Fetch-or-build the [`Q4kPack`] for one weight bank slice (see `repack_cache`'s doc).
     /// `key` identifies the slice by its buffer's uid + byte range — see [`repack::PackKey`].
-    /// SAFETY-adjacent note: callers only reach this from the VNNI ilv path, which implies AVX2
-    /// for the pack expansion.
+    /// The pack expansion is AVX2 code, so a call that has to build panics on a CPU without it
+    /// (the caller takes this path only where the VNNI GEMM runs, which implies AVX2).
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn q4k_pack_for(
         &self,
@@ -352,304 +495,74 @@ impl CpuBackend {
         in_f: usize,
         out_f: usize,
     ) -> Arc<Q4kPack> {
-        if let Some(p) = self.repack_cache.lock().unwrap().0.get(&key) {
+        if let Some(p) = self
+            .repack_cache
+            .lock()
+            .expect("no thread panics while holding this lock")
+            .0
+            .get(&key)
+        {
             return p.clone();
         }
+        assert!(
+            crate::simd::avx2::<false>(),
+            "q4k_pack_for: building a Q4_K pack needs AVX2, which this CPU lacks"
+        );
+        // SAFETY: the `assert!` above checked AVX2; `q4k_pack` checks its own slicing.
         let pack = Arc::new(unsafe { q4k_pack(w, in_f, out_f) });
         let bytes = pack.bytes();
         // Re-check under the lock: another thread may have inserted `key` between our miss and here.
-        let mut guard = self.repack_cache.lock().unwrap();
+        let mut guard = self
+            .repack_cache
+            .lock()
+            .expect("no thread panics while holding this lock");
         repack::cache_insert_if_absent(&mut guard, key, pack, bytes, self.repack_budget_bytes())
-    }
-
-    /// Fetch-or-build the [`Q6kPack`] for one weight bank slice — `q4k_pack_for`'s Q6_K sibling.
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn q6k_pack_for(
-        &self,
-        key: repack::PackKey,
-        w: &[u8],
-        in_f: usize,
-        out_f: usize,
-    ) -> Arc<Q6kPack> {
-        if let Some(p) = self.repack6_cache.lock().unwrap().0.get(&key) {
-            return p.clone();
-        }
-        let pack = Arc::new(q6k_pack(w, in_f, out_f));
-        let bytes = pack.bytes();
-        // Re-check under the lock: another thread may have inserted `key` between our miss and here.
-        let mut guard = self.repack6_cache.lock().unwrap();
-        repack::cache_insert_if_absent(&mut guard, key, pack, bytes, self.repack_budget_bytes())
-    }
-
-    /// Wrap a zero-copy GGUF mmap view as a read-only weight buffer (no allocation, no `memcpy`).
-    pub fn map_weight(&self, bytes: TensorBytes) -> Box<dyn Buffer> {
-        Box::new(CpuBuffer::mapped_buf(bytes))
-    }
-
-    /// Wrap a registered paged weight (see [`paged::PagedWeights`]) as a read-only weight buffer.
-    /// Nothing is read here: the bytes arrive on the first pin.
-    pub fn paged_weight(
-        &self,
-        store: Arc<paged::PagedWeights>,
-        id: paged::PagedId,
-        nbytes: usize,
-    ) -> Box<dyn Buffer> {
-        Box::new(CpuBuffer {
-            uid: next_buffer_uid(),
-            store: CpuStore::Paged { store, id, nbytes },
-        })
-    }
-
-    /// Pin every paged weight `op` READS, returning guards that keep them resident until dropped.
-    ///
-    /// Driven by [`Op::io`], the same exhaustive enumeration the multi-device pipeline executor
-    /// uses — so a new `Op` variant cannot forget to declare its reads here without also failing
-    /// that. A weight an op reads without listing panics at `CpuBuffer::read` rather than silently
-    /// reading an evicted slot.
-    fn pin_op_weights<'b>(
-        &self,
-        op: &Op,
-        bindings: &'b Bindings<'b>,
-    ) -> Result<Vec<infr_core::hostpager::Pin<'b>>> {
-        let mut pins = Vec::new();
-        for id in op.io().0 {
-            let Some(buf) = bindings.get(id) else {
-                continue;
-            };
-            // Not every bound operand is a `CpuBuffer` in every test harness; a non-CPU buffer
-            // cannot be paged, so it is simply not ours to pin.
-            let Some(cb) = buf.as_any().downcast_ref::<CpuBuffer>() else {
-                continue;
-            };
-            if let CpuStore::Paged { store, id, .. } = &cb.store {
-                pins.push(store.pin(*id)?);
-            }
-        }
-        Ok(pins)
     }
 
     /// Fetch-or-build a dequantized weight from `weight_cache` under its `(buffer uid, dtype)` key
     /// (see `weight_cache`'s doc). `bytes` is dequantized per `key.1` on a miss.
     pub(crate) fn cached_weight(&self, key: (u64, DType), bytes: &[u8]) -> Arc<Vec<f32>> {
-        if let Some(w) = self.weight_cache.lock().unwrap().get(&key) {
+        if let Some(w) = self
+            .weight_cache
+            .lock()
+            .expect("no thread panics while holding this lock")
+            .get(&key)
+        {
             return w.clone();
         }
         let w = Arc::new(bytes_to_f32(bytes, key.1));
-        self.weight_cache.lock().unwrap().insert(key, w.clone());
+        self.weight_cache
+            .lock()
+            .expect("no thread panics while holding this lock")
+            .insert(key, w.clone());
         w
     }
-}
 
-/// Reinterpret raw buffer bytes as `f32` values per `dtype` (dequantizing quant/f16/bf16, widening
-/// integer position tensors). The universal "read a tensor's value on the host".
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-pub(crate) fn bytes_to_f32(bytes: &[u8], dtype: DType) -> Vec<f32> {
-    match dtype {
-        DType::F32 => bytemuck::cast_slice::<u8, f32>(bytes).to_vec(),
-        DType::I32 => bytemuck::cast_slice::<u8, i32>(bytes)
-            .iter()
-            .map(|&v| v as f32)
-            .collect(),
-        DType::U32 => bytemuck::cast_slice::<u8, u32>(bytes)
-            .iter()
-            .map(|&v| v as f32)
-            .collect(),
-        // F16 / Bf16 / all quant + codebook types go through the shared host dequant.
-        other => dequant_block(other, bytes).expect("cpu backend: host dequant"),
+    /// [`math::rope_freqs`]`(theta, rope_dim)` from `rope_freq_cache`, built on the first use.
+    fn rope_freqs(&self, theta: f32, rope_dim: usize) -> Arc<[f32]> {
+        self.rope_freq_cache
+            .lock()
+            .expect("no thread panics while holding this lock")
+            .entry((theta.to_bits(), rope_dim))
+            .or_insert_with(|| math::rope_freqs(theta, rope_dim).into())
+            .clone()
     }
 }
 
-/// Borrow two *distinct* elements of a slice as `(&a, &mut b)` — used by `Op::Copy`/`CopyStrided`
-/// to read the source in place instead of cloning the whole tensor. Panics if `a == b` (callers
-/// handle the aliasing case separately with a temp).
-fn borrow_two_mut<T>(v: &mut [T], a: usize, b: usize) -> (&T, &mut T) {
-    assert_ne!(a, b, "borrow_two_mut requires distinct indices");
-    if a < b {
-        let (lo, hi) = v.split_at_mut(b);
-        (&lo[a], &mut hi[0])
-    } else {
-        let (lo, hi) = v.split_at_mut(a);
-        (&hi[0], &mut lo[b])
-    }
+/// The error of an upload or download whose buffer cannot take or give the bytes asked.
+fn copy_error(what: &str) -> infr_core::error::Error {
+    infr_core::error::Error::backend(format!("cpu backend: {what}"))
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-fn cpu_buf(b: &dyn Buffer) -> &CpuBuffer {
-    b.as_any()
-        .downcast_ref::<CpuBuffer>()
-        .expect("cpu backend: buffer is not a CpuBuffer (mixed backends?)")
-}
-
-/// Dequantize the first `need` elements of a one-row-per-token KV cache at its declared `dtype`.
-///
-/// The DeepSeek ops (`Op::Mla`, `Op::LightningIndexer`) read their cache straight out of the bound
-/// buffer rather than through the interpreter's f32 store, and both want only the `kv_len` rows in
-/// use — never the whole `max_ctx`-row allocation, which at DeepSeek's 576-wide latent is most of
-/// the cost of a decode step. Every dtype `WriteKv` can produce is covered; anything else is read
-/// as plain f32.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-pub(crate) fn dequant_cache_prefix(b: &[u8], dtype: DType, need: usize) -> Vec<f32> {
-    match dtype {
-        DType::F16 => bytemuck::cast_slice::<u8, u16>(b)[..need]
-            .iter()
-            .map(|&x| half::f16::from_bits(x).to_f32())
-            .collect(),
-        DType::Q8_0 => crate::dequant_prefix_q8_0(b, need),
-        dt @ (DType::Turbo2 | DType::Turbo3 | DType::Turbo4) => {
-            crate::turbo::dequant_prefix_orig(dt, b, need)
-        }
-        DType::Bf16 | DType::Q4_0 | DType::Q4_1 | DType::Q5_0 | DType::Q5_1 | DType::Iq4Nl => {
-            let pb = infr_gguf::nbytes(dtype, need);
-            infr_gguf::dequant::dequant_block(dtype, &b[..pb]).expect("cpu backend: KV dequant")
-        }
-        _ => bytemuck::cast_slice::<u8, f32>(b)[..need].to_vec(),
-    }
-}
-
-/// Dequantize the first `need` elements of a Q8_0-block buffer (34 B / 32 elems, y = d*q).
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-pub(crate) fn dequant_prefix_q8_0(bytes: &[u8], need: usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity(need);
-    for b in 0..need.div_ceil(32) {
-        let off = b * 34;
-        let d = half::f16::from_le_bytes([bytes[off], bytes[off + 1]]).to_f32();
-        for i in 0..32 {
-            if out.len() == need {
-                break;
-            }
-            out.push(d * (bytes[off + 2 + i] as i8) as f32);
-        }
-    }
-    out
-}
-
-/// Refuse a stream count the fixed-size per-token scratch every backend uses cannot hold. See
-/// `infr_core::graph::HYPER_CONNECT_MAX_MULT`; `what` names the op for the panic message.
-fn hyper_check_hc(hc: usize, what: &str) {
-    let max = infr_core::graph::HYPER_CONNECT_MAX_MULT as usize;
-    assert!(
-        hc >= 1 && hc <= max,
-        "{what}: hc_mult {hc} outside the supported 1..={max} (every shipped DeepSeek V4 config \
-         uses 4; the GPU kernels hold a token's whole hc*hc mixing matrix in a fixed-size array)"
-    );
-}
-
-/// One token's Sinkhorn normalisation for `Op::HyperConnectMix`: in place over the `hc*hc` logit
-/// matrix `m`, laid out `dst + hc*src` so `dst` is the fast axis (ggml's `[dst_hc, src_hc]`).
-///
-/// Transcribed from `deepseek4.cpp`'s `build_hc_sinkhorn`: softmax over `dst`, `+ eps` on every
-/// element, then ONE normalisation over `src` followed by `n_iter - 1` (over-`dst`, over-`src`)
-/// rounds. The asymmetry is the reference's (its loop starts at `i = 1`), and the `+ eps` on each
-/// sum before it divides is the second and third of the three eps sites — see
-/// `Op::HyperConnectMix`'s doc. Both reductions run their axis ASCENDING, `ggml_sum_rows`' order.
-///
-/// Named for the axis each normalisation REDUCES over, which is the opposite of what llama.cpp's
-/// `norm_cols`/`norm_rows` lambdas are called there.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-pub(crate) fn hyper_sinkhorn(m: &mut [f32], hc: usize, eps: f32, n_iter: u32) {
-    // Softmax over dst — a contiguous run of `hc` per src column — then the post-softmax eps.
-    for src in 0..hc {
-        let col = &mut m[src * hc..][..hc];
-        let mx = col.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut sum = 0f32;
-        for v in col.iter_mut() {
-            *v = (*v - mx).exp();
-            sum += *v;
-        }
-        for v in col.iter_mut() {
-            *v = *v / sum + eps;
-        }
-    }
-    // Divide each dst row by its sum over src.
-    let norm_src = |m: &mut [f32]| {
-        for dst in 0..hc {
-            let mut s = 0f32;
-            for src in 0..hc {
-                s += m[dst + hc * src];
-            }
-            let d = s + eps;
-            for src in 0..hc {
-                m[dst + hc * src] /= d;
-            }
-        }
-    };
-    // Divide each src column by its sum over dst.
-    let norm_dst = |m: &mut [f32]| {
-        for src in 0..hc {
-            let col = &mut m[src * hc..][..hc];
-            let d = col.iter().sum::<f32>() + eps;
-            for v in col.iter_mut() {
-                *v /= d;
-            }
-        }
-    };
-    norm_src(m);
-    for _ in 1..n_iter {
-        norm_dst(m);
-        norm_src(m);
-    }
-}
-
-/// Device-side stochastic sampling reference (see `Op::Sample`) — IDENTICAL order of operations to
-/// the host `sample_logits` (top-k select desc, softmax(temp), nucleus, CDF walk) with the uniform
-/// draw `uu` factored out. `top_k == 0` is the "disable top-k" sentinel → NO truncation (`k == len`);
-/// any `top_k >= 1` truncates to `min(top_k, len)`. Returns the sampled token index.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-pub(crate) fn sample_token(logits: &[f32], uu: f32, top_k: usize, temp: f32, top_p: f32) -> u32 {
-    // top_k == 0 disables truncation; otherwise cap at the vocab length. Guarding here keeps the
-    // `select_nth_unstable_by(k - 1)` below from underflowing when top_k == 0 (k would be 0).
-    let k = if top_k == 0 {
-        logits.len()
-    } else {
-        top_k.min(logits.len())
-    };
-    let cmp = |a: &usize, b: &usize| {
-        logits[*b]
-            .partial_cmp(&logits[*a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    };
-    let mut idx: Vec<usize> = (0..logits.len()).collect();
-    if k < logits.len() {
-        idx.select_nth_unstable_by(k - 1, cmp);
-        idx.truncate(k);
-    }
-    idx.sort_unstable_by(cmp);
-    let maxl = logits[idx[0]];
-    let mut probs: Vec<f32> = idx
-        .iter()
-        .map(|&i| ((logits[i] - maxl) / temp).exp())
-        .collect();
-    let sum: f32 = probs.iter().sum();
-    for p in probs.iter_mut() {
-        *p /= sum;
-    }
-    let mut cum = 0.0;
-    let mut cutoff = probs.len();
-    for (j, &p) in probs.iter().enumerate() {
-        cum += p;
-        if cum >= top_p {
-            cutoff = j + 1;
-            break;
-        }
-    }
-    let total: f32 = probs[..cutoff].iter().sum();
-    let r = uu * total;
-    let mut tok = idx[cutoff - 1] as u32;
-    let mut acc = 0.0;
-    for j in 0..cutoff {
-        acc += probs[j];
-        if r <= acc {
-            tok = idx[j] as u32;
-            break;
-        }
-    }
-    tok
-}
-
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl Backend for CpuBackend {
     fn name(&self) -> &str {
         "cpu"
+    }
+
+    /// The `Op::DeltaNet` arm slices q/k/v out of the shared row when `src_stride > 0`.
+    fn deltanet_strided(&self) -> bool {
+        true
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -662,42 +575,64 @@ impl Backend for CpuBackend {
             coopmat_f16: None,
             f8: false,
             coopmat_f8: None,
+            f4_coopmat: false,
             i8: true,
             i8_dot: false,
             coopmat_i8: None,
             bf16: false,
+            bf16_dot: false,
             coopmat_bf16: None,
+            coopmat2: false,
+            coopvec: false,
+            coopvec_f16_f32: false,
             subgroup_min: 0,
             subgroup_max: 0,
             sg_pref: 0, // no subgroup pinning on the scalar interpreter
+            subgroup_rotate: false,
             // Device-class fields: there is no GPU here, so no watchdog and nothing to bound.
             // (`integrated` means "an iGPU whose submits must stay under a TDR" — NOT "shares
             // system memory", which is what `unified_memory` below already says.)
             integrated: false,
             compute_units: 0,
-            buffer_device_address: false, // CPU interpreter has no device-address concept
+            default_ubatch: None,
             max_shared_memory_bytes: u32::MAX, // scalar interpreter: no shared-memory tiling
             unified_memory: true,
             // The interpreter reads the baked `pos`/`kv_len` from the graph ops, so the decode graph
             // must be rebuilt per token — no record-once replay.
             decode_replay: false,
-            combined_gu: false,
+            combined_gu: self.combined_gu,
             embed_gather: true,
             gpu_sample: true,
+            gpu_sample_full_vocab: true,
+            gpu_penalties: true,
             argmax_rows: true,
             argmax_prob: true,
-            // The interpreter implements `Op::GatedRmsNorm` (below) for direct-op parity tests,
-            // but leaves the capability false so the runner keeps emitting the split
-            // `QkNorm`→`GatedAct` pair here — no GPU barrier to save on a scalar interpreter, and
-            // it keeps the CPU oracle's op sequence matching the pre-fusion baseline.
-            gated_rmsnorm: false,
+            // The interpreter implements `Op::GatedRmsNorm` (in `exec/norm_rope.rs`), but
+            // leaves the capability false so the runner keeps emitting the split
+            // `QkNorm`→`GatedAct` pair here — no GPU barrier to save on a scalar interpreter,
+            // and it keeps the CPU oracle's op sequence matching the pre-fusion baseline. An
+            // emulated reference reports the GPU run's choice instead, so it builds the graphs
+            // whose ops that run's report files.
+            gated_rmsnorm: self.gated_rmsnorm,
             // The interpreter's WriteKv/Attention honor ring KV caches (row = pos % cap_rows), so
             // the runner may window-size SWA layers' caches here.
             kv_swa_ring: true,
             // `execute`'s write-back loop copies every mutated f32 `Input` back into its bound
             // buffer (`infr_core::exec::writes_back`), so a value the ops advanced survives.
             graph_input_inplace: true,
+            // The reference mode the tolerance gate scores against takes the full weight
+            // unrounded; an emulated reference computes what a GPU run declared, and that run
+            // holds the F16 weight, so it takes the F16 one.
+            exl3: if self.cfg.kernels.cpu.reference && self.emulation.is_none() {
+                infr_core::Exl3Weights::DenseF32
+            } else {
+                infr_core::Exl3Weights::DenseF16
+            },
         }
+    }
+
+    fn memory(&self) -> Option<&dyn infr_core::backend::DeviceMemory> {
+        None
     }
 
     fn alloc(&self, bytes: usize, _usage: BufferUsage) -> Result<Box<dyn Buffer>> {
@@ -713,3362 +648,83 @@ impl Backend for CpuBackend {
     }
 
     fn upload(&self, dst: &dyn Buffer, src: &[u8]) -> Result<()> {
-        let mut d = cpu_buf(dst).owned();
-        d[..src.len()].copy_from_slice(src);
+        let dst = try_cpu_buf(dst)
+            .filter(|b| b.is_owned())
+            .ok_or_else(|| copy_error("upload: the destination is not a writable CPU buffer"))?;
+        dst.owned()
+            .get_mut(..src.len())
+            .ok_or_else(|| copy_error("upload: the source is longer than the destination"))?
+            .copy_from_slice(src);
         Ok(())
     }
 
     fn download(&self, src: &dyn Buffer, dst: &mut [u8]) -> Result<()> {
-        let s = cpu_buf(src).read();
-        dst.copy_from_slice(&s[..dst.len()]);
+        let src = try_cpu_buf(src)
+            .ok_or_else(|| copy_error("download: the source is not a CPU buffer"))?;
+        let s = src
+            .try_read()
+            .ok_or_else(|| copy_error("download: the source is paged, and not resident"))?;
+        let s = s
+            .get(..dst.len())
+            .ok_or_else(|| copy_error("download: the destination is longer than the source"))?;
+        dst.copy_from_slice(s);
         Ok(())
     }
 
     fn compile(&self, graph: &Graph) -> Result<Box<dyn Plan>> {
-        Ok(GraphPlan::boxed(graph))
+        Ok(Box::new(CpuPlan {
+            graph: graph.clone(),
+            fusion: exec::plan_cpu_fusions(graph),
+        }))
     }
 
+    /// Runs the graph through `CpuBackend::execute_with`'s uncapped compilation unless a
+    /// `kernels.cpu.max_tier` ceiling is in force (`crate::simd`): the one place the ceiling is
+    /// consulted for a whole graph.
     fn execute(&self, plan: &dyn Plan, bindings: &Bindings) -> Result<()> {
-        let g = &plan
-            .as_any()
-            .downcast_ref::<GraphPlan>()
-            .expect("cpu backend: plan is not a GraphPlan")
-            .graph;
-
-        // f32 working store for every Input/Internal/Output handle (weights are read on demand:
-        // norms via the small dequant cache, `Op::Linear` weights streamed row-by-row).
-        let mut vals: Vec<Vec<f32>> = vec![Vec::new(); g.tensors.len()];
-        // KV-cache tensors (the `cache` of `WriteKv`, the `k_cache`/`v_cache` of `Attention`) are
-        // accessed straight from their bound buffers — `WriteKv` writes one row, `Attention` reads
-        // `kv_len` rows. They're sized for the WHOLE context (`max_ctx`), so loading them into `vals`
-        // (and writing them back) each token would cost O(max_ctx) memory traffic per token instead of
-        // O(kv_len) — catastrophic at a large `max_new`. Skip the round-trip for them. Which tensors
-        // are written in place is graph semantics, computed once by `Graph::in_place_inputs`; the
-        // per-kind classification is the shared `infr_core::exec::Provision` (metal's interpreter
-        // makes the identical calls).
-        for (id, decl, p) in infr_core::exec::provisions(g) {
-            let i = id.0 as usize;
-            match p {
-                Provision::Zero => vals[i] = vec![0f32; decl.desc.numel()],
-                Provision::Load => {
-                    let buf = bindings.get(id).expect("cpu backend: unbound Input");
-                    let bytes = cpu_buf(buf).read();
-                    vals[i] = bytes_to_f32(&bytes, decl.desc.dtype);
-                }
-                // A Weight (lazily dequantized in `weight()`) or an in-place KV Input.
-                Provision::Skip => {}
-            }
+        if simd::capped() {
+            self.execute_with::<true>(plan, bindings)
+        } else {
+            self.execute_with::<false>(plan, bindings)
         }
-
-        // Fetch a (cached) dequantized weight.
-        let weight = |id: TensorId| -> Arc<Vec<f32>> {
-            let buf = bindings.get(id).expect("cpu backend: unbound Weight");
-            let key = (cpu_buf(buf).uid, g.desc(id).dtype);
-            if let Some(w) = self.weight_cache.lock().unwrap().get(&key) {
-                return w.clone();
-            }
-            let bytes = cpu_buf(buf).read();
-            self.cached_weight(key, &bytes)
-        };
-
-        // The knobs this interpreter loop consults, read ONCE off the backend's config: the loop
-        // below runs them per op (`reference`) or per MoeFfn op (`moe_counts`), so a resolve per
-        // iteration would be a cost the env reads never had either (`docs/config-plan.md` R6).
-        // The shared predicate (`INFR_PROF_OPS` or `INFR_PROF_OPS`, ANDed with warmup suppression) —
-        // this backend used to read `prof.prof_ops` alone, so a bench that suppressed profiling
-        // around its untimed warmup still got that forward in the table.
-        let prof_ops = infr_core::prof::enabled(&self.cfg.prof);
-        let reference = self.cfg.kernels.cpu.reference;
-        let moe_counts = self.cfg.debug.moe_counts;
-        let moe_counts_dump = self.cfg.debug.moe_counts_dump;
-        // Labeled with the shared grammar (`infr_core::prof::op_label`), so a cpu-vs-GPU
-        // comparison lines up row for row instead of comparing a bare `Linear` against
-        // `Linear m=512 1536x1536 Q4K`.
-        let mut op_times: HashMap<String, (u64, f64)> = HashMap::new();
-        for op in &g.ops {
-            // Make every PAGED weight this op reads resident, and hold it resident for the op's
-            // whole body. This is the one fallible point in the interpreter, which is exactly why
-            // it is here and not inside `CpuBuffer::read`: that returns a view, not a `Result`, so
-            // an I/O failure there could only panic. The guards drop at the end of the iteration.
-            // Empty (and free) for a model with no paged weights, which is every model until
-            // `paging.dram` is set.
-            let _pins = self.pin_op_weights(op, bindings)?;
-            let __t0 = if prof_ops {
-                Some(std::time::Instant::now())
-            } else {
-                None
-            };
-            match *op {
-                Op::RmsNorm {
-                    x,
-                    weight: w,
-                    dst,
-                    rows,
-                    dim,
-                    eps,
-                } => {
-                    let (rows, dim) = (rows as usize, dim as usize);
-                    let xs = &vals[x.0 as usize];
-                    let ws = weight(w);
-                    // Rows are independent (no cross-row reduction) — spin-pool over rows, same
-                    // per-row math and order as before (bit-identical, just distributed).
-                    let mut out = vec![0f32; rows * dim];
-                    self.pool().for_chunks_mut(&mut out, dim, 4, &|r, orow| {
-                        let xrow = &xs[r * dim..r * dim + dim];
-                        let ss: f32 = (0..dim).map(|i| xrow[i] * xrow[i]).sum::<f32>() / dim as f32;
-                        let s = 1.0 / (ss + eps).sqrt();
-                        for i in 0..dim {
-                            orow[i] = xrow[i] * s * ws[i];
-                        }
-                    });
-                    vals[dst.0 as usize] = out;
-                }
-                Op::RmsNormAdd {
-                    x,
-                    weight: w,
-                    dst,
-                    rows: _rows,
-                    dim,
-                    eps,
-                } => {
-                    let dim = dim as usize;
-                    let xs = &vals[x.0 as usize];
-                    let ws = weight(w);
-                    let mut dst_vals = vals[dst.0 as usize].clone();
-                    self.pool()
-                        .for_chunks_mut(&mut dst_vals, dim, 4, &|r, drow| {
-                            let xrow = &xs[r * dim..r * dim + dim];
-                            let ss: f32 =
-                                (0..dim).map(|i| xrow[i] * xrow[i]).sum::<f32>() / dim as f32;
-                            let s = 1.0 / (ss + eps).sqrt();
-                            for i in 0..dim {
-                                drow[i] += xrow[i] * s * ws[i];
-                            }
-                        });
-                    vals[dst.0 as usize] = dst_vals;
-                }
-                Op::LayerNorm {
-                    x,
-                    weight: w,
-                    bias,
-                    dst,
-                    rows,
-                    dim,
-                    eps,
-                } => {
-                    let (rows, dim) = (rows as usize, dim as usize);
-                    let xs = &vals[x.0 as usize];
-                    let ws = weight(w);
-                    let bs = weight(bias);
-                    // Mean-centred norm (ggml_norm): biased variance, eps inside the sqrt, then
-                    // `* weight + bias`. Rows are independent — spin-pool over rows like RmsNorm.
-                    let mut out = vec![0f32; rows * dim];
-                    self.pool().for_chunks_mut(&mut out, dim, 4, &|r, orow| {
-                        let xrow = &xs[r * dim..r * dim + dim];
-                        let mean = xrow.iter().sum::<f32>() / dim as f32;
-                        let var =
-                            xrow.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / dim as f32;
-                        let s = 1.0 / (var + eps).sqrt();
-                        for i in 0..dim {
-                            orow[i] = (xrow[i] - mean) * s * ws[i] + bs[i];
-                        }
-                    });
-                    vals[dst.0 as usize] = out;
-                }
-                Op::Softmax {
-                    x,
-                    dst,
-                    rows,
-                    dim,
-                    scale,
-                    scale_buf,
-                } => {
-                    let (rows, dim) = (rows as usize, dim as usize);
-                    // Perf (DiffusionGemma denoise, Vulkan) — see `Op::Softmax::scale_buf`'s doc.
-                    // CPU never builds a graph with this set (the CPU denoise path keeps its host
-                    // self-conditioning), but implements it generically rather than panicking.
-                    let scale = match scale_buf {
-                        Some(sb) => vals[sb.0 as usize][0],
-                        None => scale,
-                    };
-                    let xs = &vals[x.0 as usize];
-                    let mut out = vec![0f32; rows * dim];
-                    self.pool().for_chunks_mut(&mut out, dim, 1, &|r, o| {
-                        let row = &xs[r * dim..r * dim + dim];
-                        let mx = row.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v * scale));
-                        let mut denom = 0f32;
-                        for (dst_v, &v) in o.iter_mut().zip(row) {
-                            let e = (v * scale - mx).exp();
-                            *dst_v = e;
-                            denom += e;
-                        }
-                        let inv = 1.0 / denom;
-                        for dst_v in o.iter_mut() {
-                            *dst_v *= inv;
-                        }
-                    });
-                    vals[dst.0 as usize] = out;
-                }
-                Op::QkNorm {
-                    x,
-                    weight: w,
-                    dst,
-                    rows,
-                    n_head,
-                    head_dim,
-                    eps,
-                    ..
-                } => {
-                    let (rows, nh, hd) = (rows as usize, n_head as usize, head_dim as usize);
-                    let xs = &vals[x.0 as usize];
-                    // `None` = V4's weightless Q norm (bare `ggml_rms_norm` per head): the scale is
-                    // the only factor. The reduction is identical either way.
-                    let ws = w.map(&weight);
-                    let mut out = vec![0f32; rows * nh * hd];
-                    for r in 0..rows {
-                        for h in 0..nh {
-                            let b = (r * nh + h) * hd;
-                            let ss: f32 =
-                                (0..hd).map(|i| xs[b + i] * xs[b + i]).sum::<f32>() / hd as f32;
-                            let s = 1.0 / (ss + eps).sqrt();
-                            match &ws {
-                                Some(ws) => {
-                                    for i in 0..hd {
-                                        out[b + i] = xs[b + i] * s * ws[i];
-                                    }
-                                }
-                                None => {
-                                    for i in 0..hd {
-                                        out[b + i] = xs[b + i] * s;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    vals[dst.0 as usize] = out;
-                }
-                // Fused per-head RMSNorm + SiLU gate multiply (qwen35 DeltaNet z-gate). Reduction
-                // structure is IDENTICAL to the `QkNorm` arm above (bit-stable normalization); the
-                // gate multiply is the extra elementwise step `GatedAct(Silu)` would otherwise do
-                // as a second op.
-                Op::GatedRmsNorm {
-                    x,
-                    weight: w,
-                    gate,
-                    dst,
-                    rows,
-                    n_head,
-                    head_dim,
-                    eps,
-                } => {
-                    let (rows, nh, hd) = (rows as usize, n_head as usize, head_dim as usize);
-                    let xs = &vals[x.0 as usize];
-                    let zs = &vals[gate.0 as usize];
-                    let ws = weight(w);
-                    let mut out = vec![0f32; rows * nh * hd];
-                    for r in 0..rows {
-                        for h in 0..nh {
-                            let b = (r * nh + h) * hd;
-                            let ss: f32 =
-                                (0..hd).map(|i| xs[b + i] * xs[b + i]).sum::<f32>() / hd as f32;
-                            let s = 1.0 / (ss + eps).sqrt();
-                            for i in 0..hd {
-                                let normed = xs[b + i] * s * ws[i];
-                                let zv = zs[b + i];
-                                let silu = zv / (1.0 + (-zv).exp());
-                                out[b + i] = normed * silu;
-                            }
-                        }
-                    }
-                    vals[dst.0 as usize] = out;
-                }
-                Op::Linear {
-                    x,
-                    weight: w,
-                    dst,
-                    m,
-                    in_f,
-                    out_f,
-                    w_off,
-                } => {
-                    let (m, in_f, out_f) = (m as usize, in_f as usize, out_f as usize);
-                    let xs = &vals[x.0 as usize];
-                    // Stream the (row-major [out_f, in_f]) weight one row at a time straight from the
-                    // mmap, dequantizing inside the dot — no full f32 materialization. GGUF rows are
-                    // block-aligned, so each row is an equal `bytes/out_f` slice. Output rows are
-                    // independent → fan out over the 32 cores with rayon.
-                    let buf = bindings.get(w).expect("cpu backend: unbound Weight");
-                    let bytes = cpu_buf(buf).read();
-                    let dt = g.desc(w).dtype;
-                    // `w_off` (elements, row-aligned) selects a projection's rows inside a
-                    // CONCATENATED weight (fused QKV): total rows = declared numel / in_f.
-                    let total_rows = g.desc(w).numel() / in_f;
-                    let bpr = bytes.len() / total_rows; // bytes per weight row
-                    let row0 = w_off as usize / in_f;
-                    let wbytes: &[u8] = &bytes[row0 * bpr..(row0 + out_f) * bpr];
-                    let mut out = vec![0f32; m * out_f];
-                    // REFERENCE mode (see `CpuBackend::reference`): decode the weight row to f32 and
-                    // take a plain f32 dot, so the ONLY error is the weight's own quantization —
-                    // the int8-activation kernels below carry ~4e-3 relative error, which flips
-                    // greedy tokens at Q2_K. The float dtypes already take an exact dot, so they
-                    // stay on their (identical, faster) production arms.
-                    if reference && !matches!(dt, DType::F32 | DType::F16 | DType::Bf16) {
-                        let mut out_t = vec![0f32; out_f * m];
-                        self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                            let row = &wbytes[o * bpr..o * bpr + bpr];
-                            let wf = bytes_to_f32(row, dt);
-                            for r in 0..m {
-                                chunk[r] = dot(&wf, &xs[r * in_f..r * in_f + in_f]);
-                            }
-                        });
-                        self.pool().for_chunks_mut(&mut out, out_f, 1, &|r, orow| {
-                            for (o, dst) in orow.iter_mut().enumerate() {
-                                *dst = out_t[o * m + r];
-                            }
-                        });
-                        vals[dst.0 as usize] = out;
-                        continue;
-                    }
-                    // One token (decode) is the hot path. Dispatch on the weight dtype to the fastest
-                    // per-row kernel: integer Q8×Q4_K/Q6_K dots (quantize the activation once), direct
-                    // f16/bf16/f32 dots, else fall back to dequant-to-f32 + dot. All fan out over rows.
-                    if m == 1 {
-                        let xrow = &xs[..in_f];
-                        // Q8_0 is a NATIVE 32-block weight, so its `in_f` can be a multiple of 32
-                        // but not 256 (e.g. gemma3-1b's 1152-dim projections). The 256-superblock
-                        // Q8 activation path silently drops the sub-256 tail, so route those to the
-                        // native 32-block Q8x32 kernel instead. Every other quant routed through Q8
-                        // has a 256-element weight block, so its `in_f` is always 256-aligned.
-                        let q8_0_blk32 = dt == DType::Q8_0 && !in_f.is_multiple_of(256);
-                        let q8 = (matches!(
-                            dt,
-                            DType::Q4K
-                                | DType::Q6K
-                                | DType::Q8_0
-                                | DType::Q5K
-                                | DType::Iq4Xs
-                                | DType::Iq2S
-                                | DType::Iq2Xs
-                                | DType::Iq2Xxs
-                                | DType::Iq1S
-                                | DType::Iq1M
-                                | DType::Iq3S
-                                | DType::Iq3Xxs
-                                | DType::Q2K
-                                | DType::Q3K
-                                | DType::Tq2_0
-                                | DType::Tq1_0
-                        ) && !q8_0_blk32)
-                            .then(|| quantize_q8(xrow));
-                        // Q4_0/Q4_1/IQ4_NL (and sub-256 Q8_0) use the native-32-block int8
-                        // activation (Q8x32), not the 256-superblock Q8; quantize the single
-                        // activation row once.
-                        let q8_32: Option<[Q8x32; 1]> = (matches!(
-                            dt,
-                            DType::Q4_0
-                                | DType::Q4_1
-                                | DType::Q5_1
-                                | DType::Iq4Nl
-                                | DType::Mxfp4
-                                | DType::Nvfp4
-                                | DType::Q2_0
-                        ) || q8_0_blk32)
-                            .then(|| [quantize_q8_32(xrow)]);
-                        // Spin-pool, 16 output rows per claimed task (decode's per-row dot is
-                        // ~µs-scale; per-row claims would be all cursor contention).
-                        self.pool().for_chunks_mut(&mut out, 1, 16, &|o, dst_o| {
-                            let row = &wbytes[o * bpr..o * bpr + bpr];
-                            dst_o[0] = match dt {
-                                DType::Q4K => vec_dot_q4k(row, q8.as_ref().unwrap(), in_f),
-                                DType::Q6K => vec_dot_q6k(row, q8.as_ref().unwrap(), in_f),
-                                DType::Q8_0 => {
-                                    if q8_0_blk32 {
-                                        vec_dot_q8_0_32_batch(
-                                            row,
-                                            q8_32.as_ref().unwrap(),
-                                            in_f,
-                                            dst_o,
-                                        );
-                                        return;
-                                    }
-                                    vec_dot_q8_0(row, q8.as_ref().unwrap(), in_f)
-                                }
-                                DType::Q5K => vec_dot_q5k(row, q8.as_ref().unwrap(), in_f),
-                                DType::Q2K => vec_dot_q2k(row, q8.as_ref().unwrap(), in_f),
-                                DType::Q3K => vec_dot_q3k(row, q8.as_ref().unwrap(), in_f),
-                                DType::Iq4Xs => vec_dot_iq4xs(row, q8.as_ref().unwrap(), in_f),
-                                DType::Iq2S => vec_dot_iq2s(row, q8.as_ref().unwrap(), in_f),
-                                DType::Iq2Xs => vec_dot_iq2xs(row, q8.as_ref().unwrap(), in_f),
-                                DType::Iq2Xxs => vec_dot_iq2xxs(row, q8.as_ref().unwrap(), in_f),
-                                DType::Iq1S => vec_dot_iq1s(row, q8.as_ref().unwrap(), in_f),
-                                DType::Iq1M => vec_dot_iq1m(row, q8.as_ref().unwrap(), in_f),
-                                DType::Iq3S => vec_dot_iq3s(row, q8.as_ref().unwrap(), in_f),
-                                DType::Iq3Xxs => vec_dot_iq3xxs(row, q8.as_ref().unwrap(), in_f),
-                                DType::Tq2_0 => vec_dot_tq2_0(row, q8.as_ref().unwrap(), in_f),
-                                DType::Tq1_0 => vec_dot_tq1_0(row, q8.as_ref().unwrap(), in_f),
-                                DType::Q4_0 => {
-                                    vec_dot_q4_0_32_batch(
-                                        row,
-                                        q8_32.as_ref().unwrap(),
-                                        in_f,
-                                        dst_o,
-                                    );
-                                    return;
-                                }
-                                DType::Q4_1 => {
-                                    vec_dot_q4_1_32_batch(
-                                        row,
-                                        q8_32.as_ref().unwrap(),
-                                        in_f,
-                                        dst_o,
-                                    );
-                                    return;
-                                }
-                                DType::Q5_1 => {
-                                    vec_dot_q5_1_32_batch(
-                                        row,
-                                        q8_32.as_ref().unwrap(),
-                                        in_f,
-                                        dst_o,
-                                    );
-                                    return;
-                                }
-                                DType::Iq4Nl => {
-                                    vec_dot_iq4nl_32_batch(
-                                        row,
-                                        q8_32.as_ref().unwrap(),
-                                        in_f,
-                                        dst_o,
-                                    );
-                                    return;
-                                }
-                                DType::Mxfp4 => {
-                                    vec_dot_mxfp4_32_batch(
-                                        row,
-                                        q8_32.as_ref().unwrap(),
-                                        in_f,
-                                        dst_o,
-                                    );
-                                    return;
-                                }
-                                DType::Q2_0 => {
-                                    vec_dot_q2_0_batch(row, q8_32.as_ref().unwrap(), in_f, dst_o);
-                                    return;
-                                }
-                                DType::Nvfp4 => {
-                                    vec_dot_nvfp4_batch(row, q8_32.as_ref().unwrap(), in_f, dst_o);
-                                    return;
-                                }
-                                DType::F32 => dot(bytemuck::cast_slice(row), xrow),
-                                DType::F16 => dot_f16(row, xrow),
-                                DType::Bf16 => dot_bf16(row, xrow),
-                                _ => dot(&bytes_to_f32(row, dt), xrow),
-                            };
-                        });
-                    } else {
-                        // PREFILL (m > 1): parallelize over output rows (one weight row per task).
-                        // For quant types, use the batched dot kernels: the weight row is decoded
-                        // ONCE per output row (inside the batch fn), then the integer dot is
-                        // repeated across all m token activations — amortising the expensive
-                        // nibble/bit unpacking that the single-token path was redoing m times.
-                        //
-                        // Layout: out[r * out_f + o].  We accumulate into a transposed buffer
-                        // out_t[o * m + r] (contiguous in o-major order) so each parallel chunk
-                        // owns a contiguous slice of m floats, then scatter into out at the end.
-                        // Parallel: at m=256 canvas rows this collect was ~0.7 ms of SERIAL work
-                        // per Linear (31 threads idle) — rows are independent, order preserved by
-                        // the indexed collect, bit-identical.
-                        // Q8_0 is a native 32-block weight: a sub-256 `in_f` (e.g. gemma3-1b's
-                        // 1152-dim projections) must take the 32-block Q8x32 path below, not the
-                        // 256-superblock Q8 batch kernel (which drops the sub-256 tail). Skip
-                        // building the wasteful 256-block activation in that case.
-                        let q8_0_blk32 = dt == DType::Q8_0 && !in_f.is_multiple_of(256);
-                        let q8s: Vec<Q8> = if !q8_0_blk32
-                            && matches!(
-                                dt,
-                                DType::Q4K
-                                    | DType::Q6K
-                                    | DType::Q8_0
-                                    | DType::Q5K
-                                    | DType::Iq4Xs
-                                    | DType::Iq2S
-                                    | DType::Iq2Xs
-                                    | DType::Iq2Xxs
-                                    | DType::Iq1S
-                                    | DType::Iq1M
-                                    | DType::Iq3S
-                                    | DType::Iq3Xxs
-                                    | DType::Q2K
-                                    | DType::Q3K
-                                    | DType::Tq2_0
-                                    | DType::Tq1_0
-                            ) {
-                            self.pool()
-                                .collect(m, &|r| quantize_q8(&xs[r * in_f..r * in_f + in_f]))
-                        } else {
-                            Vec::new()
-                        };
-                        let mut out_t = vec![0f32; out_f * m];
-                        // For Q4_K, use 8-row tiling: each rayon task handles 8 consecutive
-                        // output rows and loads the Q8 activation zmm ONCE per (block, nibble-pair),
-                        // reusing it across all 8 weight rows. This is 4× less activation traffic
-                        // than the 2-row path and 8× less than the single-row path. Remainder rows
-                        // (out_f % 8) fall through to the 2-row tile then the 1-row batch.
-                        if dt == DType::Q4K && out_f >= 8 {
-                            let groups8 = out_f / 8;
-                            let rem = out_f % 8;
-                            let (g8_t, rest_t) = out_t.split_at_mut(groups8 * 8 * m);
-                            // 8-row groups across the spin-pool.
-                            self.pool().for_chunks_mut(g8_t, 8 * m, 1, &|g, dc| {
-                                let o = g * 8;
-                                let (r0, rest) = dc.split_at_mut(m);
-                                let (r1, rest) = rest.split_at_mut(m);
-                                let (r2, rest) = rest.split_at_mut(m);
-                                let (r3, rest) = rest.split_at_mut(m);
-                                let (r4, rest) = rest.split_at_mut(m);
-                                let (r5, rest) = rest.split_at_mut(m);
-                                let (r6, r7) = rest.split_at_mut(m);
-                                vec_dot_q4k_batch8(
-                                    [
-                                        &wbytes[o * bpr..o * bpr + bpr],
-                                        &wbytes[(o + 1) * bpr..(o + 1) * bpr + bpr],
-                                        &wbytes[(o + 2) * bpr..(o + 2) * bpr + bpr],
-                                        &wbytes[(o + 3) * bpr..(o + 3) * bpr + bpr],
-                                        &wbytes[(o + 4) * bpr..(o + 4) * bpr + bpr],
-                                        &wbytes[(o + 5) * bpr..(o + 5) * bpr + bpr],
-                                        &wbytes[(o + 6) * bpr..(o + 6) * bpr + bpr],
-                                        &wbytes[(o + 7) * bpr..(o + 7) * bpr + bpr],
-                                    ],
-                                    &q8s,
-                                    in_f,
-                                    [r0, r1, r2, r3, r4, r5, r6, r7],
-                                );
-                            });
-                            // Remainder: up to 7 rows → 2-row pairs, then at most 1 odd tail.
-                            let pairs_rem = rem / 2;
-                            let (g2_t, odd_t) = rest_t.split_at_mut(pairs_rem * 2 * m);
-                            if pairs_rem > 0 {
-                                self.pool().for_chunks_mut(g2_t, 2 * m, 1, &|pair, dc| {
-                                    let o = groups8 * 8 + pair * 2;
-                                    let (chunk_a, chunk_b) = dc.split_at_mut(m);
-                                    let row_a = &wbytes[o * bpr..o * bpr + bpr];
-                                    let row_b = &wbytes[(o + 1) * bpr..(o + 1) * bpr + bpr];
-                                    vec_dot_q4k_batch2(row_a, row_b, &q8s, in_f, chunk_a, chunk_b);
-                                });
-                            }
-                            if rem % 2 != 0 {
-                                let o = out_f - 1;
-                                let row = &wbytes[o * bpr..o * bpr + bpr];
-                                vec_dot_q4k_batch(row, &q8s, in_f, odd_t);
-                            }
-                        } else if dt == DType::Q4K && out_f >= 2 {
-                            // Small out_f < 8: fall back to 2-row tile.
-                            let pairs = out_f / 2;
-                            let (even_t, odd_t) = out_t.split_at_mut(pairs * 2 * m);
-                            self.pool().for_chunks_mut(even_t, 2 * m, 1, &|pair, dc| {
-                                let o = pair * 2;
-                                let (chunk_a, chunk_b) = dc.split_at_mut(m);
-                                let row_a = &wbytes[o * bpr..o * bpr + bpr];
-                                let row_b = &wbytes[(o + 1) * bpr..(o + 1) * bpr + bpr];
-                                vec_dot_q4k_batch2(row_a, row_b, &q8s, in_f, chunk_a, chunk_b);
-                            });
-                            if out_f % 2 != 0 {
-                                let o = out_f - 1;
-                                let row = &wbytes[o * bpr..o * bpr + bpr];
-                                vec_dot_q4k_batch(row, &q8s, in_f, odd_t);
-                            }
-                        } else if dt == DType::Q6K && out_f >= 8 && in_f.is_multiple_of(256) && {
-                            // `is_x86_feature_detected!` fails to COMPILE on aarch64 even behind
-                            // a runtime `cfg!` — it needs a real #[cfg] block (macOS CI trap).
-                            #[cfg(target_arch = "x86_64")]
-                            {
-                                is_x86_feature_detected!("avx512bw")
-                                    && is_x86_feature_detected!("avx512vnni")
-                            }
-                            #[cfg(not(target_arch = "x86_64"))]
-                            {
-                                false
-                            }
-                        } {
-                            // Q6_K on the interleaved-x8 pack (the tied Q6_K lm_head is a 189
-                            // GMAC GEMM every DG denoise step): 8 weight rows per activation
-                            // pass instead of 1 — same activation-reuse trick Q4_K got.
-                            #[cfg(target_arch = "x86_64")]
-                            {
-                                // Key the pack by the weight buffer's uid + this projection's byte
-                                // range inside it (`w_off` selects a slice of a fused weight), not
-                                // by `wbytes`' address — see `repack::PackKey`.
-                                let pack = self.q6k_pack_for(
-                                    (cpu_buf(buf).uid, row0 * bpr, wbytes.len()),
-                                    wbytes,
-                                    in_f,
-                                    out_f,
-                                );
-                                let groups8 = out_f / 8;
-                                let rem = out_f % 8;
-                                let (g8_t, rest_t) = out_t.split_at_mut(groups8 * 8 * m);
-                                self.pool().for_chunks_mut(g8_t, 8 * m, 1, &|g, dc| {
-                                    // SAFETY: VNNI dispatch checked in the branch condition.
-                                    unsafe { q6k_gemm_group(&pack.groups[g], pack.nb, &q8s, dc) };
-                                });
-                                if rem > 0 {
-                                    self.pool().for_chunks_mut(rest_t, m, 1, &|i, chunk| {
-                                        let o = groups8 * 8 + i;
-                                        let row = &wbytes[o * bpr..o * bpr + bpr];
-                                        vec_dot_q6k_batch(row, &q8s, in_f, chunk);
-                                    });
-                                }
-                            }
-                        } else if q8_0_blk32 {
-                            // Q8_0 weight with a sub-256 `in_f` (multiple of 32 but not 256): the
-                            // 256-superblock Q8 batch kernel would truncate the tail, so use the
-                            // native 32-block Q8x32-activation batch kernel instead. `in_f % 32 == 0`
-                            // always holds for a Q8_0 (32-block) weight.
-                            let q8s32: Vec<Q8x32> = self
-                                .pool()
-                                .collect(m, &|r| quantize_q8_32(&xs[r * in_f..r * in_f + in_f]));
-                            self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                let row = &wbytes[o * bpr..o * bpr + bpr];
-                                vec_dot_q8_0_32_batch(row, &q8s32, in_f, chunk);
-                            });
-                        } else if dt == DType::Q5_0 && in_f.is_multiple_of(32) {
-                            // Dense-layer Q5_0 (DG stores 16 of its 30 dense ffn_down weights as
-                            // Q5_0): reuse the MoE path's Q8x32-activation batch kernel. This
-                            // dtype previously fell through to the dequant+f32-dot fallback below
-                            // (~11% of every DG denoise step in the samply profile) — the switch
-                            // puts it on the same int8-quantized-activation regime every other
-                            // quantized dtype in this dispatch already uses.
-                            let q8s32: Vec<Q8x32> = self
-                                .pool()
-                                .collect(m, &|r| quantize_q8_32(&xs[r * in_f..r * in_f + in_f]));
-                            self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                let row = &wbytes[o * bpr..o * bpr + bpr];
-                                vec_dot_q5_0_32_batch(row, &q8s32, in_f, chunk);
-                            });
-                        } else if dt == DType::Q5_1 && in_f.is_multiple_of(32) {
-                            // Q5_1 (affine sibling of Q5_0: `y = d·q5 + m`, 5-bit code + f16 `m`
-                            // min, block stride 24): previously fell through to the dequant+f32
-                            // fallback below. Reuse the Q8x32-activation batch kernel with the
-                            // affine per-block form.
-                            let q8s32: Vec<Q8x32> = self
-                                .pool()
-                                .collect(m, &|r| quantize_q8_32(&xs[r * in_f..r * in_f + in_f]));
-                            self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                let row = &wbytes[o * bpr..o * bpr + bpr];
-                                vec_dot_q5_1_32_batch(row, &q8s32, in_f, chunk);
-                            });
-                        } else if dt == DType::Q4_0 && in_f.is_multiple_of(32) {
-                            // Q4_0 (same 32-block int8-activation regime as Q5_0, minus the 5th
-                            // bit and with offset 8): previously fell through to the dequant+f32
-                            // fallback below. Reuse the Q8x32-activation batch kernel.
-                            let q8s32: Vec<Q8x32> = self
-                                .pool()
-                                .collect(m, &|r| quantize_q8_32(&xs[r * in_f..r * in_f + in_f]));
-                            self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                let row = &wbytes[o * bpr..o * bpr + bpr];
-                                vec_dot_q4_0_32_batch(row, &q8s32, in_f, chunk);
-                            });
-                        } else if dt == DType::Q4_1 && in_f.is_multiple_of(32) {
-                            // Q4_1 (affine sibling of Q4_0: `y = d·q4 + m`, block stride 20):
-                            // previously fell through to the dequant+f32 fallback below. Reuse the
-                            // Q8x32-activation batch kernel with the affine per-block form.
-                            let q8s32: Vec<Q8x32> = self
-                                .pool()
-                                .collect(m, &|r| quantize_q8_32(&xs[r * in_f..r * in_f + in_f]));
-                            self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                let row = &wbytes[o * bpr..o * bpr + bpr];
-                                vec_dot_q4_1_32_batch(row, &q8s32, in_f, chunk);
-                            });
-                        } else if dt == DType::Iq4Nl && in_f.is_multiple_of(32) {
-                            // IQ4_NL (flat 32-block codebook cousin of IQ4_XS: ONE f16 `d` per
-                            // 32-weight block, signed KVALUES codebook, no super-block scales):
-                            // previously fell through to the dequant+f32 fallback below. Reuse the
-                            // Q8x32-activation batch kernel with the codebook signed-dot.
-                            let q8s32: Vec<Q8x32> = self
-                                .pool()
-                                .collect(m, &|r| quantize_q8_32(&xs[r * in_f..r * in_f + in_f]));
-                            self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                let row = &wbytes[o * bpr..o * bpr + bpr];
-                                vec_dot_iq4nl_32_batch(row, &q8s32, in_f, chunk);
-                            });
-                        } else if dt == DType::Mxfp4 && in_f.is_multiple_of(32) {
-                            // MXFP4 (flat 32-block codebook, structurally identical to IQ4_NL but
-                            // with a 1-byte E8M0 exponent scale `d = 2^(e−128)` per block and the
-                            // KVALUES_MXFP4 codebook): previously fell through to the dequant+f32
-                            // fallback below. Reuse the Q8x32-activation batch kernel.
-                            let q8s32: Vec<Q8x32> = self
-                                .pool()
-                                .collect(m, &|r| quantize_q8_32(&xs[r * in_f..r * in_f + in_f]));
-                            self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                let row = &wbytes[o * bpr..o * bpr + bpr];
-                                vec_dot_mxfp4_32_batch(row, &q8s32, in_f, chunk);
-                            });
-                        } else if dt == DType::Q2_0 && in_f.is_multiple_of(64) {
-                            // Q2_0 ("Bonsai ternary", 2-bit linear-offset quant on a 64-weight
-                            // block): previously fell through to the dequant+f32 fallback below.
-                            // Reuse the Q8x32-activation batch kernel — each 64-weight block maps to
-                            // two consecutive 32-element activation sub-blocks. Guarded on
-                            // `is_multiple_of(64)` (the block size) so the sub-block count is even.
-                            let q8s32: Vec<Q8x32> = self
-                                .pool()
-                                .collect(m, &|r| quantize_q8_32(&xs[r * in_f..r * in_f + in_f]));
-                            self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                let row = &wbytes[o * bpr..o * bpr + bpr];
-                                vec_dot_q2_0_batch(row, &q8s32, in_f, chunk);
-                            });
-                        } else if dt == DType::Nvfp4 && in_f.is_multiple_of(64) {
-                            // NVFP4 (E2M1 codebook + four per-16-element UE4M3 sub-block scales on a
-                            // 64-weight block): previously fell through to the dequant+f32 fallback
-                            // below. Reuse the Q8x32-activation batch kernel — each 64-weight block
-                            // maps to two consecutive 32-element activation sub-blocks, and each of
-                            // those spans two NVFP4 sub-blocks with distinct weight scales. Guarded on
-                            // `is_multiple_of(64)` (the block size) so the sub-block count is even.
-                            let q8s32: Vec<Q8x32> = self
-                                .pool()
-                                .collect(m, &|r| quantize_q8_32(&xs[r * in_f..r * in_f + in_f]));
-                            self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                let row = &wbytes[o * bpr..o * bpr + bpr];
-                                vec_dot_nvfp4_batch(row, &q8s32, in_f, chunk);
-                            });
-                        } else {
-                            // Grain 8: at lm_head shape this loop is 262k one-row chunks; per-row
-                            // cursor claims (or rayon's per-item splitting) are real overhead.
-                            self.pool().for_chunks_mut(&mut out_t, m, 8, &|o, chunk| {
-                                let row = &wbytes[o * bpr..o * bpr + bpr];
-                                match dt {
-                                    DType::Q4K => vec_dot_q4k_batch(row, &q8s, in_f, chunk),
-                                    DType::Q6K => vec_dot_q6k_batch(row, &q8s, in_f, chunk),
-                                    DType::Q8_0 => vec_dot_q8_0_batch(row, &q8s, in_f, chunk),
-                                    DType::Q5K => vec_dot_q5k_batch(row, &q8s, in_f, chunk),
-                                    DType::Q2K => vec_dot_q2k_batch(row, &q8s, in_f, chunk),
-                                    DType::Q3K => vec_dot_q3k_batch(row, &q8s, in_f, chunk),
-                                    DType::Iq4Xs => vec_dot_iq4xs_batch(row, &q8s, in_f, chunk),
-                                    DType::Iq2S => vec_dot_iq2s_batch(row, &q8s, in_f, chunk),
-                                    DType::Iq2Xs => vec_dot_iq2xs_batch(row, &q8s, in_f, chunk),
-                                    DType::Iq2Xxs => vec_dot_iq2xxs_batch(row, &q8s, in_f, chunk),
-                                    DType::Iq1S => vec_dot_iq1s_batch(row, &q8s, in_f, chunk),
-                                    DType::Iq1M => vec_dot_iq1m_batch(row, &q8s, in_f, chunk),
-                                    DType::Iq3S => vec_dot_iq3s_batch(row, &q8s, in_f, chunk),
-                                    DType::Iq3Xxs => vec_dot_iq3xxs_batch(row, &q8s, in_f, chunk),
-                                    DType::Tq2_0 => vec_dot_tq2_0_batch(row, &q8s, in_f, chunk),
-                                    DType::Tq1_0 => vec_dot_tq1_0_batch(row, &q8s, in_f, chunk),
-                                    DType::F32 => {
-                                        let w32: &[f32] = bytemuck::cast_slice(row);
-                                        for r in 0..m {
-                                            chunk[r] = dot(w32, &xs[r * in_f..r * in_f + in_f]);
-                                        }
-                                    }
-                                    DType::F16 => {
-                                        for r in 0..m {
-                                            chunk[r] = dot_f16(row, &xs[r * in_f..r * in_f + in_f]);
-                                        }
-                                    }
-                                    DType::Bf16 => {
-                                        for r in 0..m {
-                                            chunk[r] =
-                                                dot_bf16(row, &xs[r * in_f..r * in_f + in_f]);
-                                        }
-                                    }
-                                    _ => {
-                                        // Dequant the weight row ONCE, reuse across all m tokens.
-                                        let wf = bytes_to_f32(row, dt);
-                                        for r in 0..m {
-                                            chunk[r] = dot(&wf, &xs[r * in_f..r * in_f + in_f]);
-                                        }
-                                    }
-                                }
-                            });
-                        }
-                        // Transpose out_t[o * m + r] → out[r * out_f + o], parallel over the m output
-                        // rows (each gathers its out_f values from the o-major temp). The serial
-                        // version was ~20% of the matvec at large out_f × m.
-                        self.pool().for_chunks_mut(&mut out, out_f, 1, &|r, orow| {
-                            for (o, dst) in orow.iter_mut().enumerate() {
-                                *dst = out_t[o * m + r];
-                            }
-                        });
-                    }
-                    vals[dst.0 as usize] = out;
-                }
-                Op::Rope {
-                    x,
-                    positions,
-                    dst,
-                    rows,
-                    n_head,
-                    head_dim,
-                    rope_dim,
-                    theta,
-                    freq_factors,
-                    neox,
-                    backward,
-                    ..
-                } => {
-                    let (rows, nh, hd, rd) = (
-                        rows as usize,
-                        n_head as usize,
-                        head_dim as usize,
-                        rope_dim as usize,
-                    );
-                    // Borrow the inputs (no clone) — `out` is the single owned copy we mutate and
-                    // then move into `vals[dst]`; the borrows end before that write (NLL). If
-                    // dst == x this still holds: `out` is an independent Vec.
-                    let xs = &vals[x.0 as usize];
-                    let pos = &vals[positions.0 as usize];
-                    let ff = freq_factors.map(|f| &vals[f.0 as usize]);
-                    let mut out = xs.clone(); // dims beyond rope_dim pass through unchanged
-                                              // Pair p's two elements: INTERLEAVED (2p, 2p+1) for llama.cpp's ROPE_TYPE_NORM
-                                              // (the llama family, DeepSeek's q_pe/k_pe), SPLIT-HALF (p, p + rope_dim/2) for
-                                              // NEOX (deepseek32's lightning indexer). Angles and pass-through tail are the
-                                              // same either way — see `Op::Rope::neox`, and QkNormRope for the same pairing
-                                              // applied unconditionally.
-                    let hf = rd / 2;
-                    for r in 0..rows {
-                        let p0 = pos[r];
-                        for h in 0..nh {
-                            let b = (r * nh + h) * hd;
-                            for p in 0..hf {
-                                let (i0, i1) = if neox {
-                                    (p, p + hf)
-                                } else {
-                                    (2 * p, 2 * p + 1)
-                                };
-                                let mut ang = p0 * theta.powf(-2.0 * p as f32 / rd as f32);
-                                if let Some(ff) = &ff {
-                                    ang /= ff[p];
-                                }
-                                // `ggml_rope_ext_back` is this rotation with `sin` negated and
-                                // `cos` untouched (`sin_sign` in ggml_compute_forward_rope_flt) —
-                                // the transpose, which is the inverse because nothing scales the
-                                // magnitude here. See `Op::Rope::backward`.
-                                let sin_sign = if backward { -1.0 } else { 1.0 };
-                                let (s, c) = (ang.sin() * sin_sign, ang.cos());
-                                let a = xs[b + i0];
-                                let bb = xs[b + i1];
-                                out[b + i0] = a * c - bb * s;
-                                out[b + i1] = a * s + bb * c;
-                            }
-                        }
-                    }
-                    vals[dst.0 as usize] = out;
-                }
-                Op::QkNormRope {
-                    x,
-                    weight: w,
-                    positions,
-                    dst,
-                    rows,
-                    n_head,
-                    head_dim,
-                    rope_dim,
-                    theta,
-                    eps,
-                    freq_factors,
-                    x_stride,
-                    ..
-                } => {
-                    let (rows, nh, hd, rd) = (
-                        rows as usize,
-                        n_head as usize,
-                        head_dim as usize,
-                        rope_dim as usize,
-                    );
-                    let raw = &vals[x.0 as usize];
-                    let x_stride = x_stride as usize;
-                    // If input is interleaved (stride > 0), extract packed query data per row.
-                    let xs: Vec<f32> = if x_stride > 0 {
-                        let mut packed = vec![0f32; rows * nh * hd];
-                        for r in 0..rows {
-                            let row_base = r * x_stride;
-                            for h in 0..nh {
-                                let src = row_base + h * 2 * hd; // head h query starts here
-                                let dst = (r * nh + h) * hd;
-                                packed[dst..dst + hd].copy_from_slice(&raw[src..src + hd]);
-                            }
-                        }
-                        packed
-                    } else {
-                        raw.clone()
-                    };
-                    let xs = &xs;
-                    let ws = weight(w);
-                    let pos = &vals[positions.0 as usize];
-                    let ff = freq_factors.map(|f| vals[f.0 as usize].clone());
-                    let mut out = vec![0f32; rows * nh * hd];
-                    let hf = rd / 2;
-                    // Parallel over the m rows. Within a row the RoPE angles depend only on the
-                    // position (not the head), so precompute (cos,sin) per rope index ONCE per row and
-                    // reuse across all heads — the powf/sin/cos were the bulk and were redone nh×.
-                    self.pool()
-                        .for_chunks_mut(&mut out, nh * hd, 1, &|r, orow| {
-                            let p0 = pos[r];
-                            let cs: Vec<(f32, f32)> = (0..hf)
-                                .map(|p| {
-                                    let mut ang = p0 * theta.powf(-2.0 * p as f32 / rd as f32);
-                                    if let Some(ff) = &ff {
-                                        ang /= ff[p];
-                                    }
-                                    (ang.cos(), ang.sin())
-                                })
-                                .collect();
-                            let xr = &xs[r * nh * hd..r * nh * hd + nh * hd];
-                            for h in 0..nh {
-                                let b = h * hd;
-                                let ss: f32 =
-                                    (0..hd).map(|i| xr[b + i] * xr[b + i]).sum::<f32>() / hd as f32;
-                                let s = 1.0 / (ss + eps).sqrt();
-                                for i in 0..hd {
-                                    orow[b + i] = xr[b + i] * s * ws[i];
-                                }
-                                for p in 0..hf {
-                                    let (i0, i1) = (p, p + hf);
-                                    let (c, sn) = cs[p];
-                                    let a = orow[b + i0];
-                                    let bb = orow[b + i1];
-                                    orow[b + i0] = a * c - bb * sn;
-                                    orow[b + i1] = a * sn + bb * c;
-                                }
-                            }
-                        });
-                    vals[dst.0 as usize] = out;
-                }
-                Op::WriteKv {
-                    src,
-                    cache,
-                    rows,
-                    row_stride,
-                    pos,
-                } => {
-                    let (rows, rs, pos) = (rows as usize, row_stride as usize, pos as usize);
-                    let s = &vals[src.0 as usize];
-                    // Write the new row(s) straight into the persistent KV buffer — only `rows` rows
-                    // touched, not the whole `max_ctx`-sized cache. The cache dtype (f16 to match the
-                    // GPU and halve memory, or f32) is read from the graph; cast on write.
-                    let buf = bindings.get(cache).expect("cpu backend: unbound KV cache");
-                    let mut d = cpu_buf(buf).owned();
-                    // SWA ring cache: position p lands at row p % cap_rows — the ring only ever
-                    // recycles rows whose positions the sliding-window mask already excludes (see
-                    // the seam runner's ring sizing), so this is exact. A write crossing the wrap
-                    // splits into two contiguous segments `(src_row, dst_row, n_rows)`; on a
-                    // full-context cache pos < cap_rows and segment 0 is the old single write.
-                    let cap_rows = g.desc(cache).numel() / rs.max(1);
-                    let pos_r = if cap_rows > 0 { pos % cap_rows } else { pos };
-                    let segs: [(usize, usize, usize); 2] =
-                        if cap_rows > 0 && pos_r + rows > cap_rows {
-                            let r1 = cap_rows - pos_r;
-                            [(0, pos_r, r1), (r1, 0, rows - r1)]
-                        } else {
-                            [(0, pos_r, rows), (0, 0, 0)]
-                        };
-                    for &(sr, dr, nr) in segs.iter().filter(|&&(_, _, nr)| nr > 0) {
-                        let s = &s[sr * rs..sr * rs + nr * rs];
-                        let base = dr * rs;
-                        let n = nr * rs;
-                        match g.desc(cache).dtype {
-                            DType::F16 => {
-                                let df: &mut [u16] = bytemuck::cast_slice_mut(&mut d);
-                                for i in 0..n {
-                                    df[base + i] = half::f16::from_f32(s[i]).to_bits();
-                                }
-                            }
-                            DType::Q8_0 => {
-                                // Q8_0 blocks (34 B / 32 elems): d = amax/127 (stored f16), q =
-                                // round(x/d) via `round_ties_even`. NOTE: llama.cpp's
-                                // quantize_row_q8_0 uses `roundf` (half-away-from-zero) and the GPU
-                                // `store_q8.comp` uses GLSL `round()` (halfway is impl-defined), so
-                                // this backend deliberately differs on exact-halfway activations.
-                                // That is intentional and safe: no path pins the CPU KV Q8 bytes
-                                // bit-for-bit — the CPU/GPU KV Q8 tests are all coherence/tolerance
-                                // checks (kv_q8_roundtrip err<0.02, gpu_seam_kv_q8_coherent), never
-                                // exact-byte goldens — and halfway ties are vanishingly rare, so the
-                                // <0.5 LSB difference never changes a decoded token.
-                                // `base`/`n` are element counts and rows are 32-aligned (the runner
-                                // gates on it), so blocks never straddle a write.
-                                debug_assert!(base % 32 == 0 && n % 32 == 0);
-                                for b in 0..n / 32 {
-                                    let src32 = &s[b * 32..b * 32 + 32];
-                                    let amax = src32.iter().fold(0f32, |m, &v| m.max(v.abs()));
-                                    let dq = amax / 127.0;
-                                    let id = if dq != 0.0 { 1.0 / dq } else { 0.0 };
-                                    let off = (base / 32 + b) * 34;
-                                    let dh = half::f16::from_f32(dq).to_bits().to_le_bytes();
-                                    d[off] = dh[0];
-                                    d[off + 1] = dh[1];
-                                    for (i, &v) in src32.iter().enumerate() {
-                                        d[off + 2 + i] =
-                                            (v * id).round_ties_even() as i32 as i8 as u8;
-                                    }
-                                }
-                            }
-                            DType::Bf16 => {
-                                let df: &mut [u16] = bytemuck::cast_slice_mut(&mut d);
-                                for i in 0..n {
-                                    df[base + i] = half::bf16::from_f32(s[i]).to_bits();
-                                }
-                            }
-                            dt @ (DType::Turbo2 | DType::Turbo3 | DType::Turbo4) => {
-                                // TurboQuant: each 128-elem group (a head_dim slice) → one block
-                                // (L2-norm + WHT + 2/3/4-bit PolarQuant). base/n are 128-aligned (the
-                                // runner gates head_dim%128), so blocks never straddle a write.
-                                debug_assert!(base % 128 == 0 && n % 128 == 0);
-                                let bb = crate::turbo::block_bytes(dt);
-                                let blk0 = base / 128;
-                                for b in 0..n / 128 {
-                                    let off = (blk0 + b) * bb;
-                                    crate::turbo::quantize_block(
-                                        dt,
-                                        &s[b * 128..b * 128 + 128],
-                                        &mut d[off..off + bb],
-                                    );
-                                }
-                            }
-                            dt if crate::kvquant::supported(dt) => {
-                                // Mainline low-bit KV quants (q4_0/q4_1/q5_0/q5_1/iq4_nl): quantize the
-                                // f32 activations into 32-elem blocks. base/n are 32-aligned (kv_align_ok).
-                                debug_assert!(base % 32 == 0 && n % 32 == 0);
-                                let bb = infr_gguf::nbytes(dt, 32);
-                                let off = (base / 32) * bb;
-                                crate::kvquant::quantize_row(
-                                    dt,
-                                    &s[..n],
-                                    &mut d[off..off + n / 32 * bb],
-                                );
-                            }
-                            _ => {
-                                let df: &mut [f32] = bytemuck::cast_slice_mut(&mut d);
-                                df[base..base + n].copy_from_slice(&s[..n]);
-                            }
-                        }
-                    }
-                }
-                Op::Attention {
-                    q,
-                    k_cache,
-                    v_cache,
-                    dst,
-                    rows,
-                    kv_len,
-                    n_head,
-                    n_kv,
-                    head_dim,
-                    scale,
-                    mask,
-                    pos,
-                    sinks,
-                } => {
-                    let (rows, kv_len, nh, nkv, hd) = (
-                        rows as usize,
-                        kv_len as usize,
-                        n_head as usize,
-                        n_kv as usize,
-                        head_dim as usize,
-                    );
-                    let qs = &vals[q.0 as usize];
-                    // K/V live in their persistent buffers (f32); borrow them — attention reads only
-                    // the first `kv_len` rows, never the whole `max_ctx` cache.
-                    let kbuf = bindings.get(k_cache).expect("cpu backend: unbound k_cache");
-                    let vbuf = bindings.get(v_cache).expect("cpu backend: unbound v_cache");
-                    let kguard = cpu_buf(kbuf).read();
-                    let vguard = cpu_buf(vbuf).read();
-                    // Materialize the valid KV rows as f32. K and V pick their cache dtype
-                    // INDEPENDENTLY (f16 matches the GPU's f16 KV; Q8_0 blocks dequant via
-                    // y = d*q) — the inner dot then runs in f32 either way.
-                    //
-                    // SWA ring cache: the cache holds only `cap_rows` rows (window + ubatch — see
-                    // the seam runner's ring sizing) and position j lives at row j % cap_rows.
-                    // The ring only ever recycles rows whose positions the sliding-window mask
-                    // (`lo`) already excludes, so the mapping is exact; on a full-context cache
-                    // kv_len <= cap_rows and everything below is the old identity indexing.
-                    let cap_rows = g.desc(k_cache).numel() / (nkv * hd).max(1);
-                    let need = kv_len.min(cap_rows) * nkv * hd;
-                    let deq = |b: &[u8], dt: DType| -> Vec<f32> {
-                        match dt {
-                            DType::F16 => bytemuck::cast_slice::<u8, u16>(b)[..need]
-                                .iter()
-                                .map(|&x| half::f16::from_bits(x).to_f32())
-                                .collect(),
-                            DType::Q8_0 => crate::dequant_prefix_q8_0(b, need),
-                            // TurboQuant blocks store the WHT-rotated values; dequant + inverse WHT
-                            // recovers the original domain so the f32 SDPA below runs unchanged.
-                            dt @ (DType::Turbo2 | DType::Turbo3 | DType::Turbo4) => {
-                                crate::turbo::dequant_prefix_orig(dt, b, need)
-                            }
-                            // bf16 + mainline low-bit quants: dequant the block-aligned prefix via the
-                            // shared GGUF dequant (only the valid `kv_len` rows, not the whole cache).
-                            DType::Bf16
-                            | DType::Q4_0
-                            | DType::Q4_1
-                            | DType::Q5_0
-                            | DType::Q5_1
-                            | DType::Iq4Nl => {
-                                let pb = infr_gguf::nbytes(dt, need);
-                                infr_gguf::dequant::dequant_block(dt, &b[..pb])
-                                    .expect("cpu backend: KV dequant")
-                            }
-                            _ => bytemuck::cast_slice::<u8, f32>(b)[..need].to_vec(),
-                        }
-                    };
-                    let ks = deq(&kguard, g.desc(k_cache).dtype);
-                    let vs = deq(&vguard, g.desc(v_cache).dtype);
-                    // Per-head attention sinks (V4's `attn_sinks`, `None` everywhere else): one
-                    // extra logit per head in the max AND the denominator, never in the numerator.
-                    // See `Op::Attention::sinks`.
-                    let sk = sinks.map(&weight);
-                    let group = nh / nkv;
-                    // `Causal`/`SlidingWindow` clip the causal END at `abs+1` (per-row, from
-                    // `pos`); `Canvas` (DiffusionGemma denoise — see `AttnMask::Canvas`'s doc)
-                    // ignores `pos` entirely and gives every row the SAME fixed bidirectional
-                    // range `[lo, kv_len)`.
-                    let (window, canvas_lo) = match mask {
-                        AttnMask::Causal => (0usize, None),
-                        AttnMask::SlidingWindow(w) => (w, None),
-                        AttnMask::Canvas { lo } => (0usize, Some(lo)),
-                    };
-                    let mut out = vec![0f32; rows * nh * hd];
-                    // Each (ti, h) pair writes exactly one hd-sized output slice with no
-                    // cross-iteration deps → embarrassingly parallel.  Chunk index i = ti*nh+h.
-                    self.pool().for_chunks_mut(&mut out, hd, 2, &|i, ob_slice| {
-                        let ti = i / nh;
-                        let h = i % nh;
-                        let kvh = h / group;
-                        let qb = (ti * nh + h) * hd;
-                        let abs = pos as usize + ti; // absolute position of this query
-                        let (lo, hi) = match canvas_lo {
-                            // bidirectional: every row attends the same fixed [lo, kv_len).
-                            Some(clo) => (clo, kv_len),
-                            // causal (± SWA): [lo, abs] — SWA clips lo to abs-window+1.
-                            None => {
-                                let lo = if window > 0 && abs + 1 > window {
-                                    abs + 1 - window
-                                } else {
-                                    0
-                                };
-                                (lo, abs + 1)
-                            }
-                        };
-                        let n_keys = hi - lo;
-                        let mut sc = vec![0f32; n_keys];
-                        let mut mx = f32::NEG_INFINITY;
-                        let qrow = &qs[qb..qb + hd];
-                        for (jj, scj) in sc.iter_mut().enumerate() {
-                            let j = lo + jj;
-                            let jr = if cap_rows > 0 { j % cap_rows } else { j };
-                            let kb = (jr * nkv + kvh) * hd;
-                            // 8-accumulator SIMD dot (was a serial per-element f32 chain — kept
-                            // scalar in an earlier campaign only because the reassociation
-                            // flipped a golden hash; the numerics policy now allows it).
-                            *scj = dot(qrow, &ks[kb..kb + hd]) * scale;
-                            mx = mx.max(*scj);
-                        }
-                        // The sink joins the max first (so a dominating sink can't overflow the
-                        // exps), then the denominator — `ggml_compute_forward_soft_max_f32`'s two
-                        // `if (sk)` lines, in that order.
-                        let sink = sk.as_ref().map(|w| w[h]);
-                        if let Some(sv) = sink {
-                            mx = mx.max(sv);
-                        }
-                        let mut l = 0f32;
-                        for &s in &sc {
-                            l += (s - mx).exp();
-                        }
-                        if let Some(sv) = sink {
-                            l += (sv - mx).exp();
-                        }
-                        for (jj, &s) in sc.iter().enumerate() {
-                            let j = lo + jj;
-                            let jr = if cap_rows > 0 { j % cap_rows } else { j };
-                            let p = (s - mx).exp() / l;
-                            let vb = (jr * nkv + kvh) * hd;
-                            // Independent lanes — vectorizes to FMA.
-                            for (o, &v) in ob_slice.iter_mut().zip(&vs[vb..vb + hd]) {
-                                *o = v.mul_add(p, *o);
-                            }
-                        }
-                    });
-                    vals[dst.0 as usize] = out;
-                }
-                Op::GatedAct {
-                    gate,
-                    up,
-                    dst,
-                    rows,
-                    nff,
-                    act,
-                    up_off,
-                    up_stride,
-                    gate_stride,
-                    gate_block_width,
-                    swiglu_clamp,
-                    ..
-                } => {
-                    assert!(
-                        swiglu_clamp.is_none() || !matches!(act, Activation::Sigmoid),
-                        "cpu Op::GatedAct: swiglu_clamp is defined for the gated SiLU/GELU forms \
-                         only (llama.cpp clamps in its LLM_FFN_SILU arm); got {act:?}"
-                    );
-                    let (rows, nff, up_off, up_stride, gate_stride, gate_block_width) = (
-                        rows as usize,
-                        nff as usize,
-                        up_off as usize,
-                        up_stride as usize,
-                        gate_stride as usize,
-                        gate_block_width as usize,
-                    );
-                    let gs = &vals[gate.0 as usize];
-                    let us = &vals[up.0 as usize];
-                    let mut out = vec![0f32; rows * nff];
-                    self.pool().for_chunks_mut(&mut out, nff, 1, &|r, orow| {
-                        let gb = if gate_block_width > 0 || gate_stride > 0 {
-                            r * gate_stride
-                        } else {
-                            r * nff
-                        };
-                        let ub = if up_stride == 0 {
-                            r * nff + up_off
-                        } else {
-                            r * up_stride + up_off
-                        };
-                        for i in 0..nff {
-                            let gi = if gate_block_width > 0 {
-                                let headw = gate_block_width / 2;
-                                let head = i / headw;
-                                let off = i % headw;
-                                gb + head * gate_block_width + headw + off
-                            } else {
-                                gb + i
-                            };
-                            orow[i] = gated_act_fn(act, swiglu_clamp, gs[gi], us[ub + i]);
-                        }
-                    });
-                    vals[dst.0 as usize] = out;
-                }
-                Op::GatedActFused {
-                    gu,
-                    dst,
-                    rows,
-                    nff,
-                    act,
-                    swiglu_clamp,
-                } => {
-                    assert!(
-                        swiglu_clamp.is_none() || !matches!(act, Activation::Sigmoid),
-                        "cpu Op::GatedActFused: swiglu_clamp is defined for the gated SiLU/GELU \
-                         forms only (llama.cpp clamps in its LLM_FFN_SILU arm); got {act:?}"
-                    );
-                    // Combined [rows, 2*nff] gate|up buffer: gate half first, up half second. Rows
-                    // are independent — spin-pool over rows, bit-identical to the serial version.
-                    let (rows, nff) = (rows as usize, nff as usize);
-                    let gus = &vals[gu.0 as usize];
-                    let mut out = vec![0f32; rows * nff];
-                    self.pool().for_chunks_mut(&mut out, nff, 1, &|r, orow| {
-                        let gb = r * 2 * nff;
-                        for i in 0..nff {
-                            orow[i] =
-                                gated_act_fn(act, swiglu_clamp, gus[gb + i], gus[gb + nff + i]);
-                        }
-                    });
-                    vals[dst.0 as usize] = out;
-                }
-                Op::Add { a, b, dst, n } => {
-                    let n = n as usize;
-                    // Elementwise with no cross-element dependency — chunked spin-pool, bit-
-                    // identical. (The oldest form CLONED the whole `a` vector, then added serially:
-                    // a ~0.7 MB memcpy + a one-thread loop per Add while 31 threads slept.)
-                    let av = &vals[a.0 as usize];
-                    let bv = &vals[b.0 as usize];
-                    let mut out = vec![0f32; n];
-                    self.pool().for_chunks_mut(&mut out, 4096, 4, &|c, oc| {
-                        let base = c * 4096;
-                        for (i, o) in oc.iter_mut().enumerate() {
-                            *o = av[base + i] + bv[base + i];
-                        }
-                    });
-                    vals[dst.0 as usize] = out;
-                }
-                // Broadcast bias: add the length-`n` `bias` to each of `rows` rows (Qwen2 q/k/v).
-                Op::AddBias {
-                    x,
-                    bias,
-                    dst,
-                    rows,
-                    n,
-                } => {
-                    let (rows, n) = (rows as usize, n as usize);
-                    let xs = &vals[x.0 as usize];
-                    let bv = weight(bias); // bias is a bound weight, not an activation
-                                           // Rows independent — spin-pool over rows, bit-identical (no whole-input clone).
-                    let mut out = vec![0f32; rows * n];
-                    self.pool().for_chunks_mut(&mut out, n, 1, &|r, orow| {
-                        for (c, o) in orow.iter_mut().enumerate() {
-                            *o = xs[r * n + c] + bv[c];
-                        }
-                    });
-                    vals[dst.0 as usize] = out;
-                }
-                Op::Scale { x, dst, s, n } => {
-                    let n = n as usize;
-                    let xs = &vals[x.0 as usize];
-                    // Elementwise — chunked spin-pool, bit-identical (no whole-input clone).
-                    let mut out = vec![0f32; n];
-                    self.pool().for_chunks_mut(&mut out, 4096, 4, &|c, oc| {
-                        let base = c * 4096;
-                        for (i, o) in oc.iter_mut().enumerate() {
-                            *o = xs[base + i] * s;
-                        }
-                    });
-                    vals[dst.0 as usize] = out;
-                }
-                // Broadcast multiply: the length-`n` `vec` scales every one of `rows` rows
-                // (diffusion-gemma's router input scale — the multiplicative twin of `AddBias`).
-                Op::MulVec {
-                    x,
-                    vec: vecid,
-                    dst,
-                    rows,
-                    n,
-                } => {
-                    let (rows, n) = (rows as usize, n as usize);
-                    let xs = &vals[x.0 as usize];
-                    let vv = weight(vecid); // vec is a bound weight, not an activation
-                                            // Rows independent — spin-pool over rows, bit-identical (no whole-input clone).
-                    let mut out = vec![0f32; rows * n];
-                    self.pool().for_chunks_mut(&mut out, n, 1, &|r, orow| {
-                        for (c, o) in orow.iter_mut().enumerate() {
-                            *o = xs[r * n + c] * vv[c];
-                        }
-                    });
-                    vals[dst.0 as usize] = out;
-                }
-                // qwen35moe shared-expert combine: `moe` (routed-MoE output) + sigmoid(`gate[r]`) *
-                // `shexp` (the shared expert's own dense FFN output), row-broadcast — see the
-                // `Op::MoeSharedExpertAdd` doc. Rows independent — spin-pool over rows, mirrors
-                // `Op::MulVec` above (bit-identical, no whole-input clone).
-                Op::MoeSharedExpertAdd {
-                    moe,
-                    shexp,
-                    gate,
-                    dst,
-                    rows,
-                    n,
-                } => {
-                    let (rows, n) = (rows as usize, n as usize);
-                    let mv = &vals[moe.0 as usize];
-                    let sv = &vals[shexp.0 as usize];
-                    let gv = &vals[gate.0 as usize]; // [rows] raw pre-sigmoid logits
-                    let mut out = vec![0f32; rows * n];
-                    self.pool().for_chunks_mut(&mut out, n, 1, &|r, orow| {
-                        let g = 1.0 / (1.0 + (-gv[r]).exp());
-                        for (c, o) in orow.iter_mut().enumerate() {
-                            *o = mv[r * n + c] + g * sv[r * n + c];
-                        }
-                    });
-                    vals[dst.0 as usize] = out;
-                }
-                Op::Softcap { x, dst, cap, n } => {
-                    let n = n as usize;
-                    let xs = &vals[x.0 as usize];
-                    // Pure elementwise map (no cross-element dependency) — safe to fan out over
-                    // rayon with ZERO numeric change. At the lm_head's shape (256 rows × 262144
-                    // vocab = ~67M `tanh` calls) this was the single most expensive scalar loop in
-                    // the interpreter outside `Op::Linear`/`Op::MoeFfn`.
-                    // Chunked (not per-element zip — 67M one-element items is pure plumbing).
-                    let mut out = vec![0f32; n];
-                    self.pool().for_chunks_mut(&mut out, 4096, 4, &|c, oc| {
-                        let base = c * 4096;
-                        for (i, o) in oc.iter_mut().enumerate() {
-                            *o = cap * (xs[base + i] / cap).tanh();
-                        }
-                    });
-                    vals[dst.0 as usize] = out;
-                }
-                Op::EmbedGather {
-                    ids,
-                    table,
-                    dst,
-                    rows,
-                    ne,
-                    scale,
-                } => {
-                    // Dequantize the selected rows straight from the raw (mmap'd) table bytes —
-                    // identical math to the load-time dequant that used to build the host f32
-                    // table, so outputs are bit-equal to the old host-embed path.
-                    let (rows, ne) = (rows as usize, ne as usize);
-                    let buf = bindings.get(table).expect("cpu backend: unbound Weight");
-                    let bytes = cpu_buf(buf).read();
-                    let dt = g.desc(table).dtype;
-                    let total_rows = g.desc(table).numel() / ne;
-                    let bpr = bytes.len() / total_rows;
-                    let ids_v = vals[ids.0 as usize].clone();
-                    let mut out = vec![0f32; rows * ne];
-                    for r in 0..rows {
-                        let tok = ids_v[r] as usize;
-                        let row = bytes_to_f32(&bytes[tok * bpr..(tok + 1) * bpr], dt);
-                        for (o, v) in out[r * ne..(r + 1) * ne].iter_mut().zip(&row) {
-                            *o = v * scale;
-                        }
-                    }
-                    vals[dst.0 as usize] = out;
-                }
-                Op::Sample {
-                    x,
-                    u,
-                    dst,
-                    n,
-                    top_k,
-                    temp,
-                    top_p,
-                } => {
-                    // Device-side stochastic sampling — see `sample_token` (top_k == 0 = no
-                    // truncation; the uniform draw is factored out into the 1-float `u` input).
-                    let logits = &vals[x.0 as usize][..n as usize];
-                    let uu = vals[u.0 as usize][0];
-                    let tok = sample_token(logits, uu, top_k as usize, temp, top_p);
-                    vals[dst.0 as usize] = vec![f32::from_bits(tok)];
-                }
-                Op::Argmax { x, dst, n, rows } => {
-                    // Greedy device-side sampling: strict `>` keeps the lowest index on ties —
-                    // identical to the host sampler's argmax (per row). Each id is stored as a
-                    // u32 bit-pattern in the f32 slot (the graph's only tensor dtype). rows == 1
-                    // is the decode loop; rows > 1 is the MTP verify accept (issue #31).
-                    let n = n as usize;
-                    let mut out = Vec::with_capacity(rows as usize);
-                    for r in 0..rows as usize {
-                        let xs = &vals[x.0 as usize][r * n..(r + 1) * n];
-                        let mut best = f32::NEG_INFINITY;
-                        let mut bi = 0u32;
-                        for (i, &v) in xs.iter().enumerate() {
-                            if v > best {
-                                best = v;
-                                bi = i as u32;
-                            }
-                        }
-                        out.push(f32::from_bits(bi));
-                    }
-                    vals[dst.0 as usize] = out;
-                }
-                Op::ArgmaxProb {
-                    x,
-                    dst_id,
-                    dst_prob,
-                    n,
-                } => {
-                    // Exact reference: this MUST match `infr_llama::mtp::top1_softmax` bit-for-bit
-                    // (same strict-`>` argmax scan, then the SAME left-to-right `sum_j
-                    // exp(x[j]-max)` accumulation order) — the CPU backend is the golden oracle the
-                    // GPU two-stage reduction is checked against (`mtp_head_cpu_vulkan_parity`).
-                    let n = n as usize;
-                    let xs = &vals[x.0 as usize][0..n];
-                    let mut best = f32::NEG_INFINITY;
-                    let mut bi = 0u32;
-                    for (i, &v) in xs.iter().enumerate() {
-                        if v > best {
-                            best = v;
-                            bi = i as u32;
-                        }
-                    }
-                    let z: f32 = xs.iter().map(|&v| (v - best).exp()).sum();
-                    vals[dst_id.0 as usize] = vec![f32::from_bits(bi)];
-                    vals[dst_prob.0 as usize] = vec![1.0 / z];
-                }
-                Op::Copy {
-                    src,
-                    src_off,
-                    dst,
-                    dst_off,
-                    n,
-                } => {
-                    let (so, dof, n) = (src_off as usize, dst_off as usize, n as usize);
-                    if src.0 == dst.0 {
-                        // Aliasing copy within one tensor: a temp is required (can't borrow the
-                        // same Vec mutably and immutably). Clone only the read window.
-                        let s = vals[src.0 as usize][so..so + n].to_vec();
-                        vals[dst.0 as usize][dof..dof + n].copy_from_slice(&s);
-                    } else {
-                        let (s, d) = borrow_two_mut(&mut vals, src.0 as usize, dst.0 as usize);
-                        d[dof..dof + n].copy_from_slice(&s[so..so + n]);
-                    }
-                }
-                Op::CopyStrided {
-                    src,
-                    src_off,
-                    src_stride,
-                    dst,
-                    dst_off,
-                    dst_stride,
-                    rows,
-                    n,
-                } => {
-                    let (so, ss, dof, ds, n) = (
-                        src_off as usize,
-                        src_stride as usize,
-                        dst_off as usize,
-                        dst_stride as usize,
-                        n as usize,
-                    );
-                    if src.0 == dst.0 {
-                        // Aliasing strided copy: clone the source rows (can't hold &s and &mut d on
-                        // one Vec). Rare — kept correct rather than fast.
-                        let s = vals[src.0 as usize].clone();
-                        let d = &mut vals[dst.0 as usize];
-                        for r in 0..rows as usize {
-                            d[dof + r * ds..dof + r * ds + n]
-                                .copy_from_slice(&s[so + r * ss..so + r * ss + n]);
-                        }
-                    } else {
-                        let (s, d) = borrow_two_mut(&mut vals, src.0 as usize, dst.0 as usize);
-                        for r in 0..rows as usize {
-                            d[dof + r * ds..dof + r * ds + n]
-                                .copy_from_slice(&s[so + r * ss..so + r * ss + n]);
-                        }
-                    }
-                }
-                Op::MoeFfn {
-                    x,
-                    router_x,
-                    router,
-                    gate_exps,
-                    up_exps,
-                    down_exps,
-                    down_scale,
-                    fused_gate_up,
-                    dst,
-                    ne,
-                    n_expert,
-                    n_used,
-                    n_ff_exp,
-                    scale,
-                    act,
-                    gating,
-                    norm_w,
-                    weight_before,
-                    ep_band: _, // EP is a Vulkan-only path; the CPU reference always runs full-expert
-                    exp_probs_b,
-                    n_expert_groups,
-                    n_expert_groups_used,
-                    expert_ids,
-                    swiglu_clamp,
-                } => {
-                    // `weight_before` folds the routing weight into gate/up BEFORE the activation,
-                    // so a clamp alongside it would clamp the weighted values — a combination no
-                    // reference defines (llama4 has no clamp, V4 has no weight_before).
-                    assert!(
-                        swiglu_clamp.is_none()
-                            || (!matches!(act, Activation::Sigmoid) && !weight_before),
-                        "cpu Op::MoeFfn: swiglu_clamp is defined for the gated SiLU/GELU forms \
-                         with output-side weighting only (llama.cpp clamps in its LLM_FFN_SILU \
-                         arm); got act={act:?} weight_before={weight_before}"
-                    );
-                    // Hash routing supplies the selection outright, so the two SELECTION-only
-                    // inputs have nothing left to act on — llama.cpp nulls `exp_probs_b` on a hash
-                    // layer for exactly this reason. Refuse rather than ignore them silently.
-                    assert!(
-                        expert_ids.is_none() || (exp_probs_b.is_none() && n_expert_groups <= 1),
-                        "cpu Op::MoeFfn: expert_ids (hash routing) supplies the selection, so \
-                         exp_probs_b (bias: {}) and group routing (groups: {n_expert_groups}) \
-                         have nothing to select — they must be absent",
-                        exp_probs_b.is_some(),
-                    );
-                    let (ne, n_expert, n_used, nffx) = (
-                        ne as usize,
-                        n_expert as usize,
-                        n_used as usize,
-                        n_ff_exp as usize,
-                    );
-                    let xs = vals[x.0 as usize].clone();
-                    // `router_x` is usually the SAME tensor as `x` (qwen3moe); diffusion-gemma binds
-                    // a differently-normalized row (see the `Op::MoeFfn` doc). Clone independently —
-                    // it may legitimately be a different handle with its own row layout.
-                    let rxs = vals[router_x.0 as usize].clone();
-                    // `x` may hold several rows (the seam's batched prefill): route + run the
-                    // expert FFN independently per row — the reference semantics for the GPU
-                    // adapter's GPU-routed batched form.
-                    let rows = xs.len() / ne;
-                    let rbuf = bindings.get(router).expect("cpu backend: unbound router");
-                    let gbuf = bindings
-                        .get(gate_exps)
-                        .expect("cpu backend: unbound gate_exps");
-                    let dbuf = bindings
-                        .get(down_exps)
-                        .expect("cpu backend: unbound down_exps");
-                    let rbytes = cpu_buf(rbuf).read();
-                    let gb = cpu_buf(gbuf).read();
-                    let db = cpu_buf(dbuf).read();
-                    let rdt = g.desc(router).dtype;
-                    let gdt = g.desc(gate_exps).dtype;
-                    let ddt = g.desc(down_exps).dtype;
-                    // Fused: `gate_exps` holds BOTH roles ([ne, 2*n_ff_exp, n_expert], gate rows
-                    // first); split gets its own separate up_exps/up buffer.
-                    let (ub, udt) = if fused_gate_up {
-                        (None, gdt)
-                    } else {
-                        let ubuf = bindings.get(up_exps).expect("cpu backend: unbound up_exps");
-                        (Some(cpu_buf(ubuf).read()), g.desc(up_exps).dtype)
-                    };
-                    let gst = gb.len() / n_expert;
-                    let ust = ub.as_ref().map(|b| b.len() / n_expert);
-                    let dst_ = db.len() / n_expert;
-                    let dscale = down_scale.map(&weight); // per-expert scale [n_expert], if any
-
-                    // ── Router: ONE batched matvec over every row (router_x is tiny — [n_expert, ne]
-                    // — so this alone replaces what used to be `rows` separate re-dequants of it),
-                    // then a per-row softmax + top-`n_used` selection (independent per row, so
-                    // parallel over rows is safe).
-                    // Whole-call gate — see expert_matvec_batch's param doc. REFERENCE mode
-                    // (`CpuBackend::reference`) forces every bank onto `ActsKind::Raw`, i.e. the
-                    // f32-activation path decode (rows == 1) already takes, so an oracle run has
-                    // no int8-activation error anywhere.
-                    let int8_ok = rows >= 2 && !reference;
-                    let pool = self.pool();
-                    // Router GEMM on the pool: serial it was 12-20ms/layer at 512 rows (134M MAC)
-                    // — long enough that spinning pool workers SMT-throttled it, which is where
-                    // qwen3moe's phase-3 prefill regression hid (per-op MoeFfn time had IMPROVED).
-                    let logits_all: Vec<f32> = {
-                        let r_kind = expert_acts_kind(rdt, ne, int8_ok);
-                        let rq8: Vec<Q8> = if r_kind == ActsKind::Super {
-                            pool.collect(rows, &|r| quantize_q8(&rxs[r * ne..r * ne + ne]))
-                        } else {
-                            Vec::new()
-                        };
-                        let rq832: Vec<Q8x32> = if r_kind == ActsKind::Blk32 {
-                            pool.collect(rows, &|r| quantize_q8_32(&rxs[r * ne..r * ne + ne]))
-                        } else {
-                            Vec::new()
-                        };
-                        let racts = match r_kind {
-                            ActsKind::Super => ExpertActs::Super(&rq8),
-                            ActsKind::Blk32 => ExpertActs::Blk32(&rq832),
-                            ActsKind::Raw => ExpertActs::Raw(&rxs),
-                        };
-                        let mut lt = vec![0f32; n_expert * rows]; // o-major
-                        pool.for_chunks_mut(&mut lt, 8 * rows, 1, &|c, dst| {
-                            let o0 = c * 8;
-                            let o1 = (o0 + 8).min(n_expert);
-                            expert_gemm_range(
-                                &rbytes, rdt, ne, n_expert, &racts, None, o0, o1, dst,
-                            );
-                        });
-                        let mut logits = vec![0f32; rows * n_expert];
-                        pool.for_chunks_mut(&mut logits, n_expert, 4, &|r, lrow| {
-                            for (o, dst) in lrow.iter_mut().enumerate() {
-                                *dst = lt[o * rows + r];
-                            }
-                        });
-                        logits
-                    };
-                    struct RouteRow {
-                        /// Selected experts, sorted by DESCENDING router prob — the same order the
-                        /// original per-row loop accumulated in. On a HASH-routed layer these are
-                        /// the supplied ids in their table order instead (nothing sorts them).
-                        idx: Vec<usize>,
-                        /// Final per-expert weight (renormalized top-k prob × `scale`), aligned to `idx`.
-                        w: Vec<f32>,
-                    }
-                    // DeepSeek V4 hash routing: the selection arrives as an already-gathered
-                    // `[rows, n_used]` I32 tensor, widened to f32 by `bytes_to_f32` like every
-                    // other integer input, so every selection step below is SKIPPED, not computed
-                    // and overwritten. The router GEMM above still ran: llama.cpp's `build_moe_ffn`
-                    // takes the routing WEIGHTS from `ggml_get_rows(probs, selected_experts)` even
-                    // when the ids are supplied, so the probs are still needed.
-                    let hash_ids: Option<Vec<f32>> = expert_ids.map(|id| {
-                        let v = vals[id.0 as usize].clone();
-                        assert!(
-                            v.len() >= rows * n_used,
-                            "cpu Op::MoeFfn: expert_ids holds {} slots but the op routes {rows} \
-                             rows × {n_used} experts",
-                            v.len(),
-                        );
-                        v
-                    });
-                    let routes: Vec<RouteRow> = pool.collect(rows, &|r| {
-                        let logits = &logits_all[r * n_expert..r * n_expert + n_expert];
-                        // Router probabilities: softmax over all experts (qwen3moe/…) or a per-expert
-                        // sigmoid (llama4). Both are monotone in the logit, so the top-`n_used`
-                        // selection is identical either way (llama4 selects by raw logits — same set).
-                        let probs: Vec<f32> = match gating {
-                            MoeGating::Softmax => {
-                                let maxl = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                                let mut p: Vec<f32> =
-                                    logits.iter().map(|&v| (v - maxl).exp()).collect();
-                                let psum: f32 = p.iter().sum();
-                                for v in p.iter_mut() {
-                                    *v /= psum;
-                                }
-                                p
-                            }
-                            MoeGating::Sigmoid => {
-                                logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect()
-                            }
-                            MoeGating::SqrtSoftplus => {
-                                // sqrt(softplus(x)) = sqrt(ln(1 + exp(x))). Monotone like sigmoid;
-                                // top-k-by-logit picks the same set.
-                                logits
-                                    .iter()
-                                    .map(|&v| {
-                                        let sp = if v > 20.0 {
-                                            v
-                                        } else {
-                                            (1.0_f32 + v.exp()).ln()
-                                        };
-                                        sp.sqrt()
-                                    })
-                                    .collect()
-                            }
-                        };
-                        let idx: Vec<usize> = if let Some(hids) = &hash_ids {
-                            // Hash-routed (V4): the token's table row IS the selection. Everything
-                            // the `else` branch computes — the biased copy, the group scores, the
-                            // sort — exists only to RANK experts, so on this path none of it runs
-                            // at all rather than running and being overwritten.
-                            (0..n_used)
-                                .map(|k| {
-                                    let e = hids[r * n_used + k] as usize;
-                                    assert!(
-                                        e < n_expert,
-                                        "cpu Op::MoeFfn: hash-routed expert id {e} at (row {r}, \
-                                         slot {k}) is past n_expert {n_expert} — the ids did not \
-                                         come from a matching ffn_gate_tid2eid table"
-                                    );
-                                    e
-                                })
-                                .collect()
-                        } else {
-                            // DeepSeek V2+: router bias for SELECTION only — add to a copy used for
-                            // top-k selection; original probs still used for per-expert weights.
-                            let mut sel_probs: Vec<f32> = if let Some(epb) = exp_probs_b {
-                                let epb_w = weight(epb);
-                                probs
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(e, &p)| p + epb_w[e])
-                                    .collect()
-                            } else {
-                                probs.clone()
-                            };
-                            // DeepSeek V3+: group-limited routing — per-group top-2, top groups,
-                            // mask the rest to -inf (matching llama.cpp `build_moe_ffn`).
-                            if n_expert_groups > 1 && n_expert_groups_used > 0 {
-                                let n_exp_per_group = n_expert / n_expert_groups as usize;
-                                let ng = n_expert_groups as usize;
-                                let ng_used = n_expert_groups_used as usize;
-                                // Compute per-group score: sum of top-2 within each group.
-                                let mut gscores = vec![f32::NEG_INFINITY; ng];
-                                for g in 0..ng {
-                                    let base = g * n_exp_per_group;
-                                    let mut best = [f32::NEG_INFINITY; 2];
-                                    for &s in &sel_probs[base..base + n_exp_per_group] {
-                                        if s > best[0] {
-                                            best[1] = best[0];
-                                            best[0] = s;
-                                        } else if s > best[1] {
-                                            best[1] = s;
-                                        }
-                                    }
-                                    gscores[g] = best[0] + best[1];
-                                }
-                                // Top ng_used groups by score.
-                                let mut gidx: Vec<usize> = (0..ng).collect();
-                                gidx.sort_by(|&a, &b| gscores[b].partial_cmp(&gscores[a]).unwrap());
-                                gidx.truncate(ng_used);
-                                // Mask non-chosen groups to -inf.
-                                let mut chosen = vec![false; ng];
-                                for &g in &gidx {
-                                    chosen[g] = true;
-                                }
-                                for g in 0..ng {
-                                    if !chosen[g] {
-                                        for s in sel_probs
-                                            [g * n_exp_per_group..(g + 1) * n_exp_per_group]
-                                            .iter_mut()
-                                        {
-                                            *s = f32::NEG_INFINITY;
-                                        }
-                                    }
-                                }
-                            }
-                            let mut idx: Vec<usize> = (0..n_expert).collect();
-                            idx.sort_by(|&a, &b| sel_probs[b].partial_cmp(&sel_probs[a]).unwrap());
-                            idx.truncate(n_used);
-                            idx
-                        };
-                        // `norm_w`: renormalize the selected weights to sum to 1 before scaling
-                        // (softmax MoE); llama4 uses the raw sigmoid prob × scale (no renorm).
-                        // Hash routing changes nothing here — llama.cpp reads the weights out of
-                        // the same unbiased `probs` at the selected ids on either path.
-                        let w: Vec<f32> = if norm_w {
-                            let wsum: f32 = idx.iter().map(|&e| probs[e]).sum::<f32>().max(1e-20);
-                            idx.iter().map(|&e| probs[e] / wsum * scale).collect()
-                        } else {
-                            idx.iter().map(|&e| probs[e] * scale).collect()
-                        };
-                        RouteRow { idx, w }
-                    });
-
-                    // ── Phase 3 (threadpool restructure): the per-expert rayon fan-out became a
-                    // STAGED pipeline of flat task lists on the spin-pool — the same design the
-                    // Vulkan backend's single-dispatch-per-stage batched MoE uses. Work is
-                    // reordered, never re-derived: every kernel sees the same bytes in the same
-                    // per-output order as the old per-expert calls, so outputs stay bit-identical
-                    // (the (row, rank) bookkeeping below replays the original per-row summation
-                    // order exactly like the old `row_slots` scatter did).
-                    //
-                    // pair = one (row → expert) routing, grouped contiguously by expert:
-                    let mut buckets: Vec<(usize, usize, usize)> = Vec::new(); // (expert, p0, count)
-                    let mut pair_row: Vec<usize> = Vec::new();
-                    let mut pair_bucket: Vec<u32> = Vec::new();
-                    let mut pair_local: Vec<u32> = Vec::new();
-                    // llama4 `weight_before_ffn`: the routing weight per (row→expert) pair, folded
-                    // into that pair's gate/up activations (stage C) instead of the output (stage E).
-                    let mut pair_w: Vec<f32> = Vec::new();
-                    // slot_pair[r][rank] = flat pair index — stage E's replay map.
-                    let mut slot_pair: Vec<Vec<usize>> = routes
-                        .iter()
-                        .map(|rr| vec![usize::MAX; rr.idx.len()])
-                        .collect();
-                    {
-                        let mut expert_tasks: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_expert];
-                        for (r, rr) in routes.iter().enumerate() {
-                            for (rank, &e) in rr.idx.iter().enumerate() {
-                                expert_tasks[e].push((r, rank));
-                            }
-                        }
-                        for (e, tasks) in expert_tasks.iter().enumerate() {
-                            if tasks.is_empty() {
-                                continue;
-                            }
-                            let p0 = pair_row.len();
-                            for (i, &(r, rank)) in tasks.iter().enumerate() {
-                                slot_pair[r][rank] = pair_row.len();
-                                pair_row.push(r);
-                                pair_bucket.push(buckets.len() as u32);
-                                pair_local.push(i as u32);
-                                pair_w.push(routes[r].w[rank]);
-                            }
-                            buckets.push((e, p0, pair_row.len() - p0));
-                        }
-                    }
-                    let n_pairs = pair_row.len();
-                    // `debug.moe_counts`: print the REAL per-expert row-count distribution
-                    // for this chunk/layer (this CPU interpreter's top-k routing is bit-identical
-                    // to the GPU's, so this is a host-side stand-in for reading the GPU's own
-                    // counts/offsets buffers without a mid-graph readback). Used to check whether
-                    // `matmul_mmq_experts`' BM=32/64 row-tile heuristic (recorder.rs,
-                    // MOE_EXPERT_SMALL_TILE_AVG_ROWS) — picked against a MEAN-BALANCED synthetic
-                    // distribution — still holds up against real (possibly skewed) routing.
-                    // `debug.moe_counts_dump` additionally dumps the raw
-                    // per-expert counts array (for feeding into an isolated GPU tile-choice bench,
-                    // e.g. `moe_expert_row_tile_bench_real_skew` in infr-vulkan's gemm_bench.rs).
-                    if moe_counts {
-                        let mut counts = vec![0usize; n_expert];
-                        for &(e, _, c) in buckets.iter() {
-                            counts[e] = c;
-                        }
-                        let mut sorted = counts.clone();
-                        sorted.sort_unstable();
-                        let sum: usize = counts.iter().sum();
-                        let max = *sorted.last().unwrap_or(&0);
-                        let min = *sorted.first().unwrap_or(&0);
-                        let mean = sum as f64 / n_expert as f64;
-                        let p50 = sorted[n_expert / 2];
-                        let p90 = sorted[(n_expert * 9) / 10];
-                        let nz = counts.iter().filter(|&&c| c > 0).count();
-                        let buckets_hist = [0usize, 4, 8, 16, 24, 32, 48, 64, usize::MAX];
-                        let mut hist = vec![0usize; buckets_hist.len() - 1];
-                        for &c in counts.iter() {
-                            for w in 0..buckets_hist.len() - 1 {
-                                if c >= buckets_hist[w] && c < buckets_hist[w + 1] {
-                                    hist[w] += 1;
-                                    break;
-                                }
-                            }
-                        }
-                        let waste = |bm: usize| -> usize {
-                            counts
-                                .iter()
-                                .map(|&c| c.div_ceil(bm).max(1) * bm - c)
-                                .sum::<usize>()
-                        };
-                        let real_tiles = |bm: usize| -> usize {
-                            counts.iter().map(|&c| c.div_ceil(bm)).sum::<usize>()
-                        };
-                        // per-expert OPTIMAL tile from {16,32,64} (min waste, tie -> larger BM
-                        // for fewer real tiles / less fixed per-workgroup overhead):
-                        let opt_waste: usize = counts
-                            .iter()
-                            .map(|&c| {
-                                [16usize, 32, 64]
-                                    .iter()
-                                    .map(|&bm| c.div_ceil(bm).max(1) * bm - c)
-                                    .min()
-                                    .unwrap()
-                            })
-                            .sum();
-                        tracing::info!(
-                            "MOE_COUNTS rows={rows} n_expert={n_expert} n_used={n_used} \
-                             n_pairs={n_pairs} nonzero={nz} min={min} max={max} mean={mean:.2} \
-                             p50={p50} p90={p90} hist(0-3,4-7,8-15,16-23,24-31,32-47,48-63,64+)={hist:?} \
-                             waste16={} waste32={} waste64={} waste_opt={opt_waste} \
-                             tiles16={} tiles32={} tiles64={}",
-                            waste(16),
-                            waste(32),
-                            waste(64),
-                            real_tiles(16),
-                            real_tiles(32),
-                            real_tiles(64),
-                        );
-                        if moe_counts_dump {
-                            tracing::info!("MOE_COUNTS_RAW {counts:?}");
-                        }
-                    }
-                    let out_gu = if fused_gate_up { 2 * nffx } else { nffx };
-                    // o-major output offsets per bucket for the gate_up / down GEMM stages.
-                    let mut gu_off = vec![0usize; buckets.len() + 1];
-                    let mut d_off = vec![0usize; buckets.len() + 1];
-                    for (b, &(_, _, count)) in buckets.iter().enumerate() {
-                        gu_off[b + 1] = gu_off[b] + out_gu * count;
-                        d_off[b + 1] = d_off[b] + ne * count;
-                    }
-                    // 8-aligned o-chunks (64 rows) per bucket — the flat GEMM task list. Dynamic
-                    // claiming spreads a straggler expert's chunks over every idle thread, which
-                    // replaces both the old per-expert fan-out AND its nested straggler split.
-                    let gemm_tasks = |out_f: usize| -> Vec<(u32, u32, u32)> {
-                        let mut t = Vec::new();
-                        for b in 0..buckets.len() as u32 {
-                            let mut o = 0u32;
-                            while (o as usize) < out_f {
-                                let o1 = (o + 64).min(out_f as u32);
-                                t.push((b, o, o1));
-                                o = o1;
-                            }
-                        }
-                        t
-                    };
-
-                    // ── Stage A: gate/up activations, quantized ONCE per distinct row (the old
-                    // per-expert gather re-quantized a row for every expert it routed to), then
-                    // cloned per pair so each bucket owns a contiguous slice.
-                    let t_a = std::time::Instant::now();
-                    let g_kind = expert_acts_kind(gdt, ne, int8_ok);
-                    let u_kind = if fused_gate_up {
-                        g_kind
-                    } else {
-                        expert_acts_kind(udt, ne, int8_ok)
-                    };
-                    let need = |k: ActsKind| g_kind == k || u_kind == k;
-                    let q8_pairs: Vec<Q8> = if need(ActsKind::Super) {
-                        let q8_rows: Vec<Q8> =
-                            pool.collect(rows, &|r| quantize_q8(&xs[r * ne..r * ne + ne]));
-                        pool.collect(n_pairs, &|p| q8_rows[pair_row[p]].clone())
-                    } else {
-                        Vec::new()
-                    };
-                    let q832_pairs: Vec<Q8x32> = if need(ActsKind::Blk32) {
-                        let q_rows: Vec<Q8x32> =
-                            pool.collect(rows, &|r| quantize_q8_32(&xs[r * ne..r * ne + ne]));
-                        pool.collect(n_pairs, &|p| q_rows[pair_row[p]].clone())
-                    } else {
-                        Vec::new()
-                    };
-                    let xin_pairs: Vec<f32> = if need(ActsKind::Raw) {
-                        let mut v = vec![0f32; n_pairs * ne];
-                        pool.for_chunks_mut(&mut v, ne, 4, &|p, dstrow| {
-                            dstrow.copy_from_slice(&xs[pair_row[p] * ne..pair_row[p] * ne + ne]);
-                        });
-                        v
-                    } else {
-                        Vec::new()
-                    };
-                    let acts_for = |k: ActsKind, b: usize| -> ExpertActs {
-                        let (_, p0, count) = buckets[b];
-                        match k {
-                            ActsKind::Super => ExpertActs::Super(&q8_pairs[p0..p0 + count]),
-                            ActsKind::Blk32 => ExpertActs::Blk32(&q832_pairs[p0..p0 + count]),
-                            ActsKind::Raw => {
-                                ExpertActs::Raw(&xin_pairs[p0 * ne..(p0 + count) * ne])
-                            }
-                        }
-                    };
-                    let t_gather = t_a.elapsed();
-
-                    // ── Stage B: gate_up GEMMs, o-major per bucket. Cached ilv packs (fused Q4_K
-                    // + VNNI only, exactly the old gate) are fetched per bucket up front.
-                    let t_b = std::time::Instant::now();
-                    #[cfg(target_arch = "x86_64")]
-                    let gu_packs: Vec<Option<std::sync::Arc<Q4kPack>>> = {
-                        let packable = int8_ok
-                            && fused_gate_up
-                            && gdt == DType::Q4K
-                            && ne.is_multiple_of(256)
-                            && (2 * nffx).is_multiple_of(8)
-                            && is_x86_feature_detected!("avx512bw")
-                            && is_x86_feature_detected!("avx512vnni");
-                        if packable {
-                            pool.collect(buckets.len(), &|b| {
-                                let e = buckets[b].0;
-                                // Keyed by the bank buffer's uid + this expert's byte band inside
-                                // it, never the slice address — see `repack::PackKey`.
-                                Some(self.q4k_pack_for(
-                                    (cpu_buf(gbuf).uid, e * gst, gst),
-                                    &gb[e * gst..(e + 1) * gst],
-                                    ne,
-                                    2 * nffx,
-                                ))
-                            })
-                        } else {
-                            vec![None; buckets.len()]
-                        }
-                    };
-                    #[cfg(not(target_arch = "x86_64"))]
-                    let gu_packs: Vec<Option<std::sync::Arc<Q4kPack>>> = vec![None; buckets.len()];
-                    let mut gu_all = vec![0f32; gu_off[buckets.len()]];
-                    let mut up_all: Vec<f32> = if fused_gate_up {
-                        Vec::new()
-                    } else {
-                        vec![0f32; gu_off[buckets.len()]]
-                    };
-                    {
-                        let tasks = gemm_tasks(out_gu);
-                        let gu_ptr = pool::SendPtr::new(gu_all.as_mut_ptr());
-                        pool.run(tasks.len(), &|t| {
-                            let (b, o0, o1) = tasks[t];
-                            let (b, o0, o1) = (b as usize, o0 as usize, o1 as usize);
-                            let (e, _, count) = buckets[b];
-                            // SAFETY: (bucket, o-range) slices of gu_all are disjoint per task.
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    gu_ptr.get().add(gu_off[b] + o0 * count),
-                                    (o1 - o0) * count,
-                                )
-                            };
-                            expert_gemm_range(
-                                &gb[e * gst..(e + 1) * gst],
-                                gdt,
-                                ne,
-                                out_gu,
-                                &acts_for(g_kind, b),
-                                gu_packs[b].as_deref(),
-                                o0,
-                                o1,
-                                dst,
-                            );
-                        });
-                        if !fused_gate_up {
-                            let ub = ub.as_ref().expect("split gate/up: up_exps missing");
-                            let ust = ust.expect("split gate/up: up stride missing");
-                            let up_ptr = pool::SendPtr::new(up_all.as_mut_ptr());
-                            pool.run(tasks.len(), &|t| {
-                                let (b, o0, o1) = tasks[t];
-                                let (b, o0, o1) = (b as usize, o0 as usize, o1 as usize);
-                                let (e, _, count) = buckets[b];
-                                // SAFETY: disjoint (bucket, o-range) slices, as above.
-                                let dst = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        up_ptr.get().add(gu_off[b] + o0 * count),
-                                        (o1 - o0) * count,
-                                    )
-                                };
-                                expert_gemm_range(
-                                    &ub[e * ust..(e + 1) * ust],
-                                    udt,
-                                    ne,
-                                    nffx,
-                                    &acts_for(u_kind, b),
-                                    None,
-                                    o0,
-                                    o1,
-                                    dst,
-                                );
-                            });
-                        }
-                    }
-                    let t_gate_up = t_b.elapsed();
-
-                    // ── Stage C: gated activation per pair (strided o-major reads — the same
-                    // values the old un-transpose+split produced), quantized straight into the
-                    // representation the DOWN bank's dtype wants.
-                    let t_c = std::time::Instant::now();
-                    let d_kind = expert_acts_kind(ddt, nffx, int8_ok);
-                    let act_row_of = |p: usize| -> Vec<f32> {
-                        let b = pair_bucket[p] as usize;
-                        let i = pair_local[p] as usize;
-                        let count = buckets[b].2;
-                        // llama4 weight-before-FFN: scale gate & up by the pair's routing weight
-                        // BEFORE the activation. Exact (`gate`/`up` are linear, so `gate(w·x) =
-                        // w·gate(x)`): `silu(w·gate)·(w·up)` == applying `w` to the FFN input.
-                        let wp = if weight_before { pair_w[p] } else { 1.0 };
-                        let mut row = vec![0f32; nffx];
-                        if fused_gate_up {
-                            let gu = &gu_all[gu_off[b]..gu_off[b] + 2 * nffx * count];
-                            for (f, v) in row.iter_mut().enumerate() {
-                                *v = gated_act_fn(
-                                    act,
-                                    swiglu_clamp,
-                                    wp * gu[f * count + i],
-                                    wp * gu[(nffx + f) * count + i],
-                                );
-                            }
-                        } else {
-                            let gt = &gu_all[gu_off[b]..gu_off[b] + nffx * count];
-                            let ut = &up_all[gu_off[b]..gu_off[b] + nffx * count];
-                            for (f, v) in row.iter_mut().enumerate() {
-                                *v = gated_act_fn(
-                                    act,
-                                    swiglu_clamp,
-                                    wp * gt[f * count + i],
-                                    wp * ut[f * count + i],
-                                );
-                            }
-                        }
-                        row
-                    };
-                    let (dq8_pairs, dq832_pairs, dact_pairs): (Vec<Q8>, Vec<Q8x32>, Vec<f32>) =
-                        match d_kind {
-                            ActsKind::Super => (
-                                pool.collect(n_pairs, &|p| quantize_q8(&act_row_of(p))),
-                                Vec::new(),
-                                Vec::new(),
-                            ),
-                            ActsKind::Blk32 => (
-                                Vec::new(),
-                                pool.collect(n_pairs, &|p| quantize_q8_32(&act_row_of(p))),
-                                Vec::new(),
-                            ),
-                            ActsKind::Raw => {
-                                let mut v = vec![0f32; n_pairs * nffx];
-                                pool.for_chunks_mut(&mut v, nffx, 1, &|p, dstrow| {
-                                    dstrow.copy_from_slice(&act_row_of(p));
-                                });
-                                (Vec::new(), Vec::new(), v)
-                            }
-                        };
-                    let dacts_for = |b: usize| -> ExpertActs {
-                        let (_, p0, count) = buckets[b];
-                        match d_kind {
-                            ActsKind::Super => ExpertActs::Super(&dq8_pairs[p0..p0 + count]),
-                            ActsKind::Blk32 => ExpertActs::Blk32(&dq832_pairs[p0..p0 + count]),
-                            ActsKind::Raw => {
-                                ExpertActs::Raw(&dact_pairs[p0 * nffx..(p0 + count) * nffx])
-                            }
-                        }
-                    };
-                    let t_act = t_c.elapsed();
-
-                    // ── Stage D: down GEMMs (o-major), then per-pair un-transpose to row-major
-                    // with the per-expert `down_scale` folded in (`y = s * raw`, the same
-                    // scale-then-weight order the old per-expert loop applied).
-                    let t_d = std::time::Instant::now();
-                    let mut down_all = vec![0f32; d_off[buckets.len()]];
-                    {
-                        let tasks = gemm_tasks(ne);
-                        let d_ptr = pool::SendPtr::new(down_all.as_mut_ptr());
-                        pool.run(tasks.len(), &|t| {
-                            let (b, o0, o1) = tasks[t];
-                            let (b, o0, o1) = (b as usize, o0 as usize, o1 as usize);
-                            let (e, _, count) = buckets[b];
-                            // SAFETY: disjoint (bucket, o-range) slices, as above.
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    d_ptr.get().add(d_off[b] + o0 * count),
-                                    (o1 - o0) * count,
-                                )
-                            };
-                            expert_gemm_range(
-                                &db[e * dst_..(e + 1) * dst_],
-                                ddt,
-                                nffx,
-                                ne,
-                                &dacts_for(b),
-                                None,
-                                o0,
-                                o1,
-                                dst,
-                            );
-                        });
-                    }
-                    let mut y_pairs = vec![0f32; n_pairs * ne];
-                    pool.for_chunks_mut(&mut y_pairs, ne, 1, &|p, yrow| {
-                        let b = pair_bucket[p] as usize;
-                        let i = pair_local[p] as usize;
-                        let (e, _, count) = buckets[b];
-                        let dt_slice = &down_all[d_off[b]..d_off[b] + ne * count];
-                        match &dscale {
-                            Some(ds) => {
-                                let s_e = ds[e];
-                                for (d, y) in yrow.iter_mut().enumerate() {
-                                    *y = dt_slice[d * count + i] * s_e;
-                                }
-                            }
-                            None => {
-                                for (d, y) in yrow.iter_mut().enumerate() {
-                                    *y = dt_slice[d * count + i];
-                                }
-                            }
-                        }
-                    });
-                    let t_down = t_d.elapsed();
-                    if prof_ops {
-                        let (mut bmin, mut bmax, mut single) = (usize::MAX, 0usize, 0usize);
-                        for &(_, _, c) in &buckets {
-                            bmin = bmin.min(c);
-                            bmax = bmax.max(c);
-                            single += (c == 1) as usize;
-                        }
-                        tracing::info!(
-                            "[prof-moe] gather {:.2}ms gate_up {:.2}ms act {:.2}ms down {:.2}ms  bucket[min={},max={}] active={} single={}",
-                            t_gather.as_secs_f64() * 1e3,
-                            t_gate_up.as_secs_f64() * 1e3,
-                            t_act.as_secs_f64() * 1e3,
-                            t_down.as_secs_f64() * 1e3,
-                            bmin,
-                            bmax,
-                            buckets.len(),
-                            single,
-                        );
-                    }
-
-                    // ── Stage E: accumulate each row's expert contributions in the SAME order
-                    // the original per-row loop used (rank order = idx sorted by descending
-                    // router prob) — bit-identical to the old row_slots scatter+accumulate.
-                    let mut out = vec![0f32; rows * ne];
-                    pool.for_chunks_mut(&mut out, ne, 1, &|r, orow| {
-                        let rr = &routes[r];
-                        for (rank, &p) in slot_pair[r].iter().enumerate() {
-                            debug_assert_ne!(p, usize::MAX);
-                            // weight_before already folded the routing weight into stage C.
-                            let w_e = if weight_before { 1.0 } else { rr.w[rank] };
-                            let y = &y_pairs[p * ne..p * ne + ne];
-                            for (o, &yv) in orow.iter_mut().zip(y) {
-                                *o += w_e * yv;
-                            }
-                        }
-                    });
-                    vals[dst.0 as usize] = out;
-                }
-                Op::Conv1dSilu {
-                    x,
-                    weight: w,
-                    state,
-                    dst,
-                    rows,
-                    channels,
-                    kernel,
-                } => {
-                    let (rr, cc, kk) = (rows as usize, channels as usize, kernel as usize);
-                    let xs = vals[x.0 as usize].clone(); // [rows, channels]
-                    let ws = weight(w); // [channels, kernel] row-major (per-channel kernel)
-                                        // Gate (perf only — both paths are bit-identical): only pay the pool spin-up on
-                                        // real prefill. Decode (rr==1) and tiny batches keep the serial shift-register
-                                        // loop, mirroring the Vulkan/Metal `rr >= (kk-1).max(2)` gate.
-                    if rr >= (kk - 1).max(2) {
-                        // Parallel path: reformulate over the virtual `[state ‖ x]` sequence so every
-                        // output row is independent (see `conv1d_silu`). Snapshot state up front, run
-                        // the pool, then write the rebuilt history back.
-                        let st = &mut vals[state.0 as usize];
-                        let out = conv1d_silu(self.pool(), &xs, &ws, st, rr, cc, kk);
-                        vals[dst.0 as usize] = out;
-                    } else {
-                        let st = &mut vals[state.0 as usize]; // [(kernel-1), channels], oldest row first
-                        let mut out = vec![0f32; rr * cc];
-                        // Process the rows in sequence, carrying the rolling history across tokens.
-                        for t in 0..rr {
-                            let xt = &xs[t * cc..t * cc + cc];
-                            for ch in 0..cc {
-                                // window = [history rows.. , current x]; tap j uses weight[ch*kk + j].
-                                let mut acc = 0f32;
-                                for j in 0..kk - 1 {
-                                    acc += st[j * cc + ch] * ws[ch * kk + j];
-                                }
-                                acc += xt[ch] * ws[ch * kk + (kk - 1)];
-                                out[t * cc + ch] = acc / (1.0 + (-acc).exp()); // silu
-                            }
-                            // shift history (drop oldest, append raw x).
-                            for j in 0..kk.saturating_sub(2) {
-                                for ch in 0..cc {
-                                    st[j * cc + ch] = st[(j + 1) * cc + ch];
-                                }
-                            }
-                            if kk >= 2 {
-                                for ch in 0..cc {
-                                    st[(kk - 2) * cc + ch] = xt[ch];
-                                }
-                            }
-                        }
-                        vals[dst.0 as usize] = out;
-                    }
-                }
-                Op::DeltaNet {
-                    q,
-                    k,
-                    v,
-                    b,
-                    a,
-                    a_coef,
-                    dt_bias,
-                    state,
-                    dst,
-                    rows,
-                    n_vhead,
-                    n_khead,
-                    head_k,
-                    head_v,
-                    eps,
-                    src_stride,
-                    ..
-                } => {
-                    let (rr, nv, nk, kd, vd) = (
-                        rows as usize,
-                        n_vhead as usize,
-                        n_khead as usize,
-                        head_k as usize,
-                        head_v as usize,
-                    );
-                    let qf_raw = vals[q.0 as usize].clone();
-                    let src_stride = src_stride as usize;
-                    // For strided DeltaNet, q/k/v share one buffer; extract packed arrays. Only
-                    // `qf_raw` is read on that path — defer the k/v clones to the non-strided branch
-                    // that actually consumes them.
-                    let (qf, kf, vf) = if src_stride > 0 {
-                        let mut qv = vec![0f32; rr * nk * kd];
-                        let mut kv = vec![0f32; rr * nk * kd];
-                        let mut vv = vec![0f32; rr * nv * vd];
-                        for t in 0..rr {
-                            let row = t * src_stride;
-                            qv[t * nk * kd..(t + 1) * nk * kd]
-                                .copy_from_slice(&qf_raw[row..row + nk * kd]);
-                            kv[t * nk * kd..(t + 1) * nk * kd]
-                                .copy_from_slice(&qf_raw[row + nk * kd..row + 2 * nk * kd]);
-                            vv[t * nv * vd..(t + 1) * nv * vd].copy_from_slice(
-                                &qf_raw[row + 2 * nk * kd..row + 2 * nk * kd + nv * vd],
-                            );
-                        }
-                        (qv, kv, vv)
-                    } else {
-                        let kf_raw = vals[k.0 as usize].clone();
-                        let vf_raw = vals[v.0 as usize].clone();
-                        (qf_raw, kf_raw, vf_raw)
-                    };
-                    // [rows, nk*kd], [rows, nk*kd], [rows, nv*vd]
-                    let bf = vals[b.0 as usize].clone(); // [rows, nv]
-                    let af = vals[a.0 as usize].clone();
-                    let acoef = weight(a_coef);
-                    let dtb = weight(dt_bias);
-                    let st = &mut vals[state.0 as usize]; // [nv, kd, vd]
-                                                          // The token scan is inherently sequential (state S carries across tokens), but
-                                                          // value heads are fully independent — parallelize the per-head t-scan (see
-                                                          // `deltanet_scan`). Bit-identical to the old serial nest: same float ops, order.
-                    let out = deltanet_scan(
-                        self.pool(),
-                        &qf,
-                        &kf,
-                        &vf,
-                        &bf,
-                        &af,
-                        &acoef,
-                        &dtb,
-                        st,
-                        rr,
-                        nv,
-                        nk,
-                        kd,
-                        vd,
-                        eps,
-                    );
-                    vals[dst.0 as usize] = out;
-                }
-                Op::Mla {
-                    q,
-                    k_cache,
-                    wk_b,
-                    wv_b,
-                    dst,
-                    rows,
-                    kv_len,
-                    n_head,
-                    q_head_dim,
-                    kv_lora_rank,
-                    qk_nope_dim,
-                    qk_rope_dim,
-                    v_head_dim,
-                    scale,
-                    mask,
-                    pos,
-                    theta,
-                    freq_factors,
-                    key_bias,
-                } => {
-                    let (rows, kv_len, nh, qhd, kv_lora, np, qkr, vhd) = (
-                        rows as usize,
-                        kv_len as usize,
-                        n_head as usize,
-                        q_head_dim as usize,
-                        kv_lora_rank as usize,
-                        qk_nope_dim as usize,
-                        qk_rope_dim as usize,
-                        v_head_dim as usize,
-                    );
-                    let key_len = kv_lora + qkr;
-                    let qs = &vals[q.0 as usize];
-                    // K cache: one key_len-wide row per token. V = first kv_lora columns of same row.
-                    let kbuf = bindings.get(k_cache).expect("cpu backend: unbound k_cache");
-                    let kguard = cpu_buf(kbuf).read();
-                    let cap_rows = g.desc(k_cache).numel() / key_len.max(1);
-                    let need = kv_len.min(cap_rows) * key_len;
-                    let ks = dequant_cache_prefix(&kguard, g.desc(k_cache).dtype, need);
-                    // Weights: wk_b [n_head, kv_lora, qk_nope], wv_b [n_head, kv_lora, v_head].
-                    let wk = weight(wk_b);
-                    let wv = weight(wv_b);
-                    // Masking
-                    let (window, canvas_lo) = match mask {
-                        AttnMask::Causal => (0usize, None),
-                        AttnMask::SlidingWindow(w) => (w, None),
-                        AttnMask::Canvas { lo } => (0usize, Some(lo)),
-                    };
-                    let hf = qkr / 2; // rope pair count
-                    let ff = freq_factors.map(|f| vals[f.0 as usize].clone());
-                    // deepseek32's top-k score mask `[rows, kv_len]` (0 on the selected keys,
-                    // -inf elsewhere) — indexed by KEY POSITION, not by the ring row. `None` on
-                    // deepseek2, where the arithmetic below is byte-for-byte what it was.
-                    let kb = key_bias.map(|b| vals[b.0 as usize].clone());
-                    let mut out = vec![0f32; rows * nh * vhd];
-                    self.pool()
-                        .for_chunks_mut(&mut out, vhd, 2, &|i, ob_slice| {
-                            let ti = i / nh;
-                            let h = i % nh;
-                            let abs = pos as usize + ti;
-                            let (lo, hi) = match canvas_lo {
-                                Some(clo) => (clo, kv_len),
-                                None => {
-                                    let lo = if window > 0 && abs + 1 > window {
-                                        abs + 1 - window
-                                    } else {
-                                        0
-                                    };
-                                    (lo, abs + 1)
-                                }
-                            };
-                            let n_keys = hi - lo;
-                            // Build q_full: absorb q_nope, rope q_pe.
-                            let qhead_off = (ti * nh + h) * qhd;
-                            let q_nope = &qs[qhead_off..qhead_off + np];
-                            let q_pe_raw = &qs[qhead_off + np..qhead_off + qhd];
-                            // q_absorbed = wk_b[h]^T @ q_nope  (shape [kv_lora])
-                            let wk_off = h * kv_lora * np;
-                            let mut q_full = vec![0f32; key_len];
-                            for j in 0..kv_lora {
-                                let mut s = 0f32;
-                                for i in 0..np {
-                                    // wk_b[h][i][j]: element [i][j] of the per-head
-                                    // [qk_nope_dim, kv_lora_rank] matrix as stored in the GGUF —
-                                    // i is the FAST (row) dim: flat = i + j*qk_nope_dim.
-                                    s += wk[wk_off + i + j * np] * q_nope[i];
-                                }
-                                q_full[j] = s;
-                            }
-                            // Rope q_pe into q_full[kv_lora..]
-                            for p in 0..hf {
-                                let (i0, i1) = (2 * p, 2 * p + 1);
-                                let mut ang = abs as f32 * theta.powf(-2.0 * p as f32 / qkr as f32);
-                                if let Some(ff) = &ff {
-                                    ang /= ff[p];
-                                }
-                                let (s, c) = (ang.sin(), ang.cos());
-                                let a = q_pe_raw[i0];
-                                let b = q_pe_raw[i1];
-                                q_full[kv_lora + i0] = a * c - b * s;
-                                q_full[kv_lora + i1] = a * s + b * c;
-                            }
-                            // SDPA: dot q_full against each cached K row, softmax, accumulate V.
-                            let mut sc = vec![0f32; n_keys];
-                            let mut mx = f32::NEG_INFINITY;
-                            for (jj, scj) in sc.iter_mut().enumerate() {
-                                let j = lo + jj;
-                                let jr = if cap_rows > 0 { j % cap_rows } else { j };
-                                let krow = jr * key_len;
-                                // dot(q_full, K row j), plus the optional top-k mask at key j
-                                *scj =
-                                    crate::kernels::dot(&q_full, &ks[krow..krow + key_len]) * scale;
-                                if let Some(kb) = &kb {
-                                    *scj += kb[ti * kv_len + j];
-                                }
-                                mx = mx.max(*scj);
-                            }
-                            let mut l = 0f32;
-                            for &s in &sc {
-                                l += (s - mx).exp();
-                            }
-                            // Accumulate: V is first kv_lora columns of K.
-                            for (jj, &s) in sc.iter().enumerate() {
-                                let j = lo + jj;
-                                let jr = if cap_rows > 0 { j % cap_rows } else { j };
-                                let p = (s - mx).exp() / l;
-                                let krow = jr * key_len;
-                                // attn_out[jj] += p * V[jj] where V[jj] = ks[krow..krow+kv_lora]
-                                // Apply wv_b[h] to the accumulated output directly:
-                                // ob_slice += p * wv_b[h] @ V[jj]
-                                let wv_off = h * kv_lora * vhd;
-                                for o_idx in 0..vhd {
-                                    let mut vs = 0f32;
-                                    for a_idx in 0..kv_lora {
-                                        // wv_b[h][a_idx][o_idx]: element [a][o] with a the FAST
-                                        // (row) dim — flat = a + o*kv_lora (GGUF layout).
-                                        vs +=
-                                            wv[wv_off + a_idx + o_idx * kv_lora] * ks[krow + a_idx];
-                                    }
-                                    ob_slice[o_idx] = p.mul_add(vs, ob_slice[o_idx]);
-                                }
-                            }
-                        });
-                    vals[dst.0 as usize] = out;
-                }
-                Op::LightningIndexer {
-                    q,
-                    k_cache,
-                    weights,
-                    dst,
-                    rows,
-                    kv_len,
-                    n_head,
-                    head_dim,
-                    top_k,
-                    scale,
-                    pos,
-                } => {
-                    let (rows, kv_len, nh, hd, top_k, pos) = (
-                        rows as usize,
-                        kv_len as usize,
-                        n_head as usize,
-                        head_dim as usize,
-                        top_k as usize,
-                        pos as usize,
-                    );
-                    assert!(
-                        top_k <= kv_len,
-                        "cpu Op::LightningIndexer: top_k {top_k} exceeds kv_len {kv_len} — there \
-                         are not that many keys to name (llama.cpp clamps with \
-                         `min(n_kv, n_indexer_top_k)`)"
-                    );
-                    let qs = &vals[q.0 as usize];
-                    let ws = &vals[weights.0 as usize];
-                    // Indexer K cache: ONE head_dim-wide row per token (MQA), key j at row j — no
-                    // ring fold (see `Op::LightningIndexer`'s doc: a causal-only mask makes every
-                    // position back to 0 eligible, so a wrapped cache could not serve this op).
-                    let kbuf = bindings
-                        .get(k_cache)
-                        .expect("cpu backend: unbound indexer k_cache");
-                    let kguard = cpu_buf(kbuf).read();
-                    let cap_rows = g.desc(k_cache).numel() / hd.max(1);
-                    assert!(
-                        cap_rows >= kv_len,
-                        "cpu Op::LightningIndexer: indexer cache holds {cap_rows} rows but kv_len \
-                         is {kv_len} — a wrapped indexer cache has already lost keys this op must \
-                         score"
-                    );
-                    let need = kv_len * hd;
-                    let ks = dequant_cache_prefix(&kguard, g.desc(k_cache).dtype, need);
-                    let mut out = vec![0f32; rows * top_k];
-                    self.pool()
-                        .for_chunks_mut(&mut out, top_k, 1, &|ti, slots| {
-                            // Causal: a key at an absolute position past the query's is not eligible,
-                            // and the cache holds only kv_len positions.
-                            let hi = (pos + ti + 1).min(kv_len);
-                            // score[j] = Σ_h (w[t,h] * scale) * relu(q[t,h] · k[j]), the head sum in
-                            // ASCENDING h (ggml_sum_rows' order over the contiguous head axis). Only
-                            // the eligible prefix is computed — nothing reads the rest.
-                            let mut sc = vec![0f32; hi];
-                            for (j, s) in sc.iter_mut().enumerate() {
-                                let kb = j * hd;
-                                let mut acc = 0f32;
-                                for h in 0..nh {
-                                    let qo = (ti * nh + h) * hd;
-                                    let d = crate::kernels::dot(&qs[qo..qo + hd], &ks[kb..kb + hd]);
-                                    acc += (ws[ti * nh + h] * scale) * d.max(0.0);
-                                }
-                                *s = acc;
-                            }
-                            // Select top_k by (eligible first, score DESC, index ASC). Scanning `j`
-                            // ascending and taking only a STRICTLY better candidate is what makes the
-                            // tie-break the lower index — the same rule as `Op::Argmax`.
-                            let mut taken = vec![false; kv_len];
-                            for slot in slots.iter_mut() {
-                                let mut bi = usize::MAX;
-                                for j in 0..kv_len {
-                                    if taken[j] {
-                                        continue;
-                                    }
-                                    let better = match (j < hi, bi < hi) {
-                                        // Nothing chosen yet.
-                                        _ if bi == usize::MAX => true,
-                                        // An eligible key outranks every ineligible one.
-                                        (true, false) => true,
-                                        (false, true) => false,
-                                        // Both eligible: strictly higher score wins (a tie keeps the
-                                        // lower index, which `bi` already holds).
-                                        (true, true) => sc[j] > sc[bi],
-                                        // Both ineligible: index order, so `bi` keeps it.
-                                        (false, false) => false,
-                                    };
-                                    if better {
-                                        bi = j;
-                                    }
-                                }
-                                taken[bi] = true;
-                                // i32 index carried as a u32 bit pattern in the f32 slot — the same
-                                // convention `Op::Argmax` uses for a token id.
-                                *slot = f32::from_bits(bi as u32);
-                            }
-                        });
-                    vals[dst.0 as usize] = out;
-                }
-                Op::TopkMask {
-                    idx,
-                    dst,
-                    rows,
-                    kv_len,
-                    top_k,
-                } => {
-                    let (rows, kv_len, top_k) = (rows as usize, kv_len as usize, top_k as usize);
-                    let ids = &vals[idx.0 as usize];
-                    let mut out = vec![f32::NEG_INFINITY; rows * kv_len];
-                    for (t, row) in out.chunks_exact_mut(kv_len).enumerate() {
-                        for s in 0..top_k {
-                            // i32 index carried as a u32 bit pattern in the f32 slot — the
-                            // convention `Op::LightningIndexer` writes and `Op::Argmax` uses.
-                            let j = ids[t * top_k + s].to_bits() as usize;
-                            assert!(
-                                j < kv_len,
-                                "cpu Op::TopkMask: index {j} at (row {t}, slot {s}) is past \
-                                 kv_len {kv_len} — the indices did not come from a matching \
-                                 Op::LightningIndexer"
-                            );
-                            row[j] = 0.0;
-                        }
-                    }
-                    vals[dst.0 as usize] = out;
-                }
-                Op::HyperConnectMix {
-                    mixes,
-                    scale,
-                    base,
-                    pre,
-                    gates,
-                    rows,
-                    hc,
-                    eps,
-                    n_iter,
-                } => {
-                    let (rows, hc) = (rows as usize, hc as usize);
-                    hyper_check_hc(hc, "cpu Op::HyperConnectMix");
-                    assert!(
-                        n_iter >= 1,
-                        "cpu Op::HyperConnectMix: n_iter {n_iter} — Sinkhorn runs at least one \
-                         normalisation over src"
-                    );
-                    let mx = &vals[mixes.0 as usize];
-                    let sc = weight(scale);
-                    let bs = weight(base);
-                    // The head form's `mixes` is the `pre` chunk alone (its `output_hc_fn` is
-                    // `{hc_dim, hc}`) — see `Op::HyperConnectMix`'s doc.
-                    let (mix_dim, n_scale) = if gates.is_some() {
-                        ((2 + hc) * hc, 3)
-                    } else {
-                        (hc, 1)
-                    };
-                    assert!(
-                        mx.len() >= rows * mix_dim && sc.len() >= n_scale && bs.len() >= mix_dim,
-                        "cpu Op::HyperConnectMix: mixes {} / scale {} / base {} too small for rows \
-                         {rows}, hc {hc} (needs {}, {n_scale}, {mix_dim})",
-                        mx.len(),
-                        sc.len(),
-                        bs.len(),
-                        rows * mix_dim,
-                    );
-                    let mut pre_out = vec![0f32; rows * hc];
-                    for (t, p) in pre_out.chunks_exact_mut(hc).enumerate() {
-                        for (h, o) in p.iter_mut().enumerate() {
-                            let z = mx[t * mix_dim + h] * sc[0] + bs[h];
-                            // sigmoid, then + eps — the FOURTH eps site (`ggml_scale_bias(pre,
-                            // 1.0f, eps)`), distinct from the three inside Sinkhorn.
-                            *o = 1.0 / (1.0 + (-z).exp()) + eps;
-                        }
-                    }
-                    // Every output is built before any is stored: `mx`/`sc`/`bs` borrow `vals`.
-                    let gate_out = gates.map(|infr_core::graph::HyperGates { post, comb }| {
-                        let mut post_out = vec![0f32; rows * hc];
-                        for (t, p) in post_out.chunks_exact_mut(hc).enumerate() {
-                            for (h, o) in p.iter_mut().enumerate() {
-                                let z = mx[t * mix_dim + hc + h] * sc[1] + bs[hc + h];
-                                // sigmoid, then × 2 — NOT + eps. Adjacent chunk, different tail.
-                                *o = 2.0 / (1.0 + (-z).exp());
-                            }
-                        }
-                        let mut comb_out = vec![0f32; rows * hc * hc];
-                        // Rows are independent; each is a `hc*hc` Sinkhorn, so the grain is a whole
-                        // token's matrix.
-                        self.pool()
-                            .for_chunks_mut(&mut comb_out, hc * hc, 8, &|t, m| {
-                                // comb's chunk starts at 2*hc and its flat index is `dst + hc*src`
-                                // — the same layout Sinkhorn and `Op::HyperConnectPost` read.
-                                for (i, o) in m.iter_mut().enumerate() {
-                                    *o = mx[t * mix_dim + 2 * hc + i] * sc[2] + bs[2 * hc + i];
-                                }
-                                hyper_sinkhorn(m, hc, eps, n_iter);
-                            });
-                        (post, post_out, comb, comb_out)
-                    });
-                    vals[pre.0 as usize] = pre_out;
-                    if let Some((post, post_out, comb, comb_out)) = gate_out {
-                        vals[post.0 as usize] = post_out;
-                        vals[comb.0 as usize] = comb_out;
-                    }
-                }
-                Op::HyperConnectPre {
-                    x,
-                    weights,
-                    dst,
-                    rows,
-                    hc,
-                    n_embd,
-                } => {
-                    let (rows, hc, ne) = (rows as usize, hc as usize, n_embd as usize);
-                    hyper_check_hc(hc, "cpu Op::HyperConnectPre");
-                    let xs = &vals[x.0 as usize];
-                    let ws = &vals[weights.0 as usize];
-                    let mut out = vec![0f32; rows * ne];
-                    self.pool().for_chunks_mut(&mut out, ne, 1, &|t, o| {
-                        // dst[t, i] = Σ_h x[t, h, i] * w[t, h], h ASCENDING — the accumulation
-                        // order llama.cpp's chain of `ggml_add`s builds up.
-                        for h in 0..hc {
-                            let w = ws[t * hc + h];
-                            let xr = &xs[(t * hc + h) * ne..][..ne];
-                            for (o, &xv) in o.iter_mut().zip(xr) {
-                                *o = xv.mul_add(w, *o);
-                            }
-                        }
-                    });
-                    vals[dst.0 as usize] = out;
-                }
-                Op::HyperConnectPost {
-                    x,
-                    residual,
-                    post,
-                    comb,
-                    dst,
-                    rows,
-                    hc,
-                    n_embd,
-                } => {
-                    let (rows, hc, ne) = (rows as usize, hc as usize, n_embd as usize);
-                    hyper_check_hc(hc, "cpu Op::HyperConnectPost");
-                    let xs = &vals[x.0 as usize];
-                    let rs = &vals[residual.0 as usize];
-                    let ps = &vals[post.0 as usize];
-                    let cs = &vals[comb.0 as usize];
-                    let mut out = vec![0f32; rows * hc * ne];
-                    // One chunk per (token, dst stream).
-                    self.pool().for_chunks_mut(&mut out, ne, 4, &|c, o| {
-                        let (t, d) = (c / hc, c % hc);
-                        let xr = &xs[t * ne..][..ne];
-                        let g = ps[t * hc + d];
-                        for (o, &xv) in o.iter_mut().zip(xr) {
-                            *o = xv * g;
-                        }
-                        for src in 0..hc {
-                            // comb[t, dst, src] at `dst + hc*src` — transposing this is the
-                            // failure `Op::HyperConnectMix`'s doc warns about.
-                            let w = cs[t * hc * hc + d + hc * src];
-                            let rr = &rs[(t * hc + src) * ne..][..ne];
-                            for (o, &rv) in o.iter_mut().zip(rr) {
-                                *o = rv.mul_add(w, *o);
-                            }
-                        }
-                    });
-                    vals[dst.0 as usize] = out;
-                }
-            }
-            if let Some(t0) = __t0 {
-                let e = op_times
-                    .entry(infr_core::prof::op_label(op, g))
-                    .or_insert((0, 0.0));
-                e.0 += 1;
-                e.1 += t0.elapsed().as_secs_f64();
-            }
-        }
-        if prof_ops {
-            // `Unit::Device`: on a host backend the wall time IS the execution time, so these rows
-            // are directly comparable to a GPU backend's and belong in the same exit aggregate.
-            let mut p = infr_core::prof::OpProf::new("cpu", infr_core::prof::Unit::Device);
-            for (label, (calls, secs)) in op_times {
-                p.add_n(label, secs * 1e6, calls);
-            }
-            p.flush();
-        }
-
-        // Write back the buffers the model reads after execute: Outputs (logits) and mutated f32
-        // Inputs (conv/recurrent state). KV caches were written in place by `WriteKv`, so they're
-        // skipped — no full-cache copy. Weights are read-only; positions are I32, unchanged. The
-        // predicate is the shared `infr_core::exec::writes_back` (metal selects the same set).
-        for id in infr_core::exec::write_back_targets(g) {
-            if let Some(buf) = bindings.get(id) {
-                let mut d = cpu_buf(buf).owned();
-                d.copy_from_slice(bytemuck::cast_slice(&vals[id.0 as usize]));
-            }
-        }
-        Ok(())
     }
 
     fn sync(&self) -> Result<()> {
         Ok(())
     }
-}
 
-/// Depthwise causal conv (fixed per-channel kernel of width `kk`) followed by SiLU, over a rolling
-/// history `st` carried across token batches. Returns the `[rows, channels]` output and REBUILDS
-/// `st` in place to the trailing `km1 = kk-1` history rows.
-///
-/// Parallel reformulation (the whole trick): the conv is depthwise + causal with a fixed kernel, so
-/// every output reads only the VIRTUAL sequence `[state ‖ x]` and all `rr*cc` outputs are
-/// independent — the row loop parallelizes with no cross-row state. With
-/// `virtual[i][ch] = state_init[i*cc+ch]` for `i < km1` else `xs[(i-km1)*cc+ch]`,
-/// `out[t*cc+ch] = silu(Σ_{j=0}^{kk-1} virtual[t+j][ch] * ws[ch*kk+j])`, and the new history is the
-/// trailing `km1` virtual rows: `new_state[j*cc+ch] = virtual[rr+j][ch]`.
-///
-/// Bit-identity vs the serial shift-register loop: at serial step `t` the shifted `st[j]` equals
-/// `virtual[t+j]` (`j in 0..km1`) and the current `xt` equals `virtual[t+km1]`, so accumulating the
-/// taps in the SAME ascending `j` order (0..kk) reproduces the serial float accumulation
-/// float-for-float. The state rebuild is a pure copy (no arithmetic), so it is trivially identical.
-/// Handles `kk == 1` (km1=0, no history: `out[t]=silu(xs[t]*w[0])`) and `rr < km1` (the rebuild
-/// reads leftover old state via the `i < km1` branch of `virtual`).
-fn conv1d_silu(
-    pool: &pool::SpinPool,
-    xs: &[f32],
-    ws: &[f32],
-    st: &mut [f32],
-    rows: usize,
-    channels: usize,
-    kernel: usize,
-) -> Vec<f32> {
-    let (rr, cc, kk) = (rows, channels, kernel);
-    let km1 = kk - 1;
-    // Snapshot the incoming history so the parallel closure can read it immutably while we rebuild
-    // `st` afterward.
-    let state_init = st.to_vec();
-    let virt = |i: usize, ch: usize| -> f32 {
-        if i < km1 {
-            state_init[i * cc + ch]
-        } else {
-            xs[(i - km1) * cc + ch]
-        }
-    };
-    let mut out = vec![0f32; rr * cc];
-    // Chunk `out` by output ROW (chunk == cc → chunk index `t` is the row index). Pure scheduling,
-    // math unchanged → bit-identical; grain of 4 matches the sibling row-parallel ops.
-    pool.for_chunks_mut(&mut out, cc, 4, &|t, orow| {
-        for ch in 0..cc {
-            // Taps summed in ASCENDING j (0..kk) to match the serial accumulation order exactly.
-            let mut acc = 0f32;
-            for j in 0..kk {
-                acc += virt(t + j, ch) * ws[ch * kk + j];
-            }
-            orow[ch] = acc / (1.0 + (-acc).exp()); // silu
-        }
-    });
-    // Rebuild the rolling history = trailing km1 virtual rows (pure copy, no arithmetic).
-    for j in 0..km1 {
-        for ch in 0..cc {
-            st[j * cc + ch] = virt(rr + j, ch);
-        }
+    /// Kept for the emulated reference, whose table is keyed by phase.
+    fn op_phase(&self, phase: infr_core::precision::Phase) {
+        self.decode_phase.store(
+            phase == infr_core::precision::Phase::Decode,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
-    out
-}
 
-/// Parallel DeltaNet scan: ONE pool task per value head. The outer token scan is inherently
-/// sequential (state S carries across tokens), but heads are fully independent — head `h` touches
-/// only its own state slice `st[h*kd*vd..]`, writes only its own output columns, and otherwise
-/// READS shared inputs (`kh_idx = h % nk` is a read index) — so the whole per-head t-scan runs as
-/// one task. Returns `out` [rows, nv*vd]; mutates `st` [nv, kd, vd] in place. Bit-identical to the
-/// old serial nest: per head the float ops (l2 norm, normalize, beta, softplus/decay, S*=decay,
-/// kv=kᵀS, delta, S+=k⊗delta, out=qᵀS) run in the SAME order — heads never interacted, so
-/// cross-head order never mattered, and `pool.collect` is order-preserving pure scheduling.
-#[allow(clippy::too_many_arguments)]
-fn deltanet_scan(
-    pool: &pool::SpinPool,
-    qf: &[f32], // [rows, nk*kd]
-    kf: &[f32], // [rows, nk*kd]
-    vf: &[f32], // [rows, nv*vd]
-    bf: &[f32], // [rows, nv]
-    af: &[f32], // [rows, nv]
-    acoef: &[f32],
-    dtb: &[f32],
-    st: &mut [f32], // [nv, kd, vd]
-    rr: usize,
-    nv: usize,
-    nk: usize,
-    kd: usize,
-    vd: usize,
-    eps: f32,
-) -> Vec<f32> {
-    let qscale = 1.0 / (kd as f32).sqrt();
-    let l2 = |slice: &[f32]| -> f32 { (slice.iter().map(|x| x * x).sum::<f32>() + eps).sqrt() };
-    // Read the incoming state immutably inside the closure; `st` is only touched mutably AFTER
-    // `collect` returns (NLL ends this shared borrow there), so two tasks never `&mut` the state.
-    let st_ro: &[f32] = st;
-    // One task per value head: snapshot the head's state, run its full sequential t-scan into a
-    // local output buffer, and return both for the serial gather below.
-    let per_head: Vec<(Vec<f32>, Vec<f32>)> = pool.collect(nv, &|h| {
-        let mut sh = st_ro[h * kd * vd..(h + 1) * kd * vd].to_vec(); // [kd, vd]
-        let mut oh_all = vec![0f32; rr * vd];
-        // GQA: q/k heads TILED to nv value heads → v-head h uses q/k head h % nk.
-        let kh_idx = h % nk;
-        // Sequential scan over the rows, carrying this head's state S across tokens.
-        for t in 0..rr {
-            let (qb, vb, bb) = (t * nk * kd, t * nv * vd, t * nv);
-            let mut qh = qf[qb + kh_idx * kd..qb + kh_idx * kd + kd].to_vec();
-            let mut kh = kf[qb + kh_idx * kd..qb + kh_idx * kd + kd].to_vec();
-            let vh = &vf[vb + h * vd..vb + h * vd + vd];
-            let qn = l2(&qh);
-            let kn = l2(&kh);
-            for x in qh.iter_mut() {
-                *x = *x / qn * qscale;
-            }
-            for x in kh.iter_mut() {
-                *x /= kn;
-            }
-            let beta = 1.0 / (1.0 + (-bf[bb + h]).exp());
-            // softplus(a + dt_bias), then g = a_coef * softplus (≤ 0); decay = exp(g).
-            let sp = {
-                let z = af[bb + h] + dtb[h];
-                z.max(0.0) + (-z.abs()).exp().ln_1p()
+    /// The arena the first paged buffer among `weights` reads from: a model's paged weights all
+    /// share one ([`paged::PagedWeights::streams`] says whether it streams).
+    fn host_streams(&self, weights: &mut dyn Iterator<Item = &dyn Buffer>) -> bool {
+        for b in weights {
+            let Some(cb) = b.as_any().downcast_ref::<CpuBuffer>() else {
+                continue;
             };
-            let decay = (acoef[h] * sp).exp();
-            for x in sh.iter_mut() {
-                *x *= decay;
-            }
-            // kv = kᵀS  [vd]
-            let mut kv = vec![0f32; vd];
-            for kk in 0..kd {
-                let kkv = kh[kk];
-                let row = &sh[kk * vd..kk * vd + vd];
-                for d in 0..vd {
-                    kv[d] += kkv * row[d];
+            match &cb.store {
+                CpuStore::Paged { store, .. } | CpuStore::PagedExperts { store, .. } => {
+                    return store.streams();
                 }
-            }
-            // delta = (v - kv)*beta ; S += k ⊗ delta
-            let delta: Vec<f32> = (0..vd).map(|d| (vh[d] - kv[d]) * beta).collect();
-            for kk in 0..kd {
-                let kkv = kh[kk];
-                let row = &mut sh[kk * vd..kk * vd + vd];
-                for d in 0..vd {
-                    row[d] += kkv * delta[d];
-                }
-            }
-            // out = qᵀS  [vd]
-            let oh = &mut oh_all[t * vd..t * vd + vd];
-            for kk in 0..kd {
-                let qv = qh[kk];
-                let row = &sh[kk * vd..kk * vd + vd];
-                for d in 0..vd {
-                    oh[d] += qv * row[d];
-                }
+                CpuStore::Owned(_) | CpuStore::Mapped(_) => {}
             }
         }
-        (oh_all, sh)
-    });
-    // Serial gather: copy each head's final state back, and scatter its per-row output columns.
-    let mut out = vec![0f32; rr * nv * vd];
-    for (h, (oh_all, sh)) in per_head.into_iter().enumerate() {
-        st[h * kd * vd..(h + 1) * kd * vd].copy_from_slice(&sh);
-        for t in 0..rr {
-            let dst = t * nv * vd + h * vd;
-            out[dst..dst + vd].copy_from_slice(&oh_all[t * vd..t * vd + vd]);
-        }
+        false
     }
-    out
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod synth;
 
-    // Naive serial reference: a byte-for-byte copy of the ORIGINAL shift-register conv loop. The
-    // parallel `conv1d_silu` reformulation must reproduce both `out` and the rebuilt `state` exactly.
-    fn conv1d_silu_ref(
-        xs: &[f32],
-        ws: &[f32],
-        st: &mut [f32],
-        rr: usize,
-        cc: usize,
-        kk: usize,
-    ) -> Vec<f32> {
-        let mut out = vec![0f32; rr * cc];
-        for t in 0..rr {
-            let xt = &xs[t * cc..t * cc + cc];
-            for ch in 0..cc {
-                let mut acc = 0f32;
-                for j in 0..kk - 1 {
-                    acc += st[j * cc + ch] * ws[ch * kk + j];
-                }
-                acc += xt[ch] * ws[ch * kk + (kk - 1)];
-                out[t * cc + ch] = acc / (1.0 + (-acc).exp());
-            }
-            for j in 0..kk.saturating_sub(2) {
-                for ch in 0..cc {
-                    st[j * cc + ch] = st[(j + 1) * cc + ch];
-                }
-            }
-            if kk >= 2 {
-                for ch in 0..cc {
-                    st[(kk - 2) * cc + ch] = xt[ch];
-                }
-            }
-        }
-        out
-    }
+#[cfg(test)]
+pub(crate) mod watchdog;
 
-    // The parallel `conv1d_silu` reformulation must be BIT-IDENTICAL (exact f32 equality) to the
-    // naive serial reference for BOTH the output and the rebuilt state, across a matrix of
-    // (rows, kernel, channels) that spans: real-prefill sizes, decode (rr==1), rr == kk-1, a case
-    // with rr < kk-1 (rebuild reads leftover old state), kk==1 (no history), kk==2, small channel
-    // counts, and a large channel count that forces the pool's multi-chunk path.
-    #[test]
-    fn conv1d_silu_bit_identical_to_serial() {
-        // Deterministic pseudo-random pattern (no RNG): a cheap hashed ramp in [-1, 1).
-        let pat = |seed: usize, i: usize| -> f32 {
-            let h = (i
-                .wrapping_mul(2654435761)
-                .wrapping_add(seed.wrapping_mul(40503)))
-                & 0xffff;
-            (h as f32 / 32768.0) - 1.0
-        };
-        let be = CpuBackend::new();
-        let pool = be.pool();
-        for &(rr, kk) in &[
-            (8usize, 4usize),
-            (1, 4),
-            (3, 4),
-            (16, 4),
-            (5, 1),
-            (2, 2),
-            (2, 4),
-        ] {
-            for &cc in &[40usize, 512] {
-                let km1 = kk - 1;
-                let xs: Vec<f32> = (0..rr * cc).map(|i| pat(1, i)).collect();
-                let ws: Vec<f32> = (0..cc * kk).map(|i| pat(2, i)).collect();
-                let st0: Vec<f32> = (0..km1 * cc).map(|i| pat(3, i)).collect();
-
-                let mut st_ref = st0.clone();
-                let out_ref = conv1d_silu_ref(&xs, &ws, &mut st_ref, rr, cc, kk);
-
-                let mut st_par = st0.clone();
-                let out_par = conv1d_silu(pool, &xs, &ws, &mut st_par, rr, cc, kk);
-
-                assert_eq!(
-                    out_par, out_ref,
-                    "output mismatch at rr={rr} kk={kk} cc={cc}"
-                );
-                assert_eq!(
-                    st_par, st_ref,
-                    "rebuilt state mismatch at rr={rr} kk={kk} cc={cc}"
-                );
-            }
-        }
-    }
-
-    // Naive serial reference: a byte-for-byte copy of the ORIGINAL DeltaNet scan nest (loop order
-    // `for t { for h }`). The parallel `deltanet_scan` (loop order `for h (parallel) { for t }`)
-    // must reproduce both `out` and the mutated state EXACTLY.
-    #[allow(clippy::too_many_arguments)]
-    fn deltanet_scan_ref(
-        qf: &[f32],
-        kf: &[f32],
-        vf: &[f32],
-        bf: &[f32],
-        af: &[f32],
-        acoef: &[f32],
-        dtb: &[f32],
-        st: &mut [f32],
-        rr: usize,
-        nv: usize,
-        nk: usize,
-        kd: usize,
-        vd: usize,
-        eps: f32,
-    ) -> Vec<f32> {
-        let mut out = vec![0f32; rr * nv * vd];
-        let qscale = 1.0 / (kd as f32).sqrt();
-        let l2 = |slice: &[f32]| -> f32 { (slice.iter().map(|x| x * x).sum::<f32>() + eps).sqrt() };
-        for t in 0..rr {
-            let (qb, vb, bb) = (t * nk * kd, t * nv * vd, t * nv);
-            for h in 0..nv {
-                let kh_idx = h % nk;
-                let mut qh = qf[qb + kh_idx * kd..qb + kh_idx * kd + kd].to_vec();
-                let mut kh = kf[qb + kh_idx * kd..qb + kh_idx * kd + kd].to_vec();
-                let vh = &vf[vb + h * vd..vb + h * vd + vd];
-                let qn = l2(&qh);
-                let kn = l2(&kh);
-                for x in qh.iter_mut() {
-                    *x = *x / qn * qscale;
-                }
-                for x in kh.iter_mut() {
-                    *x /= kn;
-                }
-                let beta = 1.0 / (1.0 + (-bf[bb + h]).exp());
-                let sp = {
-                    let z = af[bb + h] + dtb[h];
-                    z.max(0.0) + (-z.abs()).exp().ln_1p()
-                };
-                let decay = (acoef[h] * sp).exp();
-                let sh = &mut st[h * kd * vd..(h + 1) * kd * vd];
-                for x in sh.iter_mut() {
-                    *x *= decay;
-                }
-                let mut kv = vec![0f32; vd];
-                for kk in 0..kd {
-                    let kkv = kh[kk];
-                    let row = &sh[kk * vd..kk * vd + vd];
-                    for d in 0..vd {
-                        kv[d] += kkv * row[d];
-                    }
-                }
-                let delta: Vec<f32> = (0..vd).map(|d| (vh[d] - kv[d]) * beta).collect();
-                for kk in 0..kd {
-                    let kkv = kh[kk];
-                    let row = &mut sh[kk * vd..kk * vd + vd];
-                    for d in 0..vd {
-                        row[d] += kkv * delta[d];
-                    }
-                }
-                let oh = &mut out[vb + h * vd..vb + h * vd + vd];
-                for kk in 0..kd {
-                    let qv = qh[kk];
-                    let row = &sh[kk * vd..kk * vd + vd];
-                    for d in 0..vd {
-                        oh[d] += qv * row[d];
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    // The head-parallel `deltanet_scan` must be BIT-IDENTICAL (exact f32 equality) to the naive
-    // serial reference for BOTH the output and the mutated state, across a matrix of
-    // (rows, n_vhead, n_khead, head_k, head_v) that spans: decode (rr==1) and prefill (rr>1),
-    // GQA (nk < nv) and nk==nv, small dims, and a large multi-head case that forces the pool's
-    // multi-task path (nv=16, kd=vd=128).
-    #[test]
-    fn deltanet_scan_bit_identical_to_serial() {
-        // Deterministic pseudo-random pattern (no RNG): a cheap hashed ramp in [-1, 1).
-        let pat = |seed: usize, i: usize| -> f32 {
-            let h = (i
-                .wrapping_mul(2654435761)
-                .wrapping_add(seed.wrapping_mul(40503)))
-                & 0xffff;
-            (h as f32 / 32768.0) - 1.0
-        };
-        let be = CpuBackend::new();
-        let pool = be.pool();
-        let eps = 1e-6f32;
-        for &(rr, nv, nk, kd, vd) in &[
-            (1usize, 8usize, 2usize, 16usize, 16usize), // decode, GQA
-            (4, 8, 2, 16, 16),                          // prefill, GQA
-            (7, 16, 4, 32, 32),                         // prefill, GQA
-            (3, 4, 4, 16, 16),                          // nk == nv
-            (1, 4, 4, 32, 32),                          // decode, nk == nv
-            (5, 16, 16, 128, 128),                      // large, multi-task, nk == nv
-            (6, 16, 4, 128, 128),                       // large, multi-task, GQA
-        ] {
-            let qf: Vec<f32> = (0..rr * nk * kd).map(|i| pat(1, i)).collect();
-            let kf: Vec<f32> = (0..rr * nk * kd).map(|i| pat(2, i)).collect();
-            let vf: Vec<f32> = (0..rr * nv * vd).map(|i| pat(3, i)).collect();
-            let bf: Vec<f32> = (0..rr * nv).map(|i| pat(4, i)).collect();
-            let af: Vec<f32> = (0..rr * nv).map(|i| pat(5, i)).collect();
-            let acoef: Vec<f32> = (0..nv).map(|i| pat(6, i)).collect();
-            let dtb: Vec<f32> = (0..nv).map(|i| pat(7, i)).collect();
-            let st0: Vec<f32> = (0..nv * kd * vd).map(|i| pat(8, i)).collect();
-
-            let mut st_ref = st0.clone();
-            let out_ref = deltanet_scan_ref(
-                &qf,
-                &kf,
-                &vf,
-                &bf,
-                &af,
-                &acoef,
-                &dtb,
-                &mut st_ref,
-                rr,
-                nv,
-                nk,
-                kd,
-                vd,
-                eps,
-            );
-
-            let mut st_par = st0.clone();
-            let out_par = deltanet_scan(
-                pool,
-                &qf,
-                &kf,
-                &vf,
-                &bf,
-                &af,
-                &acoef,
-                &dtb,
-                &mut st_par,
-                rr,
-                nv,
-                nk,
-                kd,
-                vd,
-                eps,
-            );
-
-            assert_eq!(
-                out_par, out_ref,
-                "output mismatch at rr={rr} nv={nv} nk={nk} kd={kd} vd={vd}"
-            );
-            assert_eq!(
-                st_par, st_ref,
-                "state mismatch at rr={rr} nv={nv} nk={nk} kd={kd} vd={vd}"
-            );
-        }
-    }
-
-    // #1: `sample_token` must not panic when top_k == 0 (the "disable top-k" sentinel) and must
-    // return a valid in-range token. Regression for the `select_nth_unstable_by(k - 1)` underflow.
-    #[test]
-    fn sample_top_k_zero_no_panic() {
-        let logits = [0.1f32, 3.0, 0.2, 2.0, 0.05];
-        // top_k == 0 => no truncation. Greedy-ish draw (u≈0) should land on the argmax (index 1).
-        let tok = sample_token(&logits, 0.0, 0, 1.0, 1.0);
-        assert!((tok as usize) < logits.len(), "token {tok} out of range");
-        assert_eq!(tok, 1, "u≈0 with full softmax picks the max-logit index");
-        // u≈1 walks the CDF to the last (sorted) entry — still a valid index.
-        let tok_hi = sample_token(&logits, 0.999_999, 0, 1.0, 1.0);
-        assert!((tok_hi as usize) < logits.len());
-    }
-
-    // #1: top_k == 0 (no truncation) and top_k == len must agree — both consider every logit.
-    #[test]
-    fn sample_top_k_zero_equals_full_k() {
-        let logits = [1.0f32, 5.0, 2.0, 4.0, 3.0, 0.5];
-        for &u in &[0.0f32, 0.25, 0.5, 0.75, 0.999] {
-            let a = sample_token(&logits, u, 0, 0.8, 0.95);
-            let b = sample_token(&logits, u, logits.len(), 0.8, 0.95);
-            assert_eq!(a, b, "top_k==0 must match top_k==len at u={u}");
-        }
-    }
-
-    // #1: a normal top_k >= 1 still truncates and returns a valid token (path unchanged).
-    #[test]
-    fn sample_top_k_truncates() {
-        let logits = [0.0f32, 9.0, 1.0, 8.0, 2.0];
-        let tok = sample_token(&logits, 0.0, 2, 1.0, 1.0);
-        // Only indices {1,3} survive top_k=2; u≈0 picks the larger (index 1).
-        assert_eq!(tok, 1);
-    }
-
-    // #2: `cached_weight` keys on (buffer uid, dtype). Same key returns the CACHED value (even if
-    // the bytes changed — proves it dedups); a key differing in uid or dtype MISSES and dequants
-    // fresh.
-    #[test]
-    fn cached_weight_keys_on_uid_and_dtype() {
-        let be = CpuBackend::new();
-        let a = [1.0f32, 2.0]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<u8>>();
-        let key = (7u64, DType::F32);
-        let w1 = be.cached_weight(key, &a);
-        assert_eq!(&**w1, &[1.0, 2.0]);
-
-        // Same key, DIFFERENT bytes => returns the cached f32 (not re-dequantized).
-        let b = [9.0f32, 9.0]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<u8>>();
-        let w2 = be.cached_weight(key, &b);
-        assert_eq!(&**w2, &[1.0, 2.0], "same key must hit the cache");
-
-        // Same uid but a DIFFERENT dtype => distinct key => fresh dequant (no collision).
-        let c: Vec<u8> = [3i32, 4].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let w3 = be.cached_weight((7, DType::I32), &c);
-        assert_eq!(
-            &**w3,
-            &[3.0, 4.0],
-            "different dtype must miss and dequant fresh"
-        );
-
-        // A different buffer (uid) with the same dtype is a distinct weight => fresh dequant.
-        let d = [7.0f32, 8.0, 9.0]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<u8>>();
-        let w4 = be.cached_weight((8, DType::F32), &d);
-        assert_eq!(
-            &**w4,
-            &[7.0, 8.0, 9.0],
-            "different uid must miss and dequant fresh"
-        );
-    }
-
-    /// The property every derived-data cache in this backend now keys on: a buffer's `uid` is never
-    /// handed out twice, INCLUDING to a buffer that reuses a freed one's address. Freeing an
-    /// allocation and immediately re-allocating the same size is the shape a serve model reload
-    /// takes, and an allocator frequently returns the very same address for it — which is exactly
-    /// how an address-keyed `weight_cache`/`repack_cache` entry could be returned for a different
-    /// weight. The address may repeat here (that is not asserted, it is allocator-dependent); the
-    /// uid may not.
-    #[test]
-    fn buffer_uids_are_never_reused() {
-        let be = CpuBackend::new();
-        let first = be.alloc(4096, BufferUsage::Weights).expect("alloc");
-        let first_uid = cpu_buf(first.as_ref()).uid;
-        drop(first);
-        let second = be.alloc(4096, BufferUsage::Weights).expect("alloc");
-        assert_ne!(
-            cpu_buf(second.as_ref()).uid,
-            first_uid,
-            "a uid was reused after the first buffer was freed"
-        );
-        // Two live buffers never collide either.
-        let third = be.alloc(4096, BufferUsage::Weights).expect("alloc");
-        assert_ne!(cpu_buf(third.as_ref()).uid, cpu_buf(second.as_ref()).uid);
-    }
-
-    /// `kernels.cpu.repack_mb` is the Q4_K/Q6_K repack caches' byte budget, in MiB, and BOTH
-    /// caches take it off the same field of the backend's own `Config` — no environment, so two
-    /// backends in one process can carry different budgets. The shipped default is still 4096 MiB;
-    /// what the number then DOES (insert vs. build-transient) is `repack::cache_insert_if_absent`'s
-    /// own test.
-    #[test]
-    fn repack_budget_comes_off_the_config() {
-        assert_eq!(Config::default().kernels.cpu.repack_mb, 4096);
-        let dflt = CpuBackend::new_with(Arc::new(Config::default()));
-        assert_eq!(dflt.repack_budget_bytes(), 4096 * 1024 * 1024);
-
-        let mut cfg = Config::default();
-        cfg.kernels.cpu.repack_mb = 3;
-        let small = CpuBackend::new_with(Arc::new(cfg));
-        assert_eq!(small.repack_budget_bytes(), 3 * 1024 * 1024);
-        // Independent values, live at the same time — the thing a process-wide env read could not do.
-        assert_eq!(dflt.repack_budget_bytes(), 4096 * 1024 * 1024);
-    }
-
-    /// `kernels.cpu.reference` is a plain field on the config the backend was handed, and
-    /// [`CpuBackend::reference`] is the shorthand that sets it. (The numeric consequence — an f32
-    /// decode dot instead of the int8-activation kernels — is
-    /// `decode_parity::cpu_reference_mode_is_exact_for_every_weight_quant`.)
-    #[test]
-    fn reference_mode_is_a_config_field() {
-        assert!(!Config::default().kernels.cpu.reference);
-        assert!(
-            !CpuBackend::new_with(Arc::new(Config::default()))
-                .cfg
-                .kernels
-                .cpu
-                .reference
-        );
-        assert!(CpuBackend::reference().cfg.kernels.cpu.reference);
-    }
-}
+#[cfg(test)]
+#[path = "lib_tests.rs"]
+mod tests;

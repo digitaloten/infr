@@ -1,49 +1,49 @@
-//! Vulkan-backed [`ChatModel`]: [`DenseSeamChat`] (dense/MoE — and, since the phase-3 cutover,
-//! qwen35 too — on the Vulkan agnostic seam with a persistent KV session).
+//! Vulkan-backed [`ChatModel`]: [`DenseSeamChat`] (dense/MoE and qwen35 on the Vulkan agnostic seam
+//! with a persistent KV session).
 
 use super::ChatModel;
 use crate::{GenStats, SeamModel};
 use anyhow::Result;
+use infr_core::backend::Backend;
 
-/// Dense/MoE on the VULKAN agnostic seam with a persistent KV session (`INFR_SEAM=1` for
-/// `infr run`): weights upload once, and every turn prefills only the token suffix that differs
-/// from the previous turn — the seam twin of the bespoke `ChatSession`'s incremental prefill.
+/// Dense/MoE on the VULKAN agnostic seam with a persistent KV session: weights upload once, and
+/// every turn prefills only the token suffix that differs from the previous turn — the session
+/// keeps the materialized tokens and diffs against them.
 ///
-/// This is the default `infr run`/`infr serve` path for EVERY arch including qwen35 (Phase 3
-/// cutover — see the matching comment at both CLI call sites), so it's also where MTP mode
-/// (issue #33, `docs/mtp.md`) lives: `mtp_head` is `Some` once resolved+loaded, built lazily on
-/// the first [`generate`](ChatModel::generate) call when [`wants_mtp`](Self::wants_mtp) is true
-/// (opt-in `INFR_MTP=1`, and only for a qwen35 GGUF that actually ships an MTP head —
-/// `Config::n_layer_nextn`'s doc). `INFR_MTP` unset/`0`, or a GGUF without an MTP head:
-/// `wants_mtp` is always false, `mtp_head` stays `None` forever, and `generate` takes the EXACT
-/// same `session` path it always has — zero risk to non-MTP models/GGUFs.
+/// This is the default `infr run`/`infr serve` path for EVERY arch including qwen35, so it's also
+/// where MTP mode (issue #33, `docs/models/mtp.md`) lives: the `mtp` gate (`crate::mtp::MtpGate`)
+/// loads the head lazily on the first [`generate`](ChatModel::generate) call when MTP is on (opt-in
+/// `INFR_MTP=1`, and only for a qwen35 GGUF that actually ships an MTP head —
+/// `Config::n_layer_nextn`'s doc). `INFR_MTP` unset/`0`, or a GGUF without an MTP head: the gate
+/// always says no, and `generate` takes the EXACT same `session` path it always has — zero risk to
+/// non-MTP models/GGUFs. Vulkan needs no backend gate here (`DenseSeamChat` IS always Vulkan); the
+/// CPU and Metal sessions ask their own gates, see `docs/models/mtp.md`.
 pub struct DenseSeamChat {
     model: SeamModel,
     session: Option<crate::seam::model::DenseVulkanSession>,
-    mtp_head: Option<crate::mtp::MtpHeadWeights>,
-    mtp_checked: bool,
+    mtp: crate::mtp::MtpGate,
     /// The ONE Vulkan backend MTP mode's trunk+head share across every `generate()` call
     /// (`ensure_mtp_backend`). MTP's driver rebuilds a fresh trunk+head SESSION every call by
     /// design (`crate::mtp`'s "no cross-turn KV reuse" doc) — but that's an ordinary allocation,
     /// not a device re-init, so this field is what keeps `warmup()`'s call and every real chat
     /// turn on the SAME VkDevice/allocator/pipeline-cache instead of constructing a new one each
-    /// time (previously: two full Vulkan backends for a single-turn `INFR_MTP=1` run).
+    /// time.
     mtp_vk: Option<infr_vulkan::VulkanBackend>,
     /// Physical device this chat's session pins: `Some(idx)` = `VulkanN` (the multi-device path,
-    /// `new_on`), `None` = the default device (`new`, byte-identical to before). Threaded into
-    /// [`ensure_session`](Self::ensure_session) and [`ensure_mtp_backend`](Self::ensure_mtp_backend)
-    /// so the whole model — weights, KV, MTP trunk/head — lands on the one chosen GPU.
+    /// `new_on`), `None` = the default device (`new`). Threaded into
+    /// [`ensure_session`](Self::ensure_session) and
+    /// [`ensure_mtp_backend`](Self::ensure_mtp_backend) so the whole model — weights, KV, MTP
+    /// trunk/head — lands on the one chosen GPU.
     dev: Option<usize>,
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl DenseSeamChat {
     pub fn new(model: SeamModel) -> Self {
         Self {
             model,
             session: None,
-            mtp_head: None,
-            mtp_checked: false,
+            mtp: Default::default(),
             mtp_vk: None,
             dev: None,
         }
@@ -56,36 +56,10 @@ impl DenseSeamChat {
         Self {
             model,
             session: None,
-            mtp_head: None,
-            mtp_checked: false,
+            mtp: Default::default(),
             mtp_vk: None,
             dev: Some(idx),
         }
-    }
-
-    /// MTP mode is opt-in (`INFR_MTP=1`) and Vulkan-only this phase (the invariant test + the
-    /// oracle comparison in `docs/mtp.md` are both pinned on Vulkan — CPU/Metal MTP is
-    /// unimplemented, not merely untested; `DenseSeamChat` IS always Vulkan, so no backend gate
-    /// is needed here beyond the GGUF check). Memoized after the first call (`mtp_checked`) so a
-    /// non-MTP GGUF doesn't re-parse its `Config` every turn.
-    fn wants_mtp(&mut self) -> Result<bool> {
-        if self.mtp_head.is_some() {
-            return Ok(true);
-        }
-        if self.mtp_checked {
-            return Ok(false);
-        }
-        self.mtp_checked = true;
-        // Shared gate (`crate::mtp::should_use_mtp`) so Vulkan and Metal can't drift: `INFR_MTP=1`,
-        // MTP not parked, and a head-bearing GGUF. It emits the "parked" warning itself.
-        if !crate::mtp::should_use_mtp(self.model.config(), self.model.engine_cfg()) {
-            return Ok(false);
-        }
-        self.mtp_head = Some(crate::mtp::load_mtp_head(
-            self.model.gguf(),
-            self.model.config(),
-        )?);
-        Ok(true)
     }
 
     /// Lazily open the persistent Vulkan session. Explicit `INFR_CTX` = user override (shared
@@ -127,7 +101,7 @@ impl DenseSeamChat {
     }
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl ChatModel for DenseSeamChat {
     fn render_model(&self) -> &SeamModel {
         &self.model
@@ -143,6 +117,10 @@ impl ChatModel for DenseSeamChat {
         crate::with_profiling_suppressed(|| self.warmup_session())
     }
 
+    fn supports_logprobs(&self) -> bool {
+        true
+    }
+
     fn generate(
         &mut self,
         prompt: &str,
@@ -150,9 +128,10 @@ impl ChatModel for DenseSeamChat {
         req: Option<&crate::sampling::RequestCtx>,
         on_piece: &mut dyn FnMut(&str),
     ) -> Result<GenStats> {
-        if self.wants_mtp()? {
+        let mtp_ok = !crate::sampling::adjusts_logits(req);
+        if mtp_ok && self.mtp.wants(&self.model)? {
             self.ensure_mtp_backend()?;
-            let head = self.mtp_head.as_ref().expect("wants_mtp loaded it");
+            let head = self.mtp.head().expect("the gate loaded it");
             let vk = self.mtp_vk.as_ref().expect("ensure_mtp_backend set it");
             return crate::mtp::generate_mtp_spec_vulkan_timed_on(
                 vk,
@@ -160,18 +139,35 @@ impl ChatModel for DenseSeamChat {
                 head,
                 prompt,
                 max_new,
+                req,
                 |p| on_piece(p),
             )
             .map(|(stats, _)| stats);
         }
         self.ensure_session()?;
         self.model.generate_vulkan_session(
-            self.session.as_mut().unwrap(),
+            self.session.as_mut().expect("ensure_session opened it"),
             prompt,
             max_new,
             req,
             |p| on_piece(p),
         )
+    }
+
+    /// One row of the session is kept for the first reply token (see `reply_budget`).
+    fn max_prompt_tokens(&self) -> Option<usize> {
+        self.session.as_ref().map(|s| s.max_ctx.saturating_sub(1))
+    }
+
+    fn device_name(&self) -> Option<String> {
+        self.session
+            .as_ref()
+            .map(crate::seam::model::DenseVulkanSession::device_name)
+            .or_else(|| self.mtp_vk.as_ref().map(|vk| vk.capabilities().name))
+    }
+
+    fn ctx_len(&self) -> Option<usize> {
+        self.session.as_ref().map(|s| s.max_ctx)
     }
 
     fn generate_constrained(
@@ -184,7 +180,7 @@ impl ChatModel for DenseSeamChat {
     ) -> Result<GenStats> {
         self.ensure_session()?;
         self.model.generate_vulkan_session_constrained(
-            self.session.as_mut().unwrap(),
+            self.session.as_mut().expect("ensure_session opened it"),
             prompt,
             max_new,
             Some(constraint),

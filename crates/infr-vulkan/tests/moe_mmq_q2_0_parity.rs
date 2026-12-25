@@ -19,39 +19,71 @@
 //! host dequant.
 //!
 //! Run: `cargo test -p infr-vulkan --test moe_mmq_q2_0_parity -- --ignored --nocapture`
-use infr_core::backend::{Backend, BufferUsage};
+mod moe_bank_support;
+
 use infr_core::DType;
-use infr_vulkan::linear::pad_to_u32_align;
-use infr_vulkan::pager::GpuPager;
+use infr_core::backend::{Backend, BufferUsage};
 use infr_vulkan::VulkanBackend;
+use moe_bank_support::{Banks, dequantize_downloaded, make_banks};
 
 /// Deterministic byte stream so failures reproduce.
-struct Rng(u64);
+struct Rng(rngr::Lcg64);
 impl Rng {
     fn byte(&mut self) -> u8 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (self.0 >> 33) as u8
+        (self.0.next_u64() >> 33) as u8
     }
 }
 
-/// Synthetic VALID Q2_0 bank: random 2-bit codes (all of {0,1,2,3}), leading f16 d patched small.
-fn synth_q2_0(n_elems: usize, seed: u64) -> Vec<u8> {
-    let mut rng = Rng(seed);
-    let mut out = Vec::with_capacity(n_elems / 64 * 18);
-    for _ in 0..n_elems / 64 {
+/// Synthetic VALID Q2_0 or PQ2_0 bank: random 2-bit codes (all of {0,1,2,3}), leading f16 d
+/// patched small.
+fn synth_q2(dt: DType, n_elems: usize, seed: u64) -> Vec<u8> {
+    let (qk, bpb) = infr_gguf::block_layout(dt);
+    let mut rng = Rng(rngr::Lcg64::new(seed));
+    let mut out = Vec::with_capacity(n_elems / qk * bpb);
+    for _ in 0..n_elems / qk {
         let d = half::f16::from_f32(0.004 + (rng.byte() as f32) * 1e-5).to_le_bytes();
         out.extend_from_slice(&d);
-        out.extend((0..16).map(|_| rng.byte()));
+        out.extend((0..bpb - 2).map(|_| rng.byte()));
     }
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The first output's `len` elements, after holding the other outputs of the same dispatch to
+/// its bits over the first `used`.
+fn same_gate_outputs(
+    be: &VulkanBackend,
+    gbufs: &[Box<dyn infr_core::backend::Buffer>],
+    len: usize,
+    used: usize,
+    label: &str,
+) -> Vec<f32> {
+    let dl = |b: &dyn infr_core::backend::Buffer| -> Vec<f32> {
+        let mut v = vec![0f32; len];
+        be.download(b, bytemuck::cast_slice_mut(&mut v)).unwrap();
+        v
+    };
+    let g_out = dl(gbufs[0].as_ref());
+    for (rep, gb) in gbufs.iter().enumerate().skip(1) {
+        let other = dl(gb.as_ref());
+        for i in 0..used {
+            assert!(
+                g_out[i].to_bits() == other[i].to_bits(),
+                "{label}: gate GEMM nondeterministic at {i} (rep {rep}): {} vs {}",
+                g_out[i],
+                other[i]
+            );
+        }
+    }
+    g_out
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per input the case varies"
+)]
 fn run_config(
     be: &VulkanBackend,
+    dt: DType,
     // `Some((slots, expect_evict))` = paged through a GpuPager; `None` = resident stacked banks.
     paged: Option<(usize, bool)>,
     n_expert: usize,
@@ -60,23 +92,28 @@ fn run_config(
     rows: usize,
     label: &str,
 ) {
-    // gate: Q2_0 [n, k] per expert; down: Q2_0 [k, n] per expert (down's GEMM k = gate's n).
-    let (k, n) = (256usize, 64usize);
+    // gate: [n, k] per expert; down: [k, n] per expert (down's GEMM k = gate's n).
+    // PQ2_0 requires k % 128 == 0 on both gate and down, so use n = 128 for PQ2_0.
+    let (k, n) = if dt == DType::Pq2_0 {
+        (256usize, 128usize)
+    } else {
+        (256usize, 64usize)
+    };
     let gate_stride = k * n;
     let down_stride = n * k;
     let gate_banks: Vec<Vec<u8>> = (0..n_expert)
-        .map(|e| synth_q2_0(gate_stride, 0xb0b0 + e as u64))
+        .map(|e| synth_q2(dt, gate_stride, 0xb0b0 + e as u64))
         .collect();
     let down_banks: Vec<Vec<u8>> = (0..n_expert)
-        .map(|e| synth_q2_0(down_stride, 0x50da + e as u64))
+        .map(|e| synth_q2(dt, down_stride, 0x50da + e as u64))
         .collect();
     let gate_host: Vec<Vec<f32>> = gate_banks
         .iter()
-        .map(|b| infr_gguf::dequant::dequant_block(DType::Q2_0, b).unwrap())
+        .map(|b| infr_gguf::dequant::dequant_block(dt, b).unwrap())
         .collect();
     let down_host: Vec<Vec<f32>> = down_banks
         .iter()
-        .map(|b| infr_gguf::dequant::dequant_block(DType::Q2_0, b).unwrap())
+        .map(|b| infr_gguf::dequant::dequant_block(dt, b).unwrap())
         .collect();
 
     let n_pairs: usize = counts_host.iter().sum::<u32>() as usize;
@@ -114,48 +151,7 @@ fn run_config(
         .unwrap();
     let ybuf = be.alloc(npad * k * 4, BufferUsage::Activations).unwrap();
 
-    let mut gate_pager = None;
-    let mut down_pager = None;
-    let mut gate_res = None;
-    let mut down_res = None;
-    if let Some((slots, _)) = paged {
-        let gate_sb = gate_stride / 64 * 18;
-        let down_sb = down_stride / 64 * 18;
-        let mut gp = GpuPager::new(be, n_expert, slots, gate_sb).unwrap();
-        let mut dp = GpuPager::new(be, n_expert, slots, down_sb).unwrap();
-        let staging = be
-            .alloc_uninit(gate_sb.max(down_sb), BufferUsage::Staging)
-            .unwrap();
-        // Warm with experts 0..slots, then make ALL routed experts resident (evicts the LRU).
-        for pre in 0..slots as u32 {
-            gp.ensure_resident(be, staging.as_ref(), pre, &gate_banks[pre as usize])
-                .unwrap();
-            dp.ensure_resident(be, staging.as_ref(), pre, &down_banks[pre as usize])
-                .unwrap();
-        }
-        for e in 0..n_expert as u32 {
-            if counts_host[e as usize] > 0 {
-                gp.ensure_resident(be, staging.as_ref(), e, &gate_banks[e as usize])
-                    .unwrap();
-                dp.ensure_resident(be, staging.as_ref(), e, &down_banks[e as usize])
-                    .unwrap();
-            }
-        }
-        gp.flush_lut(be).unwrap();
-        dp.flush_lut(be).unwrap();
-        gate_pager = Some(gp);
-        down_pager = Some(dp);
-    } else {
-        let cat = |banks: &[Vec<u8>]| {
-            let flat: Vec<u8> = banks.concat();
-            let padded = pad_to_u32_align(&flat);
-            let b = be.alloc(padded.len(), BufferUsage::Weights).unwrap();
-            be.upload(b.as_ref(), &padded).unwrap();
-            b
-        };
-        gate_res = Some(cat(&gate_banks));
-        down_res = Some(cat(&down_banks));
-    }
+    let banks = make_banks(be, paged, counts_host, &gate_banks, &down_banks);
 
     let rec = be.recorder().unwrap();
     rec.quant_q8(
@@ -167,13 +163,13 @@ fn run_config(
         k,
     );
     for gbuf in &gbufs {
-        match (&gate_pager, &gate_res) {
-            (Some(gp), _) => rec.matmul_mmq_experts_paged(
-                DType::Q2_0,
+        match &banks {
+            Banks::Paged { gate: gp, .. } => rec.matmul_mmq_experts_paged(
+                dt,
                 "expert_gateup",
                 qa.as_ref(),
                 qda.as_ref(),
-                None, // Q2_0 is symmetric — no `sact`
+                None, // symmetric — no `sact`
                 gp.arena_addr(),
                 gp.slot_bytes() as u32,
                 gp.lut_buffer(),
@@ -187,8 +183,8 @@ fn run_config(
                 n_expert,
                 1,
             ),
-            (_, Some(gr)) => rec.matmul_mmq_experts(
-                DType::Q2_0,
+            Banks::Resident { gate: gr, .. } => rec.matmul_mmq_experts(
+                dt,
                 "expert_gateup",
                 qa.as_ref(),
                 qda.as_ref(),
@@ -205,7 +201,6 @@ fn run_config(
                 n_expert,
                 1,
             ),
-            _ => unreachable!(),
         }
     }
     rec.quant_q8(
@@ -216,9 +211,9 @@ fn run_config(
         n_pairs,
         n,
     );
-    match (&down_pager, &down_res) {
-        (Some(dp), _) => rec.matmul_mmq_experts_paged(
-            DType::Q2_0,
+    match &banks {
+        Banks::Paged { down: dp, .. } => rec.matmul_mmq_experts_paged(
+            dt,
             "expert_down",
             dqa.as_ref(),
             dda.as_ref(),
@@ -236,8 +231,8 @@ fn run_config(
             n_expert,
             1,
         ),
-        (_, Some(dr)) => rec.matmul_mmq_experts(
-            DType::Q2_0,
+        Banks::Resident { down: dr, .. } => rec.matmul_mmq_experts(
+            dt,
             "expert_down",
             dqa.as_ref(),
             dda.as_ref(),
@@ -254,51 +249,18 @@ fn run_config(
             n_expert,
             1,
         ),
-        _ => unreachable!(),
     }
     rec.finish().unwrap();
 
-    // Same-dispatch determinism: the three gate outputs must be BITWISE identical.
-    let dl = |b: &dyn infr_core::backend::Buffer, len: usize| -> Vec<f32> {
-        let mut v = vec![0f32; len];
-        be.download(b, bytemuck::cast_slice_mut(&mut v)).unwrap();
-        v
-    };
-    let g_out = dl(gbufs[0].as_ref(), npad * n);
-    for (rep, gb) in gbufs.iter().enumerate().skip(1) {
-        let other = dl(gb.as_ref(), npad * n);
-        for i in 0..n_pairs * n {
-            assert!(
-                g_out[i].to_bits() == other[i].to_bits(),
-                "{label}: gate GEMM nondeterministic at {i} (rep {rep}): {} vs {}",
-                g_out[i],
-                other[i]
-            );
-        }
-    }
-    let y_out = dl(ybuf.as_ref(), npad * k);
+    let g_out = same_gate_outputs(be, &gbufs, npad * n, n_pairs * n, label);
+    let mut y_out = vec![0f32; npad * k];
+    be.download(ybuf.as_ref(), bytemuck::cast_slice_mut(&mut y_out))
+        .unwrap();
 
     // Download the GPU's ACTUAL quantized activations for both stages and dequantize on the host
     // — the reference shares the kernels' exact inputs (see moe_mmq_fp4_parity.rs's doc).
-    let deq_gpu = |codes: &dyn infr_core::backend::Buffer,
-                   scales: &dyn infr_core::backend::Buffer,
-                   width: usize|
-     -> Vec<f32> {
-        let mut cb = vec![0u8; npad * width];
-        be.download(codes, &mut cb).unwrap();
-        let mut sb = vec![0u8; npad * (width / 32) * 2];
-        be.download(scales, &mut sb).unwrap();
-        (0..n_pairs * width)
-            .map(|i| {
-                let (r, c) = (i / width, i % width);
-                let si = (r * (width / 32) + c / 32) * 2;
-                let d = half::f16::from_le_bytes([sb[si], sb[si + 1]]).to_f32();
-                (cb[r * width + c] as i8 as f32) * d
-            })
-            .collect()
-    };
-    let xq_gpu = deq_gpu(qa.as_ref(), qda.as_ref(), k);
-    let gq_gpu = deq_gpu(dqa.as_ref(), dda.as_ref(), n);
+    let xq_gpu = dequantize_downloaded(be, qa.as_ref(), qda.as_ref(), k, npad, n_pairs);
+    let gq_gpu = dequantize_downloaded(be, dqa.as_ref(), dda.as_ref(), n, npad, n_pairs);
 
     let mut want_g = vec![0f32; n_pairs * n];
     for e in 0..n_expert {
@@ -340,13 +302,13 @@ fn run_config(
             }
         }
     }
-    if let (Some(gp), Some((_, expect_evict))) = (&gate_pager, paged) {
-        if expect_evict {
-            assert!(
-                gp.stats().evictions > 0,
-                "{label}: paged config must actually exercise eviction"
-            );
-        }
+    if let (Banks::Paged { gate: gp, .. }, Some((_, expect_evict))) = (&banks, paged)
+        && expect_evict
+    {
+        assert!(
+            gp.stats().evictions > 0,
+            "{label}: paged config must actually exercise eviction"
+        );
     }
     println!("{label}: OK");
 }
@@ -354,7 +316,7 @@ fn run_config(
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn mmq_q2_0_expert_gemm_matches_host() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
@@ -363,35 +325,46 @@ fn mmq_q2_0_expert_gemm_matches_host() {
     // Small-avg ragged config (rows·n_used/n_expert = 1 ≤ 24) → the BM=32 `_xp32`/`_xpg32`
     // builds. The paged run gives the pagers 3 slots for 5 experts (3 routed): warming 0/1/2
     // then routing 2/3/4 evicts LRU experts into reused slots before the dispatch.
-    run_config(
-        &be,
-        None,
-        5,
-        &[0, 0, 4, 3, 2],
-        &[0, 0, 0, 4, 7],
-        9,
-        "q2_0 resident xp32",
-    );
-    run_config(
-        &be,
-        Some((3, true)),
-        5,
-        &[0, 0, 4, 3, 2],
-        &[0, 0, 0, 4, 7],
-        9,
-        "q2_0 paged xpg32",
-    );
-    // Large-avg config (64·1/2 = 32 > 24) → the BM=64 `_xp`/`_xpg` builds. Both experts are
-    // routed, so the paged run needs both simultaneously resident (2 slots, no churn — the
-    // within-batch safety invariant).
-    run_config(&be, None, 2, &[40, 24], &[0, 40], 64, "q2_0 resident xp");
-    run_config(
-        &be,
-        Some((2, false)),
-        2,
-        &[40, 24],
-        &[0, 40],
-        64,
-        "q2_0 paged xp",
-    );
+    for (dt, tag) in [(DType::Q2_0, "q2_0"), (DType::Pq2_0, "pq2_0")] {
+        run_config(
+            &be,
+            dt,
+            None,
+            5,
+            &[0, 0, 4, 3, 2],
+            &[0, 0, 0, 4, 7],
+            9,
+            &format!("{tag} resident xp32"),
+        );
+        run_config(
+            &be,
+            dt,
+            Some((3, true)),
+            5,
+            &[0, 0, 4, 3, 2],
+            &[0, 0, 0, 4, 7],
+            9,
+            &format!("{tag} paged xpg32"),
+        );
+        run_config(
+            &be,
+            dt,
+            None,
+            2,
+            &[40, 24],
+            &[0, 40],
+            64,
+            &format!("{tag} resident xp"),
+        );
+        run_config(
+            &be,
+            dt,
+            Some((2, false)),
+            2,
+            &[40, 24],
+            &[0, 40],
+            64,
+            &format!("{tag} paged xp"),
+        );
+    }
 }

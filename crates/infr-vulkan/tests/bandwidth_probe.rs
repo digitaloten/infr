@@ -33,18 +33,25 @@ const LAYER_BYTES: usize = 660 * MIB; // one Scout Q2_K layer's stacked gate+up+
 /// Real GGUF blob already on this box (avoids materializing a 660 MiB scratch file); falls back to
 /// a temp file of the max block size so the probe still runs on a box without the model cached.
 fn mmap_source(min_bytes: usize) -> Mmap {
-    let real = std::env::var("HOME").ok().map(|h| {
-        format!(
-            "{h}/.cache/huggingface/hub/models--unsloth--Llama-4-Scout-17B-16E-Instruct-GGUF/\
-             snapshots/72a6853f56a66dc13a3a4b6bdc9cf7ee4c364b47/\
-             Llama-4-Scout-17B-16E-Instruct-Q2_K.gguf"
-        )
+    let real = infr_plat::paths::hf_hub_cache().and_then(|hub| {
+        let snapshots = hub
+            .join("models--unsloth--Llama-4-Scout-17B-16E-Instruct-GGUF")
+            .join("snapshots");
+        std::fs::read_dir(snapshots).ok()?.find_map(|e| {
+            let f = e
+                .ok()?
+                .path()
+                .join("Llama-4-Scout-17B-16E-Instruct-Q2_K.gguf");
+            f.exists().then_some(f)
+        })
     });
-    if let Some(p) = &real {
-        if std::fs::metadata(p).is_ok_and(|m| m.len() as usize >= min_bytes) {
-            let f = std::fs::File::open(p).expect("open cached GGUF");
-            return unsafe { Mmap::map(&f) }.expect("mmap cached GGUF");
-        }
+    if let Some(p) = &real
+        && std::fs::metadata(p).is_ok_and(|m| m.len() as usize >= min_bytes)
+    {
+        let f = std::fs::File::open(p).expect("open cached GGUF");
+        // SAFETY: a Hugging Face cache blob is named by its content and never rewritten in
+        // place, so the mapped bytes do not change under the probe.
+        return unsafe { Mmap::map(&f) }.expect("mmap cached GGUF");
     }
     eprintln!("(no cached Scout GGUF found — falling back to a scratch temp file)");
     let path = std::env::temp_dir().join(format!("infr_bw_probe_{}.bin", std::process::id()));
@@ -57,13 +64,11 @@ fn mmap_source(min_bytes: usize) -> Mmap {
         }
     }
     let f = std::fs::File::open(&path).expect("reopen scratch file");
+    // SAFETY: the scratch file was written above under this process's id and nothing else
+    // opens it.
     let m = unsafe { Mmap::map(&f) }.expect("mmap scratch file");
     let _ = std::fs::remove_file(&path); // unlinked; the mmap + open fd keep the data alive
     m
-}
-
-fn gbs(bytes: usize, secs: f64) -> f64 {
-    (bytes as f64 / secs) / 1e9
 }
 
 /// Times `iters` back-to-back calls of `f` (each moving `bytes`), discarding the first call as
@@ -74,13 +79,13 @@ fn bench(iters: usize, bytes: usize, mut f: impl FnMut()) -> f64 {
     for _ in 0..iters {
         f();
     }
-    gbs(bytes * iters, t0.elapsed().as_secs_f64())
+    infr_testkit::bench::gbps(bytes * iters, t0.elapsed())
 }
 
 #[test]
 #[ignore = "requires a Vulkan GPU + local Scout GGUF (or scratch fallback); perf probe, not a correctness test"]
 fn bandwidth_probe() {
-    let Ok(be) = VulkanBackend::new() else {
+    let Some(be) = infr_testkit::gpu_or_skip(VulkanBackend::new()) else {
         eprintln!("skip: no Vulkan device");
         return;
     };

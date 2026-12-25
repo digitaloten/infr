@@ -7,7 +7,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 // Resident-BDA (STREAMED is the only weight build): the weight is read through a 64-bit
 // buffer_reference into the resident arena (base = arena_lo/arena_hi) instead of a bound SSBO —
-// see linear_f32.comp's header for the campaign rationale. No bound weight SSBO exists.
+// see native_gemv.comp's header for the campaign rationale. No bound weight SSBO exists.
 layout(push_constant) uniform PC {
     uint m; uint in_f; uint out_f; uint up_off; uint up_stride; uint arena_lo; uint arena_hi;
 } pc;
@@ -17,6 +17,8 @@ uint64_t w_ptr = 0ul;
 layout(binding = 1) readonly buffer XB { float x[]; };
 layout(binding = 2) readonly buffer UB { float up[]; };
 layout(binding = 3) buffer YB { float y[]; };
+
+#include "safe_tanh.glsl"
 
 #define MROW 4
 shared float red[64 * MROW];
@@ -53,7 +55,7 @@ void main() {
             uint r = r0 + j;
             if (r < pc.m) {
                 float v = red[j * 64u];
-                float g = 0.5 * v * (1.0 + tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)));
+                float g = 0.5 * v * (1.0 + safe_tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)));
                 uint up_idx = pc.up_off + r * pc.up_stride + o;
                 y[r * pc.out_f + o] = g * up[up_idx];
             }

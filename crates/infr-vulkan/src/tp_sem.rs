@@ -16,12 +16,15 @@
 //! [`VulkanBackend::external_semaphore_supported`] — a device/driver that can't import one makes the
 //! all-reduce fall back to the host fence.
 
+#[cfg(target_os = "windows")]
+type RawFd = std::os::raw::c_int;
+#[cfg(not(target_os = "windows"))]
 use std::os::fd::RawFd;
 use std::sync::Arc;
 
 use ash::vk;
 
-use crate::{as_vk_buf, be, VulkanBackend, VulkanShared};
+use crate::{VulkanBackend, VulkanShared, as_own_vk_buf, be, check_extent};
 use infr_core::backend::Buffer;
 use infr_core::error::Result;
 
@@ -35,14 +38,16 @@ pub struct TpExportSemaphore {
     fd: RawFd,
 }
 
-// The semaphore + fd are Send/Sync under the same whole-backend mutex discipline as the buffers.
-unsafe impl Send for TpExportSemaphore {}
-unsafe impl Sync for TpExportSemaphore {}
-
 impl Drop for TpExportSemaphore {
     fn drop(&mut self) {
-        unsafe { self.shared.device.destroy_semaphore(self.sem, None) };
+        // A submit that never completed may still wait on or signal it (see `gpu_wait`).
+        if !self.shared.poisoned() {
+            // SAFETY: not poisoned. That no pending submit uses the semaphore rests on the caller
+            // waiting the queue idle before dropping it; nothing checks that.
+            unsafe { self.shared.device.destroy_semaphore(self.sem, None) };
+        }
         if self.fd >= 0 {
+            // SAFETY: `fd` is this export's own descriptor, closed once, here.
             unsafe { libc::close(self.fd) };
         }
     }
@@ -55,12 +60,14 @@ pub struct TpImportSemaphore {
     sem: vk::Semaphore,
 }
 
-unsafe impl Send for TpImportSemaphore {}
-unsafe impl Sync for TpImportSemaphore {}
-
 impl Drop for TpImportSemaphore {
     fn drop(&mut self) {
-        unsafe { self.shared.device.destroy_semaphore(self.sem, None) };
+        // A submit that never completed may still wait on or signal it (see `gpu_wait`).
+        if !self.shared.poisoned() {
+            // SAFETY: not poisoned. That no pending submit uses the semaphore rests on the caller
+            // waiting the queue idle before dropping it; nothing checks that.
+            unsafe { self.shared.device.destroy_semaphore(self.sem, None) };
+        }
     }
 }
 
@@ -83,15 +90,19 @@ impl VulkanBackend {
         let ci = vk::SemaphoreCreateInfo::default()
             .push_next(&mut type_ci)
             .push_next(&mut export_ci);
+        // SAFETY: the create info and what it chains are locals, and `external_semaphore_fd` is
+        // `Some` only with the timeline feature enabled.
         let sem = unsafe { device.create_semaphore(&ci, None) }
             .map_err(|e| be(format!("tp_export_timeline create_semaphore: {e}")))?;
 
         let get = vk::SemaphoreGetFdInfoKHR::default()
             .semaphore(sem)
             .handle_type(ht);
+        // SAFETY: `sem` was just created exportable as `ht`, and the loader is this device's.
         let fd = match unsafe { ext.get_semaphore_fd(&get) } {
             Ok(fd) => fd,
             Err(e) => {
+                // SAFETY: `sem` was just created and nothing uses it.
                 unsafe { device.destroy_semaphore(sem, None) };
                 return Err(be(format!("tp_export_timeline vkGetSemaphoreFdKHR: {e}")));
             }
@@ -122,13 +133,16 @@ impl VulkanBackend {
             .semaphore_type(vk::SemaphoreType::TIMELINE)
             .initial_value(0);
         let ci = vk::SemaphoreCreateInfo::default().push_next(&mut type_ci);
+        // SAFETY: the create info and `type_ci` are locals, and the timeline feature is enabled.
         let sem = unsafe { device.create_semaphore(&ci, None) }
             .map_err(|e| be(format!("tp_import_timeline create_semaphore: {e}")))?;
 
         // dup: a successful import CONSUMES the fd it is given, so hand Vulkan a copy and let the
         // export keep (and eventually close) the original.
+        // SAFETY: `dup` only reads the descriptor table; a bad descriptor makes it return -1.
         let dup_fd: RawFd = unsafe { libc::dup(export.fd) };
         if dup_fd < 0 {
+            // SAFETY: `sem` was just created and nothing uses it.
             unsafe { device.destroy_semaphore(sem, None) };
             return Err(be(format!(
                 "tp_import_timeline dup(fd={}): {}",
@@ -141,9 +155,13 @@ impl VulkanBackend {
             .handle_type(ht)
             .flags(vk::SemaphoreImportFlags::empty()) // permanent import (shared payload)
             .fd(dup_fd);
+        // SAFETY: `sem` was just created on this device and `dup_fd` is a duplicate of a timeline
+        // semaphore's export. The spec asks for an opaque descriptor's importer to be the same
+        // physical device and driver as its exporter, which nothing here checks.
         match unsafe { ext.import_semaphore_fd(&import) } {
             Ok(()) => {}
             Err(e) => {
+                // SAFETY: the failed import took neither the descriptor nor a use of the semaphore.
                 unsafe {
                     libc::close(dup_fd);
                     device.destroy_semaphore(sem, None);
@@ -183,14 +201,21 @@ impl VulkanBackend {
             .command_buffers(&cmds)
             .signal_semaphores(&sems)
             .push_next(&mut tl);
+        // SAFETY: `cmd` was recorded and ended above, and `submit` and what it chains are locals.
+        // That `sem` is this device's is the caller's, and so is the queue's external
+        // synchronisation: this submit does not take `submit_queue`'s lock.
         if let Err(e) = unsafe {
             self.shared
                 .device
                 .queue_submit(self.shared.queue, &[submit], vk::Fence::null())
         } {
-            // Submit failed → the cmd never runs; free it so it does not leak the shared pool.
-            self.tp_free_cmds(&[cmd]);
-            return Err(be(format!("tp_submit_copy_signal queue_submit: {e}")));
+            // Poison BEFORE freeing so `tp_free_cmds` leaks `cmd` on `ERROR_DEVICE_LOST` and
+            // frees it on an ordinary submit error.
+            let err = self.shared.submit_failed(e, "tp_submit_copy_signal");
+            // SAFETY: `cmd` is this backend's and the failed submit queued nothing; a lost
+            // device has poisoned the backend.
+            unsafe { self.tp_free_cmds(&[cmd]) };
+            return Err(err);
         }
         Ok(cmd)
     }
@@ -221,13 +246,19 @@ impl VulkanBackend {
             .wait_semaphores(&wait_sems)
             .wait_dst_stage_mask(&wait_stages)
             .push_next(&mut tl);
+        // SAFETY: `cmd` was recorded and ended above, and `submit` and what it chains are locals.
+        // That the semaphores are this device's is the caller's, and so is the queue's external
+        // synchronisation: this submit does not take `submit_queue`'s lock.
         if let Err(e) = unsafe {
             self.shared
                 .device
                 .queue_submit(self.shared.queue, &[submit], vk::Fence::null())
         } {
-            self.tp_free_cmds(&[cmd]);
-            return Err(be(format!("tp_submit_copies_wait queue_submit: {e}")));
+            let err = self.shared.submit_failed(e, "tp_submit_copies_wait");
+            // SAFETY: `cmd` is this backend's and the failed submit queued nothing; a lost
+            // device has poisoned the backend.
+            unsafe { self.tp_free_cmds(&[cmd]) };
+            return Err(err);
         }
         Ok(cmd)
     }
@@ -263,18 +294,25 @@ impl VulkanBackend {
     fn tp_submit_wait_free(&self, cmd: vk::CommandBuffer, what: &str) -> Result<()> {
         let cmds = [cmd];
         let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+        // SAFETY: `cmd` was recorded and ended by `tp_record_copies`; the queue's external
+        // synchronisation is the caller's: this submit does not take `submit_queue`'s lock.
         let r = unsafe {
             self.shared
                 .device
                 .queue_submit(self.shared.queue, &[submit], vk::Fence::null())
         };
         if let Err(e) = r {
-            self.tp_free_cmds(&[cmd]);
-            return Err(be(format!("{what} queue_submit: {e}")));
+            let err = self.shared.submit_failed(e, what);
+            // SAFETY: `cmd` is this backend's and the failed submit queued nothing; a lost
+            // device has poisoned the backend.
+            unsafe { self.tp_free_cmds(&[cmd]) };
+            return Err(err);
         }
-        let wait = self.tp_queue_wait_idle();
-        self.tp_free_cmds(&[cmd]);
-        wait
+        // A failed wait leaves `cmd` to the GPU that may still be running it: leaked, not freed.
+        self.tp_queue_wait_idle()?;
+        // SAFETY: `cmd` is this backend's, freed only here, and the queue was just waited idle.
+        unsafe { self.tp_free_cmds(&[cmd]) };
+        Ok(())
     }
 
     /// Allocate + record a one-time command buffer that copies each `(src, dst, bytes)`, optionally
@@ -289,9 +327,30 @@ impl VulkanBackend {
         acquire_external: &[&dyn Buffer],
         release_external: &[&dyn Buffer],
     ) -> Result<vk::CommandBuffer> {
+        // Every submit here records through this first: a poisoned backend records and submits
+        // nothing (see `gpu_wait`).
+        self.shared.live()?;
+        // Same guard as `Backend::copy_buffer`, before anything is allocated or recorded: a region
+        // past either end is a VUID violation, not an error the driver reports.
+        for &(src, dst, bytes) in copies {
+            check_extent(
+                "tp_record_copies",
+                "out of",
+                bytes,
+                as_own_vk_buf(&self.shared, src)?.size,
+            )?;
+            check_extent(
+                "tp_record_copies",
+                "into",
+                bytes,
+                as_own_vk_buf(&self.shared, dst)?.size,
+            )?;
+        }
         let device = &self.shared.device;
         let qf = self.shared.queue_family_index;
-        let pool = *self.shared.cmd_pool.lock().unwrap();
+        let pool = *self.shared.cmd_pool.lock().expect("cmd_pool lock poisoned");
+        // SAFETY: `pool` is this device's command pool; its external synchronisation is the
+        // caller's (`VulkanShared::cmd_pool`).
         let cmd = unsafe {
             device.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
@@ -303,6 +362,9 @@ impl VulkanBackend {
         .map_err(|e| be(format!("tp_record_copies allocate: {e}")))?[0];
         // Any record error past this point must free `cmd` before returning (else it leaks the pool).
         let record = || -> Result<()> {
+            // SAFETY: `cmd` was just allocated; the barriers and regions are locals naming
+            // `VkBuffer`s, each region checked against both sizes above. That the buffers are of
+            // this device (its own or imported on it) is the caller's.
             unsafe {
                 device
                     .begin_command_buffer(
@@ -321,7 +383,7 @@ impl VulkanBackend {
                                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
                                 .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
                                 .dst_queue_family_index(qf)
-                                .buffer(as_vk_buf(*b)?.buffer)
+                                .buffer(as_own_vk_buf(&self.shared, *b)?.buffer)
                                 .offset(0)
                                 .size(vk::WHOLE_SIZE))
                         })
@@ -337,7 +399,15 @@ impl VulkanBackend {
                     );
                 }
                 for &(src, dst, bytes) in copies {
-                    let (s, d) = (as_vk_buf(src)?, as_vk_buf(dst)?);
+                    // Vulkan rejects a 0-byte `vkCmdCopyBuffer` region
+                    // (`VUID-VkBufferCopy-size-01988`).
+                    if bytes == 0 {
+                        continue;
+                    }
+                    let (s, d) = (
+                        as_own_vk_buf(&self.shared, src)?,
+                        as_own_vk_buf(&self.shared, dst)?,
+                    );
                     let region = vk::BufferCopy {
                         src_offset: s.sub_offset as u64,
                         dst_offset: d.sub_offset as u64,
@@ -355,7 +425,7 @@ impl VulkanBackend {
                                 .dst_access_mask(vk::AccessFlags::empty())
                                 .src_queue_family_index(qf)
                                 .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-                                .buffer(as_vk_buf(*b)?.buffer)
+                                .buffer(as_own_vk_buf(&self.shared, *b)?.buffer)
                                 .offset(0)
                                 .size(vk::WHOLE_SIZE))
                         })
@@ -377,7 +447,8 @@ impl VulkanBackend {
             Ok(())
         };
         if let Err(e) = record() {
-            self.tp_free_cmds(&[cmd]);
+            // SAFETY: `cmd` was allocated above and never submitted.
+            unsafe { self.tp_free_cmds(&[cmd]) };
             return Err(e);
         }
         Ok(cmd)
@@ -387,17 +458,28 @@ impl VulkanBackend {
     /// wait per all-reduce, after which the summed partials in scratch are safe for the reduce
     /// dispatch to read. All the cross-device ordering already happened GPU-side on the semaphores.
     pub fn tp_queue_wait_idle(&self) -> Result<()> {
-        unsafe { self.shared.device.queue_wait_idle(self.shared.queue) }
-            .map_err(|e| be(format!("tp_queue_wait_idle: {e}")))
+        self.shared
+            .wait_queue_idle(&|| "tensor-parallel copies and their all-reduce".to_string())
     }
 
     /// Free command buffers returned by the semaphore-submit primitives (call only after their work
-    /// has completed — i.e. after [`tp_queue_wait_idle`](Self::tp_queue_wait_idle)).
-    pub fn tp_free_cmds(&self, cmds: &[vk::CommandBuffer]) {
-        if cmds.is_empty() {
+    /// has completed — i.e. after [`tp_queue_wait_idle`](Self::tp_queue_wait_idle)). A backend
+    /// whose failed wait poisoned it leaks them instead: the GPU may still be running them.
+    ///
+    /// # Safety
+    ///
+    /// Each of `cmds` was allocated by this backend and not freed yet, and unless the backend is
+    /// poisoned none of them is still pending execution.
+    pub unsafe fn tp_free_cmds(&self, cmds: &[vk::CommandBuffer]) {
+        if cmds.is_empty() || self.shared.poisoned() {
             return;
         }
-        let pool = *self.shared.cmd_pool.lock().unwrap();
+        let pool = *self
+            .shared
+            .cmd_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: not poisoned, and the rest is this function's contract.
         unsafe { self.shared.device.free_command_buffers(pool, cmds) };
     }
 }

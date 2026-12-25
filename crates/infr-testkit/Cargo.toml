@@ -1,12 +1,19 @@
 [package]
 name = "infr-testkit"
+description = "Test-only backend parity harness for infr. Never published"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+authors.workspace = true
+homepage.workspace = true
 # Test-support only: every backend takes this as a `[dev-dependencies]` entry, so it is never in a
 # production dependency graph. Not published.
 publish = false
+
+[lints]
+workspace = true
 
 [dependencies]
 # The agnostic seam the harness drives a backend through (`Backend`/`Graph`/`Op`) plus the shared
@@ -20,3 +27,4 @@ infr-core.workspace = true
 infr-gguf.workspace = true
 half.workspace = true
 bytemuck.workspace = true
+rngr.workspace = true

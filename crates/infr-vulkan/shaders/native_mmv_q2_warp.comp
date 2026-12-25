@@ -1,0 +1,371 @@
+#version 460
+// 1-warp (local_size_x = 32), zero-barrier (when gl_NumSubgroups == 1, or gl_SubgroupSize >= 16
+// under -DK16), low-register int8 dp4a Q2_0 / PQ2_0 / Q1_0 / PQ1_0 / TQ1_0 / PTQ1_0 decode GEMV:
+//   y = x·Wᵀ (or y = res + x·Wᵀ under -DUSE_RES)
+// on pre-quantized int8 activations (qa/dact from quant_q8; all six formats are symmetric, so
+// sact is unused).
+//
+// Two K-reduction geometries sharing the exact same branchless aligned NW/NW2/NW4 weight-load and
+// on-the-fly unpack + dp4a inner loop (1 lane per 32-element sub-block):
+//   - Default (32 K-lanes/output): all 32 lanes cooperate on NR output rows (1024 elems/step),
+//     reduced via subgroupAdd (+ shared combine when gl_NumSubgroups > 1).
+//   - -DK16 (2×16 K-lanes/output): two independent 16-lane clusters each handle NR output rows
+//     (2*NR outputs/WG, 512 elems/step per cluster), reduced via subgroupClusteredAdd(..., 16u)
+//     with zero barrier when gl_SubgroupSize >= 16 (SIMD8 fallback uses shared memory + 1 barrier).
+// -DNR=1 | -DNR=2 (default), default Q2_0 (-DQ2_0_QK=64u | 128u for PQ2_0), -DFMT_Q1_0
+// (-DQ1_0_QK=128u default for Q1_0 | 64u for PQ1_0), or -DFMT_TQ1_0 (-DTQ1_0_QK=256 default for
+// TQ1_0 | 128 for PTQ1_0), optional -DK16, optional -DUSE_RES.
+// Requires in_f % W_QK == 0 && w_base % W_QK == 0.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef K16
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
+#include "wave64.glsl"
+
+#ifndef NR
+#define NR 2
+#endif
+#ifdef FMT_Q1_0
+#ifndef Q1_0_QK
+#define Q1_0_QK 128u
+#endif
+#define W_QK Q1_0_QK
+#define W_BPB (2u + Q1_0_QK / 8u)
+#define W_SUB_SHIFT ((Q1_0_QK == 128u) ? 2u : 1u)
+#define W_SUB_MASK ((Q1_0_QK / 32u) - 1u)
+#define W_SUB_BYTES_SHIFT 2u
+#elif defined(FMT_TQ1_0)
+#ifndef TQ1_0_QK
+#define TQ1_0_QK 256
+#endif
+#define W_QK uint(TQ1_0_QK)
+#if TQ1_0_QK == 256
+#define W_BPB 54u
+#define W_SUB_SHIFT 3u
+#define W_SUB_MASK 7u
+#elif TQ1_0_QK == 128
+#define W_BPB 28u
+#define W_SUB_SHIFT 2u
+#define W_SUB_MASK 3u
+#else
+#error "TQ1_0_QK is 256 or 128"
+#endif
+#else
+#ifndef Q2_0_QK
+#define Q2_0_QK 64u
+#endif
+#define W_QK Q2_0_QK
+#define W_BPB (2u + Q2_0_QK / 4u)
+#define W_SUB_SHIFT ((Q2_0_QK == 128u) ? 2u : 1u)
+#define W_SUB_MASK ((Q2_0_QK / 32u) - 1u)
+#define W_SUB_BYTES_SHIFT 3u
+#endif
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform PC {
+    uint in_f; uint out_f; uint w_base; uint arena_lo; uint arena_hi;
+} pc;
+layout(binding = 0) readonly buffer QA { uvec4 qa4[]; };       // int8 activations [in_f/16]
+layout(binding = 1) readonly buffer DA { float16_t dact[]; };  // per-32-elem scale [in_f/32]
+#ifdef USE_RES
+layout(binding = 2) readonly buffer RB { float res[]; };
+#endif
+layout(binding = 3) writeonly buffer YB { float y[]; };
+
+#include "native_weight_addr.glsl"
+#define NW(i) arena_word(i)
+
+#ifdef K16
+shared float red[2u * uint(NR) * 2u]; // SIMD8 fallback partials (used only when gl_SubgroupSize < 16u)
+#else
+shared float red[NR * 4u]; // per-subgroup partials when gl_NumSubgroups > 1u (e.g. SIMD8/SIMD16)
+#endif
+
+#ifdef FMT_Q1_0
+#include "mmv_unpack_q1.glsl"
+#elif defined(FMT_TQ1_0)
+#include "mmv_unpack_tq1.glsl"
+#else
+#include "mmv_unpack_q2.glsl"
+#endif
+
+void main() {
+    w_addr = arena_base(pc.arena_lo, pc.arena_hi);
+    uint tid = gl_LocalInvocationIndex;
+    uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+#ifdef K16
+    uint cl = tid >> 4u;
+    uint sl = tid & 15u;
+    uint wg_o0 = wg * 2u * uint(NR);
+    if (wg_o0 >= pc.out_f) { return; } // workgroup-uniform early exit
+    uint o0 = (wg * 2u + cl) * uint(NR);
+#else
+    uint o0 = wg * uint(NR);
+    if (o0 >= pc.out_f) { return; }
+#endif
+
+    uint nsub = pc.in_f / 32u;
+    uint nblk = pc.in_f / W_QK;
+
+    // Clamp tail rows to the last valid row so no weight load reads past the tensor; tail rows are
+    // never written.
+    uint rb[NR];
+    precise float acc[NR];
+    [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+        uint row = min(o0 + r, pc.out_f - 1u);
+        rb[r] = (pc.w_base / W_QK + row * nblk) * W_BPB;
+        acc[r] = 0.0;
+    }
+
+#ifdef K16
+    for (uint s = sl; s < nsub; s += 16u) {
+#else
+    for (uint s = tid; s < nsub; s += 32u) {
+#endif
+        uint blk = s >> W_SUB_SHIFT;
+        uint sbb = blk * W_BPB;
+#ifdef FMT_TQ1_0
+        uint run = s & W_SUB_MASK;
+#else
+        uint sub_off = (s & W_SUB_MASK) << W_SUB_BYTES_SHIFT;
+#endif
+
+        uvec4 a0 = qa4[s * 2u];
+        uvec4 a1 = qa4[s * 2u + 1u];
+        float da = float(dact[s]);
+
+#ifdef FMT_Q1_0
+        uint dws[NR];
+        uint q0s[NR];
+        uint q1s[NR];
+        [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+            uint bd = rb[r] + sbb;
+            bool odd = (bd & 2u) != 0u;
+            uint qoff = bd + 2u + sub_off;
+            uint qwb = qoff >> 2u;
+            dws[r] = NW(bd >> 2u);
+            q0s[r] = NW(qwb);
+            q1s[r] = NW(odd ? qwb : (qwb + 1u));
+        }
+
+        [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+            bool odd = ((rb[r] + sbb) & 2u) != 0u;
+            float d = unpackHalf2x16(odd ? (dws[r] >> 16u) : dws[r]).x;
+            uint bits = odd ? q0s[r] : ((q0s[r] >> 16u) | (q1s[r] << 16u));
+            int dp = 0;
+            dp += dotPacked4x8EXT(mmv_unpack_q1(bits), int(a0.x));
+            dp += dotPacked4x8EXT(mmv_unpack_q1(bits >> 4u), int(a0.y));
+            dp += dotPacked4x8EXT(mmv_unpack_q1(bits >> 8u), int(a0.z));
+            dp += dotPacked4x8EXT(mmv_unpack_q1(bits >> 12u), int(a0.w));
+            dp += dotPacked4x8EXT(mmv_unpack_q1(bits >> 16u), int(a1.x));
+            dp += dotPacked4x8EXT(mmv_unpack_q1(bits >> 20u), int(a1.y));
+            dp += dotPacked4x8EXT(mmv_unpack_q1(bits >> 24u), int(a1.z));
+            dp += dotPacked4x8EXT(mmv_unpack_q1(bits >> 28u), int(a1.w));
+
+            precise float scale = d * da;
+            precise float term = scale * float(dp);
+            acc[r] += term;
+        }
+#elif defined(FMT_TQ1_0)
+#if TQ1_0_QK == 256
+        uint offA = (run < 5u) ? 0u : 32u;
+        uint offB = (run < 5u) ? 16u : ((run == 7u) ? 36u : 32u);
+        uint mA = (run < 5u) ? (mmv_tq1_pow3(run) * 0x01010101u)
+                             : ((run == 5u) ? 0x01010101u
+                                            : ((run == 6u) ? 0x09090909u : 0x51515151u));
+        uint mB = (run < 5u) ? mA
+                             : ((run == 5u) ? 0x03030303u
+                                            : ((run == 6u) ? 0x1B1B1B1Bu : 0x1B090301u));
+        uint dws[NR];
+        uvec4 qAs[NR];
+        uint qAts[NR];
+        uvec4 qBs[NR];
+        uint qBts[NR];
+        [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+            uint bd = rb[r] + sbb;
+            bool odd = (bd & 2u) != 0u;
+            uint wba = (bd + offA) >> 2u;
+            uint wbb = (bd + offB) >> 2u;
+            dws[r] = NW((bd + 52u) >> 2u);
+            qAs[r] = NW4(wba);
+            qAts[r] = NW(odd ? (wba + 4u) : wba);
+            qBs[r] = NW4(wbb);
+            qBts[r] = NW(odd ? (wbb + 4u) : wbb);
+        }
+
+        [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+            bool odd = ((rb[r] + sbb) & 2u) != 0u;
+            float d = unpackHalf2x16(odd ? (dws[r] >> 16u) : dws[r]).x;
+            uvec4 qA = qAs[r];
+            uvec4 qB = qBs[r];
+            if (odd) {
+                qA = uvec4((qA.x >> 16u) | (qA.y << 16u), (qA.y >> 16u) | (qA.z << 16u),
+                           (qA.z >> 16u) | (qA.w << 16u), (qA.w >> 16u) | (qAts[r] << 16u));
+                qB = uvec4((qB.x >> 16u) | (qB.y << 16u), (qB.y >> 16u) | (qB.z << 16u),
+                           (qB.z >> 16u) | (qB.w << 16u), (qB.w >> 16u) | (qBts[r] << 16u));
+            }
+            if (run == 7u) { qB = uvec4(qB.w); }
+            int dp = 0;
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qA.x, mA & 0xFFu), int(a0.x));
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qA.y, (mA >> 8u) & 0xFFu), int(a0.y));
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qA.z, (mA >> 16u) & 0xFFu), int(a0.z));
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qA.w, mA >> 24u), int(a0.w));
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qB.x, mB & 0xFFu), int(a1.x));
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qB.y, (mB >> 8u) & 0xFFu), int(a1.y));
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qB.z, (mB >> 16u) & 0xFFu), int(a1.z));
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qB.w, mB >> 24u), int(a1.w));
+
+            precise float scale = d * da;
+            precise float term = scale * float(dp);
+            acc[r] += term;
+        }
+#else
+        uint mA = (run == 0u) ? 0x01010101u : ((run == 1u) ? 0x09090909u
+                                             : ((run == 2u) ? 0x51515151u : 0x1B1B0909u));
+        uint mB = (run == 0u) ? 0x03030303u : ((run == 1u) ? 0x1B1B1B1Bu
+                                             : ((run == 2u) ? 0x03030101u : 0x09015151u));
+        uvec4 los[NR];
+        uvec4 his[NR];
+        [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+            uint wb = (rb[r] + sbb) >> 2u;
+            los[r] = NW4(wb);
+            his[r] = NW4(wb + 3u);
+        }
+
+        [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+            uvec4 lo = los[r];
+            uvec4 hi = his[r];
+            float d = unpackHalf2x16(hi.w >> 16u).x;
+            uvec4 mid = hi.yzyz;
+            uint h = hi.w & 0xFFFFu;
+            uint h3 = ((h & 0xFFu) | ((h & 0xFF00u) << 8u)) * 3u;
+            uint qh = h | ((h3 & 0xFFu) << 16u) | ((h3 & 0x00FF0000u) << 8u);
+            uvec4 qA = (run == 3u) ? mid : lo;
+            uvec4 qB = (run < 2u) ? lo : ((run == 2u) ? mid : uvec4(mid.xy, qh, qh));
+            int dp = 0;
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qA.x, mA & 0xFFu), int(a0.x));
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qA.y, (mA >> 8u) & 0xFFu), int(a0.y));
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qA.z, (mA >> 16u) & 0xFFu), int(a0.z));
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qA.w, mA >> 24u), int(a0.w));
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qB.x, mB & 0xFFu), int(a1.x));
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qB.y, (mB >> 8u) & 0xFFu), int(a1.y));
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qB.z, (mB >> 16u) & 0xFFu), int(a1.z));
+            dp += dotPacked4x8EXT(mmv_unpack_tq1(qB.w, mB >> 24u), int(a1.w));
+
+            precise float scale = d * da;
+            precise float term = scale * float(dp);
+            acc[r] += term;
+        }
+#endif
+#else
+        uint dws[NR];
+        uvec2 qvs[NR];
+        uint qts[NR];
+        [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+            uint bd = rb[r] + sbb;
+            bool odd = (bd & 2u) != 0u;
+            uint qoff = bd + 2u + sub_off;
+            uint qwb = qoff >> 2u;
+            dws[r] = NW(bd >> 2u);
+            qvs[r] = NW2(qwb);
+            qts[r] = NW(odd ? qwb : (qwb + 2u));
+        }
+
+        [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+            bool odd = ((rb[r] + sbb) & 2u) != 0u;
+            float d = unpackHalf2x16(odd ? (dws[r] >> 16u) : dws[r]).x;
+            uvec2 qv = qvs[r];
+            uint qt = qts[r];
+            uint w0 = odd ? qv.x : ((qv.x >> 16u) | (qv.y << 16u));
+            uint w1 = odd ? qv.y : ((qv.y >> 16u) | (qt << 16u));
+            int dp = 0;
+            dp += dotPacked4x8EXT(mmv_unpack_q2(w0), int(a0.x));
+            dp += dotPacked4x8EXT(mmv_unpack_q2(w0 >> 8u), int(a0.y));
+            dp += dotPacked4x8EXT(mmv_unpack_q2(w0 >> 16u), int(a0.z));
+            dp += dotPacked4x8EXT(mmv_unpack_q2(w0 >> 24u), int(a0.w));
+            dp += dotPacked4x8EXT(mmv_unpack_q2(w1), int(a1.x));
+            dp += dotPacked4x8EXT(mmv_unpack_q2(w1 >> 8u), int(a1.y));
+            dp += dotPacked4x8EXT(mmv_unpack_q2(w1 >> 16u), int(a1.z));
+            dp += dotPacked4x8EXT(mmv_unpack_q2(w1 >> 24u), int(a1.w));
+
+            precise float scale = d * da;
+            precise float term = scale * float(dp);
+            acc[r] += term;
+        }
+#endif
+    }
+
+#ifdef K16
+    if (gl_SubgroupSize >= 16u) {
+        [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+            float sum = subgroupClusteredAdd(acc[r], 16u);
+            if (sl == 0u && o0 + r < pc.out_f) {
+#ifdef USE_RES
+                y[o0 + r] = res[o0 + r] + sum;
+#else
+                y[o0 + r] = sum;
+#endif
+            }
+        }
+    } else {
+        [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+            float s8 = subgroupAdd(acc[r]);
+            if (subgroupElect()) {
+                red[(cl * uint(NR) + r) * 2u + (sl >> 3u)] = s8;
+            }
+        }
+        barrier();
+        if (sl == 0u) {
+            [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+                if (o0 + r < pc.out_f) {
+                    float sum = red[(cl * uint(NR) + r) * 2u]
+                              + red[(cl * uint(NR) + r) * 2u + 1u];
+#ifdef USE_RES
+                    y[o0 + r] = res[o0 + r] + sum;
+#else
+                    y[o0 + r] = sum;
+#endif
+                }
+            }
+        }
+    }
+#else
+    float sum[NR];
+    [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+        sum[r] = subgroupAdd(acc[r]);
+    }
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) {
+            [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+                red[gl_SubgroupID * uint(NR) + r] = sum[r];
+            }
+        }
+        barrier();
+        if (tid == 0u) {
+            [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+                float v = 0.0;
+                for (uint s = 0u; s < gl_NumSubgroups; s++) {
+                    v += red[s * uint(NR) + r];
+                }
+                sum[r] = v;
+            }
+        }
+    }
+    if (tid == 0u) {
+        [[unroll]] for (uint r = 0u; r < uint(NR); r++) {
+            if (o0 + r < pc.out_f) {
+                float v = sum[r];
+#ifdef USE_RES
+                v += res[o0 + r];
+#endif
+                y[o0 + r] = v;
+            }
+        }
+    }
+#endif
+}

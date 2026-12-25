@@ -6,7 +6,7 @@
 //! Turning MSL into something a GPU runs is TWO compilers:
 //!
 //! 1. the **front end**, MSL → AIR (Apple's IR), which `MTLDevice.newLibraryWithSource:` runs over
-//!    the ~340 KB [`msl_source`](crate::msl_source) assembles, and
+//!    the source [`msl_source`](crate::msl_source) assembles, and
 //! 2. the **back end**, AIR → that GPU's ISA, which every `MTLComputePipelineState` creation runs
 //!    for one kernel.
 //!
@@ -17,7 +17,7 @@
 //! line tools installed on the user's machine; that is not an acceptable runtime dependency for a
 //! CLI, so the front-end compile is paid on every launch and shows up as `library` in the
 //! `INFR_PROF` line. If that turns out to dominate, the answer is a build-time `.metallib` in the
-//! release artifact, not a runtime cache — a separate slice.
+//! release artifact, not a runtime cache.
 //!
 //! What IS cached is every PSO: `MTLBinaryArchive` collects compiled compute pipelines, serializes
 //! to a file, and — passed as `MTLComputePipelineDescriptor.binaryArchives` — lets a later launch
@@ -60,17 +60,17 @@
 
 use crate::pcache_blob;
 use infr_core::config::Config;
-use infr_core::kernel_cache::{fnv1a, KernelCache};
+use infr_core::kernel_cache::{KernelCache, fnv1a};
 use metal::foreign_types::ForeignType;
 use metal::{BinaryArchive, BinaryArchiveDescriptor, ComputePipelineDescriptor};
 use metal::{ComputePipelineDescriptorRef, ComputePipelineState, Device, FunctionRef};
 use objc::runtime::Object;
 use objc::{class, msg_send, sel, sel_impl};
 use std::collections::BTreeSet;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Producer magic + on-disk layout version, in the shared envelope. `INFRMPC1` is the first: the
@@ -116,7 +116,7 @@ struct State {
 
 /// One device's persisted pipeline archive: the shared on-disk cache, the live `MTLBinaryArchive`,
 /// and the bookkeeping that keeps the two in step.
-pub(crate) struct ArchiveCache {
+pub struct ArchiveCache {
     disk: KernelCache,
     archive: BinaryArchive,
     /// The blob path, for deriving temp paths. (`disk.path()` is `Some` whenever we exist — a
@@ -131,11 +131,6 @@ pub(crate) struct ArchiveCache {
     pub(crate) seeded: bool,
     state: Mutex<State>,
 }
-
-// MTLBinaryArchive is used only under `state`'s lock (adds and serialization are serialized by it);
-// the metal-rs wrapper is !Send/!Sync purely because it holds a raw obj-c pointer.
-unsafe impl Send for ArchiveCache {}
-unsafe impl Sync for ArchiveCache {}
 
 impl ArchiveCache {
     /// Open this device's archive: seeded from `~/.cache/infr/metal-pipelines-<device>.bin` when a
@@ -236,7 +231,7 @@ impl ArchiveCache {
     /// The descriptor carries nothing but the function and the archive list, so it is equivalent
     /// to `newComputePipelineStateWithFunction:` in every respect that reaches the GPU
     /// (`maxTotalThreadsPerThreadgroup = 0` ⇒ device default,
-    /// `threadGroupSizeIsMultipleOfThreadExecutionWidth = NO`). R1: the numerics cannot move.
+    /// `threadGroupSizeIsMultipleOfThreadExecutionWidth = NO`), so the numerics cannot move.
     ///
     /// `FailOnBinaryArchiveMiss` is NOT passed — on a miss Metal must compile the pipeline, which
     /// is exactly what we want; the manifest, not an error code, tells us whether it was a hit.
@@ -248,55 +243,29 @@ impl ArchiveCache {
     ) -> (Option<ComputePipelineState>, bool) {
         objc::rc::autoreleasepool(|| {
             let mut st = self.state.lock().unwrap();
-            let hit = st.present.contains(name);
-
-            let desc = ComputePipelineDescriptor::new();
-            desc.set_compute_function(Some(func));
-            desc.set_binary_archives(&[&self.archive]);
-            let pso = match pipeline_from_descriptor(device, &desc) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    if !st.broken {
-                        tracing::warn!(
-                            "[infr-metal] creating a pipeline through the binary archive failed \
-                             ({e}) — falling back to uncached pipeline creation for this run."
-                        );
-                        st.broken = true;
-                    }
-                    None
-                }
-            };
-
-            if !hit && !st.broken {
-                // A SEPARATE descriptor: `addComputePipelineFunctionsWithDescriptor:` populates an
-                // archive, and handing it one that already points at that same archive is not a
-                // combination Apple documents.
-                let add = ComputePipelineDescriptor::new();
-                add.set_compute_function(Some(func));
-                match self
-                    .archive
-                    .add_compute_pipeline_functions_with_descriptor(&add)
-                {
-                    Ok(true) => {
-                        st.present.insert(name.to_string());
-                        st.added += 1;
-                        st.dirty = true;
-                    }
-                    other => {
-                        let why = match other {
-                            Err(e) => e,
-                            _ => "refused without an error".to_string(),
-                        };
-                        tracing::warn!(
-                            "[infr-metal] this Metal device would not add {name} to a binary \
-                             archive ({why}) — running without a persisted pipeline cache."
-                        );
-                        st.broken = true;
-                    }
-                }
-            }
+            let (pso, hit) = st.resolve_pipeline(
+                name,
+                || {
+                    let desc = ComputePipelineDescriptor::new();
+                    desc.set_compute_function(Some(func));
+                    desc.set_binary_archives(&[&self.archive]);
+                    pipeline_from_descriptor(device, &desc)
+                },
+                || {
+                    // A SEPARATE descriptor: `addComputePipelineFunctionsWithDescriptor:` populates
+                    // an archive, and handing it one that already points at that same archive is
+                    // not a combination Apple documents.
+                    let add = ComputePipelineDescriptor::new();
+                    add.set_compute_function(Some(func));
+                    self.archive
+                        .add_compute_pipeline_functions_with_descriptor(&add)
+                },
+            );
+            let should_save = pso.is_some() && !st.broken;
             drop(st);
-            self.maybe_save();
+            if should_save {
+                self.maybe_save();
+            }
             (pso, hit)
         })
     }
@@ -315,7 +284,10 @@ impl ArchiveCache {
     /// so whatever we seeded from disk did not hang the GPU. Final save, then disarm this
     /// instance's marker. Idempotent — a second call saves nothing and removes an absent file.
     pub(crate) fn finish(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.save_locked(&mut st);
         drop(st);
         self.disk.disarm();
@@ -356,11 +328,26 @@ impl ArchiveCache {
         match std::fs::read(&out) {
             Ok(bytes) if !bytes.is_empty() => {
                 let names: Vec<String> = st.present.iter().cloned().collect();
-                // The seam owns the envelope, the checksum, and the atomic+durable rename.
-                let _ = self.disk.store(&pcache_blob::encode(&names, &bytes));
-                st.blob_bytes = bytes.len();
-                st.dirty = false;
-                st.last_save = Instant::now();
+                match pcache_blob::encode(&names, &bytes) {
+                    Some(payload) => {
+                        // The seam owns the envelope, the checksum, and the atomic+durable rename.
+                        let _ = self.disk.store(&payload);
+                        st.blob_bytes = bytes.len();
+                        st.dirty = false;
+                        st.last_save = Instant::now();
+                    }
+                    // A manifest past `pcache_blob`'s limits would be stored and then miss on
+                    // every launch; stop saving instead, and say why.
+                    None => {
+                        tracing::warn!(
+                            "[infr-metal] the pipeline archive's manifest ({} names) exceeds the \
+                             cache format's limits — this run keeps its pipelines, but the next \
+                             launch will compile them again.",
+                            names.len()
+                        );
+                        st.broken = true;
+                    }
+                }
             }
             // Metal said it wrote the archive and there is nothing there: do not store an empty
             // payload (which `pcache_blob::decode` would reject on the next launch anyway).
@@ -371,7 +358,10 @@ impl ArchiveCache {
 
     /// `(pipelines added this run, last blob size, gave up)` — for the `INFR_PROF` summary.
     pub(crate) fn stats(&self) -> (u64, usize, bool) {
-        let st = self.state.lock().unwrap();
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (st.added, st.blob_bytes, st.broken)
     }
 
@@ -382,6 +372,61 @@ impl ArchiveCache {
 }
 
 impl State {
+    /// Drive one pipeline lookup/insert against the archive state machine. Pure over the `build`
+    /// and `add` callbacks so load-failure and broken-archive short-circuit transitions are
+    /// unit-tested without a Metal device.
+    ///
+    /// - If the archive is already marked `broken`, returns `(None, false)` without retrying.
+    /// - If `build` fails, marks `broken = true`, clears `present`, and returns `(None, false)`
+    ///   (never misreporting `hit = true` when the archive could not serve the pipeline).
+    /// - On a miss whose `build` succeeded, attempts `add`; if `add` fails or returns `Ok(false)`,
+    ///   marks `broken = true` and clears `present` so future calls bypass the broken archive.
+    fn resolve_pipeline<T>(
+        &mut self,
+        name: &str,
+        build: impl FnOnce() -> std::result::Result<T, String>,
+        add: impl FnOnce() -> std::result::Result<bool, String>,
+    ) -> (Option<T>, bool) {
+        if self.broken {
+            return (None, false);
+        }
+        let hit = self.present.contains(name);
+        let pso = match build() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    "[infr-metal] creating a pipeline through the binary archive failed ({e}) — \
+                     falling back to uncached pipeline creation for this run."
+                );
+                self.broken = true;
+                self.present.clear();
+                return (None, false);
+            }
+        };
+        if !hit {
+            match add() {
+                Ok(true) => {
+                    self.present.insert(name.to_string());
+                    self.added += 1;
+                    self.dirty = true;
+                }
+                other => {
+                    let why = match other {
+                        Err(e) => e,
+                        _ => "refused without an error".to_string(),
+                    };
+                    tracing::warn!(
+                        "[infr-metal] this Metal device would not add {name} to a binary archive \
+                         ({why}) — running without a persisted pipeline cache."
+                    );
+                    self.broken = true;
+                    self.present.clear();
+                }
+            }
+        }
+        (Some(pso), hit)
+    }
+
     /// Is a mid-run save due? Split out so a test can exercise the debounce without a device.
     fn save_due(&self) -> bool {
         self.dirty && !self.broken && self.last_save.elapsed().as_secs() >= SAVE_DEBOUNCE_SECS
@@ -409,12 +454,9 @@ fn seed_archive(
 ) -> std::result::Result<(BinaryArchive, PathBuf), String> {
     let tmp = temp_path(blob, "archive-in");
     std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    let url = match file_url(&tmp) {
-        Some(u) => u,
-        None => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err("cache path is not valid UTF-8".to_string());
-        }
+    let Some(url) = file_url(&tmp) else {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("cache path is not valid UTF-8".to_string());
     };
     let desc = BinaryArchiveDescriptor::new();
     desc.set_url(&url);
@@ -434,10 +476,10 @@ fn seed_archive(
 /// Hand-rolled rather than metal-rs's `Device::new_compute_pipeline_state`, which messages
 /// `newComputePipelineStateWithDescriptor:error:` — a selector `MTLDevice` does not declare (the
 /// descriptor form has always carried `options:reflection:`). An unrecognized selector raises an
-/// Objective-C exception, i.e. an abort on every Mac, and nothing off a Mac can catch that: metal-rs
-/// 0.33 is deprecated and its untested bindings are exactly this kind of trap. The other
-/// descriptor-taking wrapper, `new_compute_pipeline_state_with_reflection`, sends the right message
-/// but then `retain`s and wraps the reflection out-param unconditionally — with
+/// Objective-C exception, i.e. an abort on every Mac, and nothing off a Mac can catch that:
+/// metal-rs 0.33 is deprecated and its untested bindings are exactly this kind of trap. The other
+/// descriptor-taking wrapper, `new_compute_pipeline_state_with_reflection`, sends the right
+/// message but then `retain`s and wraps the reflection out-param unconditionally — with
 /// [`MTLPipelineOption::None`] that pointer is nil, and `foreign_types` wraps pointers in a
 /// `NonNull`. So: the raw call, `options = None`, `reflection = NULL`.
 ///
@@ -447,6 +489,8 @@ fn pipeline_from_descriptor(
     desc: &ComputePipelineDescriptorRef,
 ) -> std::result::Result<ComputePipelineState, String> {
     let dev: &metal::DeviceRef = device;
+    // SAFETY: the selector is `MTLDevice`'s and the arguments match it; a nil reflection is
+    // allowed with no reflection option. The callers hold an autorelease pool for `err`.
     unsafe {
         let mut err: *mut Object = std::ptr::null_mut();
         // `new…` ⇒ the returned object is +1 and owned by us; `ComputePipelineState`'s Drop
@@ -508,8 +552,7 @@ fn sweep_stale_temps(blob: &Path) {
         let stale = e
             .metadata()
             .and_then(|m| m.modified())
-            .map(|t| SystemTime::now().duration_since(t).unwrap_or_default() > TEMP_TTL)
-            .unwrap_or(false);
+            .is_ok_and(|t| SystemTime::now().duration_since(t).unwrap_or_default() > TEMP_TTL);
         if stale {
             let _ = std::fs::remove_file(e.path());
         }
@@ -529,6 +572,8 @@ fn sweep_stale_temps(blob: &Path) {
 /// is what lets the URL outlive the drain.
 fn file_url(path: &Path) -> Option<metal::URL> {
     let s = path.to_str()?;
+    // SAFETY: inside a pool, as `nsstring` asks. `fileURLWithPath:` returns nil or an
+    // autoreleased `NSURL`, retained here so that the `metal::URL` owns it.
     objc::rc::autoreleasepool(|| unsafe {
         let ns = nsstring(s);
         let url: *mut Object = msg_send![class!(NSURL), fileURLWithPath: ns];
@@ -556,6 +601,7 @@ fn supports_binary_archives(device: &Device) -> bool {
 /// transmuted into a Rust `bool` (which has exactly two valid bit patterns).
 fn responds_to(device: &Device, sel: objc::runtime::Sel) -> bool {
     let dev: &metal::DeviceRef = device;
+    // SAFETY: `respondsToSelector:` is on every `NSObject` and returns a `BOOL`.
     let answer: objc::runtime::BOOL = unsafe { msg_send![dev, respondsToSelector: sel] };
     answer != objc::runtime::NO
 }
@@ -570,6 +616,8 @@ fn architecture_name(device: &Device) -> String {
     }
     let dev: &metal::DeviceRef = device;
     // Self-contained pool: the result is an OWNED String, so nothing here outlives the drain.
+    // SAFETY: `architecture` is sent only to a device that answers it, and returns nil or an
+    // `MTLArchitecture`, whose `name` is an `NSString`.
     objc::rc::autoreleasepool(|| unsafe {
         let arch: *mut Object = msg_send![dev, architecture];
         if arch.is_null() {
@@ -584,6 +632,8 @@ fn architecture_name(device: &Device) -> String {
 /// parsing — which is exactly right here: it is hashed verbatim, never interpreted, and only has to
 /// CHANGE when the OS (and with it Metal's compiler) does.
 fn os_version() -> String {
+    // SAFETY: `processInfo` and `operatingSystemVersionString` are plain `NSProcessInfo`
+    // getters; nil is checked, and `nsstring_to_string` takes it.
     objc::rc::autoreleasepool(|| unsafe {
         let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
         if info.is_null() {
@@ -601,15 +651,19 @@ fn os_version() -> String {
 unsafe fn nsstring(s: &str) -> *mut Object {
     /// `NSUTF8StringEncoding`.
     const UTF8: usize = 4;
-    let obj: *mut Object = msg_send![class!(NSString), alloc];
-    let obj: *mut Object = msg_send![
-        obj,
-        initWithBytes: s.as_ptr() as *const c_void
-        length: s.len()
-        encoding: UTF8
-    ];
-    let _: *mut c_void = msg_send![obj, autorelease];
-    obj
+    // SAFETY: `NSString` responds to `alloc`, `initWithBytes:length:encoding:`, and `autorelease`,
+    // `s` is valid UTF-8 for `s.len()` bytes, and the caller is inside an autorelease pool.
+    unsafe {
+        let obj: *mut Object = msg_send![class!(NSString), alloc];
+        let obj: *mut Object = msg_send![
+            obj,
+            initWithBytes: s.as_ptr() as *const c_void
+            length: s.len()
+            encoding: UTF8
+        ];
+        let _: *mut c_void = msg_send![obj, autorelease];
+        obj
+    }
 }
 
 /// Copy an `NSString`'s UTF-8 out into an owned `String` (empty for nil).
@@ -620,11 +674,15 @@ unsafe fn nsstring_to_string(s: *mut Object) -> String {
     if s.is_null() {
         return String::new();
     }
-    let bytes: *const c_char = msg_send![s, UTF8String];
-    if bytes.is_null() {
-        return String::new();
+    // SAFETY: `s` is a non-nil valid `NSString` by the caller's contract, and `UTF8String` returns
+    // either null or a NUL-terminated UTF-8 C string valid for the current autorelease scope.
+    unsafe {
+        let bytes: *const c_char = msg_send![s, UTF8String];
+        if bytes.is_null() {
+            return String::new();
+        }
+        CStr::from_ptr(bytes).to_string_lossy().into_owned()
     }
-    CStr::from_ptr(bytes).to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -691,5 +749,80 @@ mod tests {
         ] {
             assert!(!theirs.starts_with("metal-pipelines-applem2.archive-"));
         }
+    }
+
+    #[test]
+    fn resolve_pipeline_clears_hit_and_disables_broken_archive_on_load_failure() {
+        let mut st = state(false, false, Duration::ZERO);
+        st.present.insert("k_present".to_string());
+
+        // Archive load fails for a kernel listed in `present`: must NOT report `hit = true`,
+        // must mark `broken = true`, and must clear `present`.
+        let mut add_called = false;
+        let (pso, hit) = st.resolve_pipeline::<u32>(
+            "k_present",
+            || Err("corrupt archive".to_string()),
+            || {
+                add_called = true;
+                Ok(true)
+            },
+        );
+        assert_eq!(pso, None);
+        assert!(!hit, "a failed archive load must never report hit = true");
+        assert!(!add_called);
+        assert!(st.broken);
+        assert!(st.present.is_empty());
+
+        // Subsequent calls on a broken archive short-circuit without invoking `build` or `add`.
+        let mut build_called = false;
+        let (pso2, hit2) = st.resolve_pipeline::<u32>(
+            "k_other",
+            || {
+                build_called = true;
+                Ok(1)
+            },
+            || {
+                add_called = true;
+                Ok(true)
+            },
+        );
+        assert_eq!(pso2, None);
+        assert!(!hit2);
+        assert!(!build_called, "broken archive must not be retried");
+        assert!(!add_called);
+    }
+
+    #[test]
+    fn resolve_pipeline_tracks_hit_miss_and_add_failure() {
+        let mut st = state(false, false, Duration::ZERO);
+
+        // Cold miss -> builds and adds -> records in `present`, `added == 1`, `dirty == true`.
+        let (pso, hit) = st.resolve_pipeline("k1", || Ok(7u32), || Ok(true));
+        assert_eq!(pso, Some(7));
+        assert!(!hit);
+        assert_eq!(st.added, 1);
+        assert!(st.dirty);
+        assert!(st.present.contains("k1"));
+
+        // Warm hit -> builds from archive without calling `add`.
+        let mut add_called = false;
+        let (pso, hit) = st.resolve_pipeline(
+            "k1",
+            || Ok(8u32),
+            || {
+                add_called = true;
+                Ok(true)
+            },
+        );
+        assert_eq!(pso, Some(8));
+        assert!(hit);
+        assert!(!add_called);
+
+        // Miss where `add` fails -> returns built PSO with `hit = false` and disables archive.
+        let (pso, hit) = st.resolve_pipeline("k2", || Ok(9u32), || Err("refused".to_string()));
+        assert_eq!(pso, Some(9));
+        assert!(!hit);
+        assert!(st.broken);
+        assert!(st.present.is_empty());
     }
 }

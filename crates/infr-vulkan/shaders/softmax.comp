@@ -1,6 +1,6 @@
 #version 460
 // Row-wise softmax: y[r,:] = softmax(x[r,:] * scale), one workgroup per row. diffusion-gemma's
-// in-graph self-conditioning (see docs/diffusion-gemma.md's Phase-B and the reference's
+// in-graph self-conditioning (see docs/models/diffusion-gemma.md's Phase-B and the reference's
 // `dg_canvas_embed`): softmaxes the previous step's canvas logits over the FULL vocab before the
 // soft-embedding matmul. Same 256-thread subgroup-reduction shape as `rmsnorm.comp` — `dim` here
 // is the vocab (hundreds of thousands wide), so the cooperative reduction matters just as much.
@@ -11,6 +11,7 @@
 // only a tiny 4-byte host `upload` between calls, no push-constant/plan change.
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#include "wave64.glsl"
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 

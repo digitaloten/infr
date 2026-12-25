@@ -9,6 +9,7 @@
 // single subgroupAdd — no LDS, no barriers. Grid is rows·nk (8192 at rows=512, nk=16), so this pass
 // is embarrassingly parallel and effectively free next to the scan.
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#include "wave64.glsl"
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -27,8 +28,13 @@ layout(binding = 3) writeonly buffer QN { float qng[]; }; // [rows, nk*kd] q̂ �
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
-    uint tok = gl_WorkGroupID.x / pc.nk;
-    uint kh = gl_WorkGroupID.x % pc.nk;
+    // Flat (token, k-head) index across `Recorder::dispatch_wide`'s 2-D split of a grid wider than
+    // `maxComputeWorkGroupCount[0]`; equal to `gl_WorkGroupID.x` when unsplit. A padding
+    // workgroup returns whole, before any subgroup op, so control flow stays uniform.
+    uint unit = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (unit >= pc.rows * pc.nk) { return; }
+    uint tok = unit / pc.nk;
+    uint kh = unit % pc.nk;
     uint base = tok * pc.nk * pc.kd + kh * pc.kd;
 
     float ks = 0.0, qs = 0.0;

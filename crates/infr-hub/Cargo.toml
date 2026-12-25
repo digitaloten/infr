@@ -1,21 +1,32 @@
 [package]
 name = "infr-hub"
+description = "Hugging Face Hub model download and cache resolution for infr"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+authors.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# `test_support`: helpers other crates' tests use, enabled from their dev-dependencies.
+test-support = []
 
 [dependencies]
 infr-core.workspace = true
+infr-plat.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
 indicatif.workspace = true
-dirs.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
-libc.workspace = true
+infr-gguf.workspace = true
 
 [dev-dependencies]
+infr-plat = { workspace = true, features = ["test-support"] }
 tempfile = "3"

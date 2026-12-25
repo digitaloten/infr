@@ -3,12 +3,27 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+    # `closed` is included so merging or closing a PR enters the PR's
+    # concurrency group and cancels any in-progress or queued CI run for it;
+    # every job skips when `github.event.action == 'closed'`, so no runner is
+    # allocated.
+    types: [opened, synchronize, reopened, closed]
   workflow_dispatch: {}
 
+# A superseded run is cancelled only on pull requests. Each pull request has
+# one group with `cancel-in-progress: true`, so a newer push (`synchronize`),
+# a reopen, or closing/merging the PR cancels any older queued or running run
+# for that PR. Pushes to `main` or `v*` tags and manual `workflow_dispatch`
+# runs each get their own group per ref and sha with
+# `cancel-in-progress: false` and are never cancelled.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: >-
+    ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' &&
+    github.event.pull_request.number || format('{0}-{1}', github.ref,
+    github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,66 +32,187 @@ env:
   # to surface upstream incompatibility early. Mirrors the krypt / tikr baseline.
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
-# Mostly Linux: infr is a Vulkan-first engine. `glslc` (shaderc) compiles the
-# compute shaders at build time, and the dp4a shaders need a recent glslc
-# (GL_EXT_integer_dot_product) — Ubuntu 24.04 ships shaderc 2023.8 which is too
-# old, so we pin ubuntu-26.04 (shaderc 2025+). The GPU integration tests are
-# #[ignore]'d (they need a real Vulkan device); CI builds + runs the CPU suite.
-# ash loads Vulkan at runtime via dlopen, so no libvulkan is needed to build.
-# The `test-macos` job additionally builds on Apple Silicon and runs the
-# reference Metal backend's parity suite against a real Metal device.
+# infr builds on Linux, macOS and Windows, and each OS's checks (`clippy` and
+# the tests, plus fmt, docs, audit and machete on Linux) are the steps of one job
+# (`linux`, `windows`, `macos`; see `docs/testing/ci-matrix.md`) built on
+# `kryptic-sh/actions/rust-checks`: a job apiece paid its own runner start,
+# checkout, toolchain and cold build, and macOS runners are the scarce ones. Every
+# runner needs `glslc` — shaderc's GLSL compiler — because
+# `infr-vulkan`'s build script compiles the compute shaders to SPIR-V at build time
+# with no prebuilt fallback; `.github/actions/install-glslc` is the one place
+# that knows how per platform. ash dlopens Vulkan at runtime, so no libvulkan is
+# needed to BUILD, and the GPU integration tests are `#[ignore]`d (they need a
+# real device) — CI runs the CPU suite.
+#
+# The CPU output is the same bits on every OS, SIMD tier and thread count
+# (`docs/internals/math.md`), so the exact-token goldens run on all
+# three: `cpu-goldens` runs the whole golden file on Linux, and the `windows`
+# and `macos` jobs run two of its goldens after their own suite (macOS's is
+# aarch64). What stays single-platform, and why: `build` is a
+# release-profile smoke test the per-OS jobs already cover in debug;
+# `macos` runs the Metal
+# parity suite, which needs a real Metal device and `--include-ignored`;
+# `windows-smoke` is a Windows-only gap-filler, since Linux and macOS already
+# download and run models in other jobs.
 
 jobs:
-  fmt:
-    name: cargo fmt --check
+  # Linux, in ONE job: fmt, clippy (the default run and the two feature builds),
+  # the intra-doc link check, audit, machete, the whole test suite and the
+  # planted-bug demonstration. They were six jobs, each paying a runner start, a
+  # checkout and a toolchain; one job per OS keeps the number of concurrent jobs
+  # down. `kryptic-sh/actions/rust-checks` runs the generic checks as steps of
+  # its own, each even when an earlier one failed, and fails at its end naming
+  # every failed check; the repo's own steps follow it and gate on its
+  # `setup-ok` output, so a broken setup is reported once. macOS is the `macos`
+  # job.
+  #
+  # `doc` is the intra-doc link check: links are not checked by `cargo build` or
+  # `clippy`, so they rot silently (a single pass once fixed 140 broken links
+  # across nine crates). Linux-only because a doc link resolves the same
+  # everywhere. The action passes `--keep-going`, which is load-bearing: without
+  # it cargo stops at the FIRST crate that fails, which is how a backlog entry
+  # once recorded "23 links across 4 crates" when the real figure was 140 across
+  # 9 — a partial run reported as a total.
+  #
+  # `audit` checks RustSec advisories against `Cargo.lock` on every change: it
+  # fails only on a vulnerability, an unmaintained or yanked crate is a warning.
+  # `cron.yml`'s cargo-deny run rechecks a quiet tree weekly. `machete` finds a
+  # dependency no source file names; a crate used only through a macro's
+  # expansion is listed under `[package.metadata.cargo-machete]` in its
+  # manifest, with the reason.
+  #
+  # The two clippy feature sets: `infr-llama`'s `mutations` feature (the
+  # planted-bug hooks of `docs/testing/gpu-tolerance.md`) is compiled out of
+  # every other build, so a change near its hooks would break only the feature
+  # build; and the `profile` feature (host instrumentation,
+  # `docs/perf/playbook.md`) likewise, so a missed optional-dependency edge
+  # would only show in a profiling build. Linux only: the code is the same on
+  # every platform.
+  linux:
+    name: Linux (fmt, clippy, docs, audit, machete, tests)
+    if: github.event.action != 'closed'
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/install-glslc
+      - id: checks
+        uses: kryptic-sh/actions/rust-checks@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
-          toolchain: stable
-          components: rustfmt
-          cache: false
-      - run: rustup update --no-self-update stable
-      - run: cargo fmt --all -- --check
+          rustflags: -D warnings
+          cache-on-failure: 'false'
+          fmt: 'true'
+          doc: 'true'
+          doc-rustdocflags: >-
+            -D rustdoc::broken_intra_doc_links -D
+            rustdoc::private_intra_doc_links
+          audit: 'true'
+          machete: 'true'
+          clippy-feature-sets: |
+            --features infr-llama/mutations
+            -p infr-cli --features profile
+      # The planted-bug demonstration that needs no GPU or model: every bug of
+      # `docs/testing/gpu-tolerance.md`'s Mutations section planted in the synthetic
+      # models and scored on the CPU reference, so the gate is shown to fail
+      # on every push, and the pure comparison the shadow-gate demonstration judges
+      # its faults by, on synthetic rows. Linux only, like the feature's clippy run.
+      - name: The planted-bug CPU demonstration
+        if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' }}
+        run:
+          cargo nextest run -p infr-llama --locked --features mutations --test
+          gpu_tolerance -E 'test(planted_bugs_fail_the_gate_on_the_cpu) |
+          test(/^planted::shadow::tests::/)'
 
-  clippy:
-    name: cargo clippy
-    runs-on: ubuntu-26.04
+  # Windows, in ONE job: clippy, the whole test suite and two CPU goldens (see
+  # the `linux` job for how `rust-checks` and the steps after it fit together).
+  # macOS is the `macos` job.
+  windows:
+    name: Windows (clippy, tests, CPU goldens)
+    if: github.event.action != 'closed'
+    runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v7
-      - name: Install glslc (shaderc)
-        run: sudo apt-get update && sudo apt-get install -y glslc
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/install-glslc
+      - id: checks
+        uses: kryptic-sh/actions/rust-checks@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
-          toolchain: stable
-          components: clippy
-          cache: false
-      - run: rustup update --no-self-update stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: cargo test
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install glslc (shaderc)
-        run: sudo apt-get update && sudo apt-get install -y glslc
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+          rustflags: -D warnings
+          cache-on-failure: 'false'
+      # Two CPU goldens on Windows, and on macOS in the `macos` job below: the
+      # checked-in hashes are the Linux ones, and one CPU output on every system
+      # is the point
+      # (`docs/internals/math.md`). They reuse the debug build above (`infr-cpu`
+      # is built at opt-level 3 in dev) rather than a release build with a
+      # rust-cache entry of its own. The models (Qwen3-0.6B 379 MB, Qwen3.5-0.8B
+      # 508 MB: the smallest pair that holds a Q4_K/Q6_K dense model and the
+      # gated DeltaNet one, whose golden the Q8_0 tier fix changed) live in
+      # their own hub cache, which only this step reads, and the cache is saved
+      # from `main` only (pull requests restore it). macOS is the only
+      # whole-model run on aarch64. Cache cost: one models entry per OS,
+      # 379 + 508 MB, about 0.9 GB each, and no rust-cache entry of its
+      # own. With the Linux models entry's change to `-v3` (1.66 GB, replacing
+      # the 1.1 GB `-v2`, which is no longer written and ages out), these steps
+      # add about 2.3 GB to the repository's cache. They run even when a check
+      # above failed (`!cancelled()`), and the models are saved only when their
+      # download step succeeded.
+      - name: Restore the golden models
+        if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' }}
+        id: os-models
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          toolchain: stable
-          cache: false
-      - run: rustup update --no-self-update stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+          path: ${{ runner.temp }}/hf-goldens
+          key: hf-goldens-os-qwen3-06b_qwen35-08b-q4km-v1-${{ runner.os }}
+      - name: Download the golden models
+        id: os-download
+        if: ${{ !cancelled() && steps.os-models.outcome == 'success' && steps.os-models.outputs.cache-hit != 'true' }}
+        shell: bash
+        env:
+          HF_HUB_CACHE: ${{ runner.temp }}/hf-goldens
+        run: |
+          fetch() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if [ "$attempt" -lt 3 ]; then
+                echo "::warning::'$*' failed (attempt $attempt); retrying in 30s"
+                sleep 30
+              fi
+            done
+            return 1
+          }
+          fetch pipx install huggingface_hub
+          fetch hf download unsloth/Qwen3-0.6B-GGUF Qwen3-0.6B-Q4_K_M.gguf
+          fetch hf download unsloth/Qwen3.5-0.8B-GGUF Qwen3.5-0.8B-Q4_K_M.gguf
+      - name: Save the golden models
+        if: >-
+          ${{ !cancelled() && steps.os-download.outcome == 'success'
+          && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          tool: nextest
-      - run: cargo nextest run --workspace --locked
-      - run: cargo test --doc --workspace --locked
+          path: ${{ runner.temp }}/hf-goldens
+          key: hf-goldens-os-qwen3-06b_qwen35-08b-q4km-v1-${{ runner.os }}
+      # `INFR_TEST_REQUIRE_MODELS` turns a missing model into a failure, and the
+      # summary must say both ran: a skip, or a filter that matches nothing,
+      # would otherwise pass.
+      - name: CPU goldens (Qwen3-0.6B, Qwen3.5-0.8B)
+        if: ${{ !cancelled() && steps.os-models.outcome == 'success' }}
+        shell: bash
+        env:
+          HF_HUB_CACHE: ${{ runner.temp }}/hf-goldens
+          INFR_TEST_REQUIRE_MODELS: "1"
+        run: |
+          cargo nextest run -p infr-llama --test cpu_backend --locked --color never \
+            -E 'test(=qwen3::cpu_golden_qwen3) | test(=qwen35::cpu_golden_qwen35)' 2>&1 | tee goldens.log
+          grep -E "Summary .* 2 tests run: 2 passed" goldens.log
+          # `/v1/completions` served from Qwen3-0.6B and checked against the engine:
+          # its text, and its `logprobs` against the engine's own logits, and a
+          # reply ending mid-character flushed only when not streamed.
+          cargo nextest run -p infr-cli --locked --color never \
+            -E 'test(=cmd::serve::tests::completions_route_matches_the_engine_on_a_real_model) | test(=cmd::serve::tests::completions_logprobs_are_the_models_on_a_real_model) | test(=cmd::serve::tests::a_reply_ending_mid_character_is_flushed_only_when_not_streamed_on_a_real_model)' 2>&1 \
+            | tee completions.log
+          grep -E "Summary .* 3 tests run: 3 passed" completions.log
 
   # CPU generation goldens against REAL models. The `cpu_golden_*` /
-  # `cpu_kv_*` tests in `infr-llama/tests/cpu_backend.rs` self-skip when the
+  # `cpu_kv_*` tests in `infr-llama/tests/cpu_backend/` self-skip when the
   # GGUF isn't in the HF cache (see the `need_model!` macro), so on a bare
   # runner they always no-op — which is exactly how a real arch-correctness bug
   # (the Q8_0 sub-256 truncation that changed gemma-3-1b's output) slipped past
@@ -86,107 +222,775 @@ jobs:
   # caches them across runs, and runs the CPU suite so those goldens actually
   # execute and their hashes are asserted. Runs in parallel with the other jobs.
   #
+  # `INFR_TEST_REQUIRE_MODELS` makes a test whose model is missing fail instead
+  # of skip, and the step checks the three goldens' names in the output, so a
+  # wrong cache path or a failed download cannot report green. The models cache
+  # is saved from `main` only; pull requests restore it.
+  #
   # Model set (Q4_K_M, ~1.7 GB total) — one per distinct architecture family
   # with a CPU golden, deliberately excluding the multi-GB MoE / big models:
   #   unsloth/gemma-3-1b-it-GGUF  (769 MB) — dense SWA/GeGLU, hd=256; the
   #                                          non-256-in_f arch that caught Q8_0
   #   unsloth/Qwen3-0.6B-GGUF     (379 MB) — dense; also drives the cpu_kv_*
   #                                          coherence + quant-sweep tests
-  # Qwen3.5-0.8B (gated-DeltaNet) is intentionally NOT downloaded: its longer
-  # greedy generation is FP-sensitive, so the exact-token golden hash is not
-  # portable across CPU microarchitectures (coherent but different tokens on the
-  # runner vs the dev box). gemma3/qwen3 are short + stable enough to reproduce
-  # bit-for-bit; with the model absent, cpu_golden_qwen35 self-skips (need_model!).
+  #   unsloth/Qwen3.5-0.8B-GGUF   (508 MB) — gated DeltaNet. It was left out as
+  #                                          "not portable" (273f8d4). S4 of plan 11
+  #                                          (`docs/internals/math.md`)
+  #                                          made the AVX-512 Q8_0 kernels round
+  #                                          as the others do; whether that was
+  #                                          July's cause, this job will say.
   cpu-goldens:
     name: cargo test (CPU goldens, real models)
+    if: github.event.action != 'closed'
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v7
-      - name: Install glslc (shaderc)
-        run: sudo apt-get update && sudo apt-get install -y glslc
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/install-glslc
+      - uses: kryptic-sh/actions/rust-setup@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
-          toolchain: stable
           cache: false
-      - run: rustup update --no-self-update stable
-      - uses: Swatinem/rust-cache@v2
+          rustflags: -D warnings
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Cache the downloaded GGUFs across runs. The key encodes the exact model
       # set + quant, so it only re-downloads when that list changes (bump the
-      # `-v1` suffix if you change the models below).
-      - name: Cache golden model GGUFs
-        uses: actions/cache@v4
+      # suffix if you change the models below; the old key is then never
+      # written again and ages out). Saved from `main` only.
+      - name: Restore golden model GGUFs
+        id: models
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/huggingface
-          key: hf-cpu-goldens-gemma3-1b_qwen3-06b-q4km-v2
+          key: hf-cpu-goldens-gemma3-1b_qwen3-06b_qwen35-08b-q4km-v3
+      # Skipped on a cache hit: the cache is only saved by a job that passed,
+      # so a hit holds both files, and `hf download` would still ask the hub
+      # about them — which turns a hub outage into a failed run for nothing.
       - name: Download golden GGUFs (single file per repo)
+        if: steps.models.outputs.cache-hit != 'true'
         run: |
-          pipx install huggingface_hub
-          hf download unsloth/gemma-3-1b-it-GGUF gemma-3-1b-it-Q4_K_M.gguf
-          hf download unsloth/Qwen3-0.6B-GGUF   Qwen3-0.6B-Q4_K_M.gguf
+          fetch() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if [ "$attempt" -lt 3 ]; then
+                echo "::warning::'$*' failed (attempt $attempt); retrying in 30s"
+                sleep 30
+              fi
+            done
+            return 1
+          }
+          fetch pipx install huggingface_hub
+          fetch hf download unsloth/gemma-3-1b-it-GGUF gemma-3-1b-it-Q4_K_M.gguf
+          fetch hf download unsloth/Qwen3-0.6B-GGUF Qwen3-0.6B-Q4_K_M.gguf
+          fetch hf download unsloth/Qwen3.5-0.8B-GGUF Qwen3.5-0.8B-Q4_K_M.gguf
+      - name: Save golden model GGUFs
+        if: steps.models.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/huggingface
+          key: hf-cpu-goldens-gemma3-1b_qwen3-06b_qwen35-08b-q4km-v3
       # Release build: these run real CPU inference (the f32 reference backend),
       # which is far too slow to time out in debug. Single-threaded because the
       # goldens mutate process-global generation env under a shared lock.
-      - run: cargo test --release -p infr-llama --test cpu_backend --locked -- --test-threads=1
+      # `shell: bash` for `pipefail`: a failing `cargo test` must not hide behind `tee`.
+      - name: CPU goldens and the other model tests
+        shell: bash
+        env:
+          INFR_TEST_REQUIRE_MODELS: "1"
+        run: |
+          cargo test --release -p infr-llama --test cpu_backend --locked -- --test-threads=1 --color never 2>&1 | tee goldens.log
+          for t in qwen3::cpu_golden_qwen3 gemma::cpu_golden_gemma3 qwen35::cpu_golden_qwen35; do
+            grep -E "^test $t \.\.\. ok$" goldens.log
+          done
+      # `/v1/completions` served from Qwen3-0.6B through the real serve adapter and
+      # checked against the engine, its text and its `logprobs`, a JSON answer with a
+      # `name` field kept as content with tools offered, and a chat template's
+      # `raise_exception` answered `400` from gemma-3-1b-it, and a forced tool call
+      # cut by `max_tokens` answered `200` `length` from Qwen3-0.6B, and a reply ending
+      # mid-character flushed only when not streamed; these live in the
+      # `infr` binary's tests, which the model-less workspace test runs of the
+      # `linux`, `windows` and `macos` jobs only ever run as a skip.
+      - name: The completions and chat routes and a template raise on a real model
+        shell: bash
+        env:
+          INFR_TEST_REQUIRE_MODELS: "1"
+        run: |
+          tests="cmd::serve::tests::completions_route_matches_the_engine_on_a_real_model cmd::serve::tests::completions_logprobs_are_the_models_on_a_real_model cmd::serve::tests::a_template_raise_answers_400_on_a_real_model cmd::serve::tests::a_json_answer_with_a_name_field_is_content_on_a_real_model cmd::serve::tests::a_forced_tool_call_cut_by_max_tokens_is_length_on_a_real_model cmd::serve::tests::a_reply_ending_mid_character_is_flushed_only_when_not_streamed_on_a_real_model"
+          cargo test --release -p infr-cli --bin infr --locked -- --exact $tests --color never 2>&1 | tee completions.log
+          for t in $tests; do
+            grep -E "^test $t \.\.\. ok$" completions.log
+          done
+      # The library's model-gated tests (forced-tool grammar masking, special-token
+      # handling in user text) return early without a model, so the model-less
+      # `linux`, `windows` and `macos` jobs report them as passed; this job has
+      # the models, and requires them.
+      - run: cargo test --release -p infr-llama --lib --locked
+        env:
+          INFR_TEST_REQUIRE_MODELS: "1"
 
   build:
     name: cargo build --release
+    if: github.event.action != 'closed'
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v7
-      - name: Install glslc (shaderc)
-        run: sudo apt-get update && sudo apt-get install -y glslc
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/install-glslc
+      - uses: kryptic-sh/actions/rust-setup@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
-          toolchain: stable
           cache: false
-      - run: rustup update --no-self-update stable
-      - uses: Swatinem/rust-cache@v2
+          rustflags: -D warnings
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --release --workspace --locked
 
-  # Cheap Linux guard for the macOS-only `infr-metal` crate: `cargo check`
-  # cross-compiled to aarch64-apple-darwin doesn't link, so no macOS SDK is
-  # needed — it just typechecks the match arms/tests that the Linux clippy/test
-  # jobs skip (they never build `infr-metal`). Catches Op-signature drift before
-  # the expensive `test-macos` runner. Drop this job if it ever proves flaky.
+  # Cheap Linux guard for the Apple target: cross-compiling to
+  # aarch64-apple-darwin doesn't link, so no macOS SDK is needed — it just
+  # typechecks and lints what the Linux jobs compile for a different arch, plus
+  # `infr-metal`, which they never build at all (it is `#![cfg(target_os =
+  # "macos")]`). Catches arch-conditional dead code and Op-signature drift in
+  # under a minute, before the `macos` job spends its minutes.
+  #
+  # The crate list is every crate that cross-builds. The rest cannot: `ring`
+  # (via rustls → reqwest → infr-hub) and `onig_sys` (via tokenizers →
+  # infr-chat/infr-llama) are C/C++ and need an Apple toolchain, which takes
+  # infr-hub, infr-chat, infr-llama, infr-server and infr-cli with
+  # them. Those are covered natively by the `macos` job.
   metal-check:
-    name: cargo check (infr-metal, Apple target)
+    name: cargo clippy (Apple target)
+    if: github.event.action != 'closed'
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v7
-      - name: Install glslc (shaderc)
-        run: sudo apt-get update && sudo apt-get install -y glslc
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/install-glslc
+      - uses: kryptic-sh/actions/rust-setup@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
-          toolchain: stable
-          target: aarch64-apple-darwin
+          targets: aarch64-apple-darwin
+          components: clippy
           cache: false
-      - run: rustup update --no-self-update stable
-      - run: rustup target add aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check -p infr-metal --all-targets --locked --target aarch64-apple-darwin
+          rustflags: -D warnings
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run:
+          cargo clippy -p infr-plat -p infr-prof -p infr-prof-rt -p infr-core -p
+          infr-gguf -p infr-cpu -p infr-vulkan -p infr-metal -p infr-testkit
+          --all-targets --locked --target aarch64-apple-darwin -- -D warnings
 
-  # macOS / Metal: the Linux jobs above never build `infr-metal` (it is
-  # `#![cfg(target_os = "macos")]`). This job builds the workspace on an
-  # Apple-Silicon runner — which has a real Metal device — and runs the
-  # infr-metal parity suite. Those tests are `#[ignore]`d like the Vulkan GPU
-  # tests, so they need an explicit `--include-ignored`.
+  # The whole workspace for the aarch64 Linux release target. Nothing else
+  # compiles that target on a pull request, so a break there used to surface
+  # only on `main`, in `dist`: `Vec<*const i8>` filled from `CStr::as_ptr`
+  # type-checks wherever `c_char` is `i8` (x86_64, and aarch64 macOS) but not on
+  # aarch64 Linux, where it is `u8` (74d8b6a5; also reported in issue #93). On
+  # pushes `dist` builds the target too, but only `infr-cli`'s binary in
+  # release: not the tests, benches and examples, not `debug_assertions` code,
+  # and not `infr-testkit`. Running on `main` as well keeps that covered and
+  # gives pull requests a `main` cache to start from. Manual runs include it;
+  # tags skip it, and it is deliberately not in the release `needs`.
+  #
+  # Same toolchain as `dist`, zig as the C/C++ cross compiler against glibc
+  # 2.28, because the build scripts of `ring` and `onig_sys` compile
+  # C/C++ for the TARGET even under `check`. `-D warnings` is set explicitly
+  # through the action's `rustflags` input, as in the other jobs: the
+  # `RUSTFLAGS` it exports replaces `.cargo/config.toml`'s `target-cpu=native`,
+  # which keeps CI on the baseline CPU (docs/testing/ci-matrix.md).
+  # Keep it on every new job.
+  #
+  # Only `main` saves caches here: the repo's cache is near its size limit, and
+  # an entry saved by a pull request is readable by that pull request alone. The
+  # Zig cache is off because `check` links nothing, and setup-zig would save a
+  # new entry per run (its key carries the run id).
+  linux-arm-check:
+    name: cargo check (aarch64 Linux target)
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && github.event.action != 'closed' }}
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/install-glslc
+      - uses: kryptic-sh/actions/rust-setup@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
+        with:
+          targets: aarch64-unknown-linux-gnu
+          cache: false
+          rustflags: -D warnings
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: step-security/setup-zig@1e9fbd457bcc3587b58845344a267f12f151709c # v2.2.2
+        with:
+          version: "0.15.1"
+          use-cache: false
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-zigbuild@0.25.1
+      # `cargo zigbuild` always builds; its `check` subcommand is reached by
+      # calling the binary directly.
+      - run:
+          cargo-zigbuild check --workspace --all-targets --locked --target
+          aarch64-unknown-linux-gnu.2.28
+
+  # macOS, in ONE job: clippy, the whole test suite and the Metal parity suite, the packaging of
+  # the Apple release target (a dry run on every non-PR push and manual run, the upload on a `v*`
+  # tag), then (on `main` pushes and manual runs) the informational CPU bench. They were six jobs on
+  # `macos-15` (a `dist` leg per Apple target among them), each paying a runner start, checkout,
+  # toolchain, cache restore and a mostly cold build; macOS runners are the scarce ones, so they
+  # share all of that here and trade wall time for it. Each check is a step of its own, named for
+  # what it runs, and every one runs even when an earlier one failed (`!cancelled()`), so a clippy
+  # failure does not hide a test failure; the job is red if any of them failed. The generic checks
+  # are `kryptic-sh/actions/rust-checks`' (clippy, build, nextest, doc tests); its `setup-ok` output
+  # gates every step after it, so a broken setup is reported once, not as a failure of every check.
+  #
+  # The Linux jobs never build `infr-metal` (it is `#![cfg(target_os =
+  # "macos")]`); this one runs on an Apple-Silicon runner, which has a real
+  # Metal device, and runs the infr-metal parity suite. Those tests are
+  # `#[ignore]`d like the Vulkan GPU tests, so they need an explicit
+  # `--include-ignored`.
   #
   # `--nocapture` is load-bearing, not debug noise: `tests/pcache.rs` prints the
   # cold-vs-warm pipeline-cache breakdown (MSL front end, which is NOT cached,
-  # versus PSO creation, which is), and this log is the ONLY place that
-  # measurement exists — no one on this project has a Metal device.
-  test-macos:
-    name: cargo test (macOS / Metal)
+  # versus PSO creation, which is), and `tests/device_facts.rs` prints what this
+  # runner's device allows; this log is the ONLY place either exists — no one on
+  # this project has a Metal device.
+  #
+  # The bandwidth probes (`gemv_bw`, `deltanet_bw`, `moe_bw`,
+  # `dispatch_overhead`) are evidence, not checks, and took most of the Metal
+  # step's time: they are not in the list below, and run from `metal.yml`'s
+  # `probes` input. This list is `metal.yml`'s `tests` default plus `pcache`,
+  # `pcache_blob` and the doc tests, which only this job runs. A new test target
+  # of `infr-metal` that is not a probe belongs in both lists.
+  #
+  # One rust-cache for the whole job, saved from `main` only, as in
+  # `linux-arm-check`: the repository's cache is over its limit, and an entry
+  # a pull request saves is readable by that pull request alone. The job id is
+  # part of the key, so `metal.yml`'s job carries the same id (`macos`) to
+  # restore this entry. The two packaging builds go to a target directory
+  # outside `target/`, so their release artifacts are never saved into that
+  # entry (`dist` kept a cache entry per target; these are cold). What does
+  # land in it: the debug build and the clippy output, and the kbench step's
+  # release test build of `infr-cpu` (`target/release`). The bench reuses the
+  # packaged binary and builds nothing.
+  macos:
+    name: macOS (clippy, tests, Metal, packaging dry run)
+    if: github.event.action != 'closed'
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v7
-      - name: Install glslc (shaderc)
-        run: brew install shaderc
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/install-glslc
+      # The `mutations` and `profile` feature clippy runs of the `linux` job are
+      # Linux only (the code is the same on every platform), so none here.
+      - id: checks
+        uses: kryptic-sh/actions/rust-checks@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
-          toolchain: stable
+          rustflags: -D warnings
+          cache-on-failure: 'false'
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Metal parity suite. `--doc` cannot be combined with the target selectors,
+      # so the doc tests are the next step.
+      - name: cargo test -p infr-metal (parity suite)
+        if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' }}
+        run:
+          cargo test -p infr-metal --locked --lib --test parity --test
+          shared_decode_parity --test kernel_names --test backend --test
+          device_facts --test policy --test pcache --test pcache_blob --
+          --include-ignored --nocapture
+      - name: cargo test -p infr-metal --doc
+        if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' }}
+        run: cargo test -p infr-metal --locked --doc
+      # Two CPU goldens: the same step as the `windows` job's (its comment
+      # has the cache cost and why the models live in their own hub cache). macOS
+      # is the first whole-model run on aarch64. The models are saved only when
+      # their download step succeeded, which the other legs' implicit `success()`
+      # used to guarantee and `!cancelled()` does not.
+      - name: Restore the golden models
+        if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' }}
+        id: os-models
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/hf-goldens
+          key: hf-goldens-os-qwen3-06b_qwen35-08b-q4km-v1-${{ runner.os }}
+      - name: Download the golden models
+        id: os-download
+        if: ${{ !cancelled() && steps.os-models.outcome == 'success' && steps.os-models.outputs.cache-hit != 'true' }}
+        shell: bash
+        env:
+          HF_HUB_CACHE: ${{ runner.temp }}/hf-goldens
+        run: |
+          fetch() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if [ "$attempt" -lt 3 ]; then
+                echo "::warning::'$*' failed (attempt $attempt); retrying in 30s"
+                sleep 30
+              fi
+            done
+            return 1
+          }
+          fetch pipx install huggingface_hub
+          fetch hf download unsloth/Qwen3-0.6B-GGUF Qwen3-0.6B-Q4_K_M.gguf
+          fetch hf download unsloth/Qwen3.5-0.8B-GGUF Qwen3.5-0.8B-Q4_K_M.gguf
+      - name: Save the golden models
+        if: >-
+          ${{ !cancelled() && steps.os-download.outcome == 'success'
+          && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/hf-goldens
+          key: hf-goldens-os-qwen3-06b_qwen35-08b-q4km-v1-${{ runner.os }}
+      # `INFR_TEST_REQUIRE_MODELS` turns a missing model into a failure, and the
+      # summary must say both ran: a skip, or a filter that matches nothing,
+      # would otherwise pass.
+      - name: CPU goldens (Qwen3-0.6B, Qwen3.5-0.8B)
+        if: ${{ !cancelled() && steps.os-models.outcome == 'success' }}
+        shell: bash
+        env:
+          HF_HUB_CACHE: ${{ runner.temp }}/hf-goldens
+          INFR_TEST_REQUIRE_MODELS: "1"
+        run: |
+          cargo nextest run -p infr-llama --test cpu_backend --locked --color never \
+            -E 'test(=qwen3::cpu_golden_qwen3) | test(=qwen35::cpu_golden_qwen35)' 2>&1 | tee goldens.log
+          grep -E "Summary .* 2 tests run: 2 passed" goldens.log
+          # `/v1/completions` served from Qwen3-0.6B and checked against the engine:
+          # its text, and its `logprobs` against the engine's own logits, and a
+          # reply ending mid-character flushed only when not streamed.
+          cargo nextest run -p infr-cli --locked --color never \
+            -E 'test(=cmd::serve::tests::completions_route_matches_the_engine_on_a_real_model) | test(=cmd::serve::tests::completions_logprobs_are_the_models_on_a_real_model) | test(=cmd::serve::tests::a_reply_ending_mid_character_is_flushed_only_when_not_streamed_on_a_real_model)' 2>&1 \
+            | tee completions.log
+          grep -E "Summary .* 3 tests run: 3 passed" completions.log
+      # The int8 kernels' speed at each SIMD tier this runner has, scalar
+      # against the NEON `dotprod` kernels (`infr-cpu`'s `kernels/bench.rs`):
+      # one release test binary, the tiers interleaved round by round, medians
+      # printed as `kbench:` lines (`grep '^kbench:'` pulls the table from the
+      # log). A shared runner's absolute figures vary, the ratio to scalar is
+      # the number to read, and a slow run is not a failure, so this step only
+      # reports; that every tier gives the scalar bits is the suite above
+      # (`tier_tests`, `op_hashes`). It runs even when a step above failed:
+      # the timings are wanted either way.
+      - name: Kernel timings by SIMD tier (scalar vs NEON)
+        if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          cargo test --release -p infr-cpu --lib --locked --color never kernels::bench \
+            -- --ignored --nocapture --test-threads=1 2>&1 | tee kbench.log
+          grep '^kbench:' kbench.log
+      # PACKAGING RUNS ON EVERY NON-PR PUSH AND MANUAL RUN ON PURPOSE: a dry run that proves the
+      # Apple target still packages before a tag is cut. Only the publish jobs are gated on `v*`
+      # tags; do not gate these steps to tags to save the runner.
+      #
+      # Packaging of the Apple release target, the same steps `dist` runs for
+      # Linux and Windows (`.github/actions/dist-package`): the release build with
+      # the baseline flags, the smoke run and the archive. On every push that is
+      # not a pull request it is a dry run that catches a packaging break before
+      # a tag; on a `v*` tag the same steps upload the `infr-<target>` artifacts
+      # `publish-github-release` fetches. `macos-min` is the deployment floor it
+      # ships with. Builds go outside `target/`: see the job's cache note above.
+      - name: Package aarch64-apple-darwin (dry run; uploaded on v* tags)
+        id: package-aarch64
+        if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' && github.event_name != 'pull_request' }}
+        uses: ./.github/actions/dist-package
+        with:
+          target: aarch64-apple-darwin
+          macos-min: "11.0"
+          target-dir: ${{ runner.temp }}/infr-dist-target
+          upload: ${{ startsWith(github.ref, 'refs/tags/v') }}
+      # Whole-model CPU speed on Apple Silicon, scalar kernels against the NEON
+      # `dotprod` ones: the figure the `kbench:` kernel table above cannot give.
+      # One release `infr` binary, Qwen3-0.6B Q4_K_M from the golden models
+      # restored above, `infr bench --dev cpu` at `INFR_CPU_MAX_TIER=scalar` and
+      # uncapped, interleaved for three rounds, printed as `mbench:` lines.
+      #
+      # Informational: shared-runner timings vary, so the step is
+      # `continue-on-error` and never fails the job. Only on pushes to `main`
+      # (and a manual run): it is a measurement, not a check. It runs the
+      # aarch64 packaging step's binary instead of building its own, which
+      # differs from a plain release build only in `CARGO_PROFILE_RELEASE_STRIP`
+      # and the deployment floor, neither of which affects speed. If that step
+      # did not succeed, or the models are not there (a cache hit or the
+      # download step above), it says so and measures nothing; it never
+      # downloads or builds.
+      - name: Whole-model CPU speed by SIMD tier
+        if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
+        continue-on-error: true
+        shell: bash
+        env:
+          BENCH_BIN: ${{ runner.temp }}/infr-dist-target/aarch64-apple-darwin/release/infr
+          HF_HUB_CACHE: ${{ runner.temp }}/hf-goldens
+          PACKAGED: ${{ steps.package-aarch64.outcome }}
+          MODELS_PRESENT: ${{ steps.os-models.outputs.cache-hit == 'true' || steps.os-download.outcome == 'success' }}
+        run: |
+          if [ "$PACKAGED" != "success" ] || [ ! -x "$BENCH_BIN" ]; then
+            echo "mbench: the aarch64 packaging step did not produce a binary; nothing measured"
+            exit 0
+          fi
+          if [ "$MODELS_PRESENT" != "true" ]; then
+            echo "mbench: the golden models are not there; nothing measured"
+            exit 0
+          fi
+          model=unsloth/Qwen3-0.6B-GGUF:Q4_K_M
+          bin="$BENCH_BIN"
+          # `--json` prints `[{"avg_ts": X, ...}]`: the mean tokens/s of the reps.
+          # One `infr bench`: `$1` is `scalar` (ceiling) or `uncapped` (none,
+          # the CPU's widest tier: `dotprod` here), `$2` the test's name.
+          run() {
+            local tier=$1 test=$2 ts
+            shift 2
+            if [ "$tier" = scalar ]; then
+              ts=$(INFR_CPU_MAX_TIER=scalar "$bin" bench "$model" \
+                --dev cpu -r 2 --json "$@")
+            else
+              ts=$(env -u INFR_CPU_MAX_TIER "$bin" bench "$model" \
+                --dev cpu -r 2 --json "$@")
+            fi
+            ts=$(echo "$ts" | grep -o '"avg_ts": *[0-9.]*' | grep -o '[0-9.]*$' || true)
+            echo "mbench: round $round $test $tier ${ts:-none} t/s" | tee -a mbench.log
+          }
+          for round in 1 2 3; do
+            for tier in scalar uncapped; do
+              run "$tier" pp512 -p 512 -n 0
+              run "$tier" tg64 -p 0 -n 64
+            done
+          done
+          # The median of the three rounds per test and tier, and uncapped over
+          # scalar. Fields: mbench: round N test tier t/s-value "t/s".
+          med() {
+            awk -v t="$1" -v k="$2" '$4 == t && $5 == k { print $6 }' mbench.log \
+              | sort -n | sed -n 2p
+          }
+          for test in pp512 tg64; do
+            s=$(med "$test" scalar)
+            u=$(med "$test" uncapped)
+            r=$(awk -v a="$u" -v b="$s" 'BEGIN { if (b > 0) printf "%.2f", a / b }')
+            echo "mbench: $test median scalar $s t/s, uncapped $u t/s, uncapped/scalar $r"
+          done
+
+  # Windows end to end: the `windows` job compiles and unit-tests on Windows, but until
+  # this job nothing there had ever downloaded a model or run a generation — and
+  # downloading is where Windows actually differs. It exercises, on a real
+  # Windows filesystem and in one command, the whole path the unit tests can only
+  # approximate: the Hugging Face cache location, the ranged/concurrent pull, the
+  # blob link (a plain account has no `SeCreateSymbolicLinkPrivilege`, so this is
+  # the only place `link_blob`'s HARD-LINK fallback runs), the GGUF open, and a
+  # CPU forward.
+  #
+  # `--dev cpu` because the runner has no GPU. Greedy and 8 tokens: this is a
+  # smoke test of the path, not of what the model says — the token-exact goldens
+  # live in `cpu-goldens`, which is pinned to one CPU for reproducibility.
+  windows-smoke:
+    name: infr run (Windows, end to end)
+    if: github.event.action != 'closed'
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/install-glslc
+      - uses: kryptic-sh/actions/rust-setup@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
+        with:
           cache: false
-      - run: rustup update --no-self-update stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --workspace --locked
-      - run: cargo test -p infr-metal --locked -- --include-ignored --nocapture
+          rustflags: -D warnings
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Same model and quant as `cpu-goldens`, and the same cache-key rule: bump
+      # the suffix when the model below changes. The path is where infr itself
+      # resolves the hub on Windows — `~/.cache/huggingface`, NOT
+      # `%LOCALAPPDATA%`, because `huggingface_hub` has no native-directory arm
+      # and infr agrees with it (see `Store::discover`).
+      - name: Cache the smoke-test GGUF
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/huggingface
+          key: hf-windows-smoke-qwen3-06b-q4km-v1
+      - run: cargo build --release -p infr-cli --locked
+      # The pull is deliberately NOT a separate `infr pull` step: `infr run`
+      # auto-pulls, so this asserts the fetch and the load agree about where the
+      # file went, which is the half a two-step version would not check.
+      - name: Pull a model and generate on CPU
+        shell: pwsh
+        run: |
+          $out = & ./target/release/infr.exe run `
+            unsloth/Qwen3-0.6B-GGUF:Q4_K_M "Say hello." `
+            --dev cpu --max-new 8 --temp 0 --no-think
+          if ($LASTEXITCODE -ne 0) {
+            throw "infr run exited $LASTEXITCODE"
+          }
+          # Generation goes to STDOUT (logs go to stderr), so an empty capture
+          # here means the forward produced nothing however clean the exit was.
+          if ([string]::IsNullOrWhiteSpace($out -join "")) {
+            throw "infr run produced no output on stdout"
+          }
+          Write-Host "generated: $out"
+
+  # Release packaging, after the sibling repos (hrdr, gpur, krypt).
+  #
+  # PACKAGING RUNS ON EVERY NON-PR PUSH AND MANUAL RUN ON PURPOSE (a push to `main`, a tag, a
+  # dispatch). It is a dry run that proves every target still packages before a tag is cut, so a
+  # packaging break is found on `main`, not while releasing. Only the publish jobs
+  # (`publish-github-release` and the ones after it) are gated on `v*` tags. Do not gate packaging
+  # to tags to save runners: the Apple target, which costs the most, is in the `macos` job for that
+  # reason, still dry-run on `main`.
+  #
+  # PRs skip it, and `linux-arm-check` covers its aarch64 Linux leg there with
+  # a `check` (no link). Linux and Windows only: the Apple target is
+  # packaged by the `macos` job, so macOS runs on one runner, and both jobs
+  # build and pack through `.github/actions/dist-package`. Uploading to a
+  # GitHub Release is the separate, tag-gated job below.
+  #
+  # Linux goes through `cargo zigbuild` against glibc 2.28 so the binary runs on
+  # distros older than the runner; zig also compiles the C/C++ that `tokenizers`
+  # (onig_sys) and `ring` pull in. No musl targets: ash loads
+  # libvulkan with dlopen, which a static musl binary cannot do. `glslc` runs on
+  # the HOST inside `infr-vulkan/build/glslc.rs`, so the x86_64 one serves the
+  # aarch64 cross build too.
+  #
+  # The name is static and `target` is the only matrix value, so GitHub names
+  # each leg `Package, dry run on main and release on tags (<target>)`. A name
+  # built from `${{ matrix.target }}` is shown unexpanded on pull requests,
+  # where the `if` skips the job before its matrix exists; and GitHub's suffix
+  # lists EVERY matrix value, so the other per-target settings are looked up
+  # from the triple instead of being matrix keys.
+  dist:
+    name: Package, dry run on main and release on tags
+    if: github.event_name != 'pull_request'
+    runs-on:
+      ${{ fromJSON('{
+      "x86_64-unknown-linux-gnu":"ubuntu-26.04",
+      "aarch64-unknown-linux-gnu":"ubuntu-26.04",
+      "x86_64-pc-windows-msvc":"windows-2025"
+      }')[matrix.target] }}
+    env:
+      DIST_RUSTFLAGS: -D warnings
+      # Empty off Linux, which selects the native build in `dist-package`.
+      DIST_ZIGBUILD_TARGET:
+        ${{ endsWith(matrix.target, '-linux-gnu') && format('{0}.2.28',
+        matrix.target) || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Adding a target means updating, in this job: the `runs-on` table, the
+        # `DIST_ZIGBUILD_TARGET` rule in `env`, the `Check per-target settings`
+        # step, and the list below; and, outside it, `.github/actions/dist-package`
+        # (its archive and smoke rules key on the triple) and the publish jobs
+        # that fetch archives by name. A target missing from `runs-on` fails the
+        # run before any runner starts; the check step catches the rest. An
+        # Apple target is not added here but to the `macos` job's packaging
+        # steps (its `macos-min` is that job's table), and likewise needs the
+        # publish jobs checked.
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - x86_64-pc-windows-msvc
+    steps:
+      # The settings above are lookups and suffix rules on the triple, so a
+      # target they do not know falls through to a default. Refuse that here,
+      # before anything builds.
+      - name: Check per-target settings
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          case "$TARGET" in
+            *-unknown-linux-gnu) want_os=Linux ;;
+            *-pc-windows-msvc) want_os=Windows ;;
+            *)
+              echo "::error::dist has no per-target settings for $TARGET; see the comment above its matrix"
+              exit 1
+              ;;
+          esac
+          if [ "$RUNNER_OS" != "$want_os" ]; then
+            echo "::error::$TARGET runs on $RUNNER_OS, expected $want_os; fix dist's runs-on table"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          CARGO_VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "v$CARGO_VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME != Cargo.toml version $CARGO_VERSION"
+            exit 1
+          fi
+      - uses: ./.github/actions/install-glslc
+      # The shipped binaries are built for each target's BASELINE CPU, which
+      # `dist-package` states and verifies (its header says why). The toolchain
+      # action's `rustflags` input is the same value for the rest of this job.
+      - uses: kryptic-sh/actions/rust-setup@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
+        with:
+          targets: ${{ matrix.target }}
+          cache: false
+          rustflags: ${{ env.DIST_RUSTFLAGS }}
+      - name: Install llvm-tools
+        if: startsWith(matrix.target, 'x86_64-')
+        run: rustup component add llvm-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: dist-${{ matrix.target }}
+      - name: Setup zig
+        if: env.DIST_ZIGBUILD_TARGET != ''
+        uses: step-security/setup-zig@1e9fbd457bcc3587b58845344a267f12f151709c # v2.2.2
+        with:
+          version: "0.15.1"
+      - name: Install cargo-zigbuild
+        if: env.DIST_ZIGBUILD_TARGET != ''
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-zigbuild@0.25.1
+      - uses: ./.github/actions/dist-package
+        with:
+          target: ${{ matrix.target }}
+          rustflags: ${{ env.DIST_RUSTFLAGS }}
+          zigbuild-target: ${{ env.DIST_ZIGBUILD_TARGET }}
+          upload: "true"
+
+  # One verdict over every check job, so a run has a single check that stands
+  # for all of them instead of one per job and leg. It runs `if: always()`
+  # except on a pull request's `closed` event (where every check job and
+  # `ci-verdict` itself are skipped so the run only cancels any older
+  # in-progress run for that PR), and the action fails on a needed job that
+  # failed, was cancelled, or was skipped without being allowed to be. Two are
+  # skipped by design: `dist` on pull requests (its dry run is for pushes and
+  # manual runs) and `linux-arm-check` on tags (`dist` covers that target
+  # there). The publish jobs are not in `needs`: they are gated on the checks
+  # themselves and run on tags only.
+  ci-verdict:
+    name: CI verdict
+    needs:
+      [
+        linux,
+        windows,
+        cpu-goldens,
+        build,
+        metal-check,
+        linux-arm-check,
+        macos,
+        windows-smoke,
+        dist,
+      ]
+    if: ${{ always() && github.event.action != 'closed' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: kryptic-sh/actions/ci-verdict@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
+        with:
+          needs: ${{ toJSON(needs) }}
+          allow-skipped: linux-arm-check dist
+
+  # Gated on every check job, so a red check SKIPS the release rather than
+  # shipping past it — read the run's job list, not its summary, after a tag.
+  publish-github-release:
+    name: Publish GitHub Release
+    needs:
+      [
+        dist,
+        linux,
+        windows,
+        cpu-goldens,
+        build,
+        metal-check,
+        macos,
+        windows-smoke,
+      ]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      # The release body is `CHANGELOG.md` at the tag, so the repo is needed
+      # here, not just the artifacts.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: infr-*
+          merge-multiple: true
+          path: dist
+      - name: Completions + man pages
+        run: |
+          # Archive entries are prefixed ./ (tar -C dist .)
+          tar -xzf dist/infr-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz ./infr
+          mkdir -p pkgext/completions
+          for shell in bash zsh fish powershell elvish nushell; do
+            ./infr --completions "$shell" > "pkgext/completions/infr.$shell"
+          done
+          mkdir -p pkgext/man && ./infr --man-dir pkgext/man
+          tar -C pkgext -czf dist/infr-${GITHUB_REF_NAME}-completions-man.tar.gz .
+      - name: Aggregate checksums
+        working-directory: dist
+        run: sha256sum $(ls infr-* | grep -v '\.sha256$') > SHA256SUMS
+      # The body is the curated changelog section: GitHub's generated notes
+      # only list merged pull requests, so they miss commits pushed straight
+      # to `main`.
+      - uses: kryptic-sh/actions/github-release@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
+        with:
+          files: dist/*
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: [publish-github-release]
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # `cargo publish` builds each crate to verify it; infr-vulkan's build script needs glslc.
+      - uses: ./.github/actions/install-glslc
+      - uses: kryptic-sh/actions/rust-setup@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
+        with:
+          cache: false
+          rustflags: -D warnings
+      - uses: kryptic-sh/actions/crates-publish@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
+        with:
+          token: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          # Explicit order: `infr-metal` carries a versioned `infr-cpu`
+          # dev-dependency (retained in published manifests by Cargo), while
+          # `crates-publish`'s auto-tsort omits dev-dep edges.
+          crates: >-
+            infr-plat infr-prof infr-prof-rt infr-core infr-gguf infr-hub
+            infr-chat infr-cpu infr-vulkan infr-metal infr-server
+            infr-llama infr-cli
+
+  # Prerelease tags (e.g. v0.9.0-rc1) skip the three package channels below:
+  # makepkg refuses a hyphenated pkgver, and the stable tap and bucket should
+  # not publish prereleases.
+  aur-bin:
+    name: Publish AUR (infr-bin)
+    needs: [publish-github-release]
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-26.04
+    steps:
+      # For `Cargo.toml`, which the action reads the package metadata from, and
+      # the .gitignore kept in the AUR repository.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Everything that describes the package is in `crates/infr-cli/Cargo.toml`,
+      # its `[package.metadata.kryptic]` table included.
+      - uses: kryptic-sh/actions/aur-bin@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
+        with:
+          package: infr-cli
+          ssh-key: ${{ secrets.AUR_SSH_KEY }}
+          files: pkg/aur/.gitignore
+
+  brew-tap:
+    name: Publish Homebrew formula
+    needs: [publish-github-release]
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-26.04
+    steps:
+      # For `Cargo.toml`, which the action reads the package metadata from.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: kryptic-sh/actions/brew-tap@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
+        with:
+          package: infr-cli
+          ssh-key: ${{ secrets.BREW_SSH_KEY }}
+
+  scoop-bucket:
+    name: Publish Scoop manifest
+    needs: [publish-github-release]
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-26.04
+    steps:
+      # For `Cargo.toml`, which the action reads the package metadata from.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: kryptic-sh/actions/scoop-bucket@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
+        with:
+          package: infr-cli
+          ssh-key: ${{ secrets.SCOOP_SSH_KEY }}

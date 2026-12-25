@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 #[derive(Default)]
-pub(crate) struct Profile {
+pub struct Profile {
     /// op name → (call count, total wall time spent in `run_op` for that op)
     per_op: HashMap<&'static str, (u64, Duration)>,
     /// op name → total GPU wall (commit+wait) attributed to that op — only populated under
@@ -58,14 +58,15 @@ impl Profile {
         let total: Duration = self.per_op.values().map(|(_, d)| *d).sum();
         let total_s = total.as_secs_f64().max(1e-9);
 
-        // print-ok: the `prof.stages` profiling REPORT — same category as `infr_core::prof::OpProf`'s
-        // table (which the next lines feed): column-aligned output the user asked for, not a
-        // diagnostic, and a per-line `tracing` prefix would destroy the columns.
+        // print-ok: the `prof.stages` profiling REPORT — same category as
+        // `infr_core::prof::OpProf`'s table (which the next lines feed): column-aligned output the
+        // user asked for, not a diagnostic, and a per-line `tracing` prefix would destroy the
+        // columns.
         eprintln!("\n── infr-metal profile ({} forwards) ──", self.forwards);
         if !self.per_op_gpu.is_empty() {
             let mut p = infr_core::prof::OpProf::new("metal", infr_core::prof::Unit::Device);
             for (name, d) in &self.per_op_gpu {
-                let calls = self.per_op.get(name).map(|(c, _)| *c).unwrap_or(1);
+                let calls = self.per_op.get(name).map_or(1, |(c, _)| *c);
                 p.add_n(*name, d.as_secs_f64() * 1e6, calls);
             }
             p.flush();

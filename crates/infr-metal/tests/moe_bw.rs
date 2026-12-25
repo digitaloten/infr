@@ -1,6 +1,6 @@
 //! Probe: device vs host MoeFfn path at Qwen3-30B-A3B decode shapes (one token, one layer).
 //! Temporary evidence for the MoE-on-device work — run with
-//! `INFR_METAL_NOMOE=1` to force the host path for the comparison:
+//! `INFR_METAL_MOE=0` to force the host path for the comparison:
 //! `cargo test -p infr-metal --release --test moe_bw -- --ignored --nocapture`.
 #![cfg(target_os = "macos")]
 
@@ -8,15 +8,7 @@ use infr_core::backend::{Backend, Bindings, Buffer, BufferUsage};
 use infr_core::graph::{Graph, Op};
 use infr_core::tensor::{DType, TensorDesc};
 use infr_metal::MetalBackend;
-
-fn lcg_bytes(mut seed: u32, n: usize) -> Vec<u8> {
-    (0..n)
-        .map(|_| {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            (seed >> 16) as u8
-        })
-        .collect()
-}
+use infr_testkit::lcg_bytes;
 
 fn synth_q4k(n_elem: usize, seed: u32) -> Vec<u8> {
     let mut out = Vec::new();
@@ -139,9 +131,9 @@ fn moe_layer_wall() {
     }
     be.sync().unwrap();
     let per = t0.elapsed().as_secs_f64() / (reps * nlayers) as f64;
-    // S6: the escape hatch is `kernels.metal.moe` now — read the label off the backend's OWN
+    // The escape hatch is `kernels.metal.moe` now — read the label off the backend's OWN
     // config so it can never disagree with the arm that actually ran. `MetalBackend::new()` still
-    // folds the environment, so `INFR_METAL_NOMOE=1 cargo test …` drives this exactly as before.
+    // folds the environment, so `INFR_METAL_MOE=0 cargo test …` drives this exactly as before.
     let path = if be.cfg().kernels.metal.moe {
         "device"
     } else {

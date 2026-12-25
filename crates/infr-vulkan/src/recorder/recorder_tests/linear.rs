@@ -1,0 +1,338 @@
+//! The GEMV and projection-GEMM shape picks.
+
+use super::*;
+
+/// The GEMV and projection-GEMM shape picks read their tuning parameters: at the defaults they
+/// pick what the hardcoded thresholds did, and an override moves the pick.
+#[test]
+fn gemv_and_proj_shape_picks_follow_tuning() {
+    use crate::tuning::tests::{fixture_tuning, fixture_tuning_env};
+    use infr_core::DType::Q6K;
+    let def = fixture_tuning("unknown");
+    let tuned = |tune: &str| fixture_tuning_env("unknown", &[("INFR_TUNE", tune)]);
+
+    // `gemm_proj.warp_min_m`: 768 rows by default, and the output must be whole 256 tiles.
+    assert!(gemm_proj_warp(&def, 768, 4096));
+    assert!(!gemm_proj_warp(&def, 767, 4096));
+    assert!(!gemm_proj_warp(&def, 768, 4160));
+    let proj = tuned("gemm_proj.warp_min_m=256");
+    assert!(gemm_proj_warp(&proj, 256, 4096));
+    assert!(!gemm_proj_warp(&proj, 255, 4096));
+
+    // `gemv_kq_fma.rows` / `min_wg_per_cu`: at in_f = 768 a 4-row workgroup runs 3 k-items
+    // over 8 slots and an 8-row one 6, so 8 rows fill the pass better wherever the grid
+    // leaves enough workgroups per CU.
+    assert_eq!(kq_fma_gemv_rows(&def, 16, 768, 4096), 8);
+    // 512 outputs → 64 eight-row workgroups, under 4 per CU on 32 CUs.
+    assert_eq!(kq_fma_gemv_rows(&def, 32, 768, 512), 4);
+    let wg2 = tuned("gemv_kq_fma.min_wg_per_cu=2");
+    assert_eq!(kq_fma_gemv_rows(&wg2, 32, 768, 512), 8);
+    assert_eq!(
+        kq_fma_gemv_rows(&tuned("gemv_kq_fma.rows=4"), 16, 768, 4096),
+        4
+    );
+    assert_eq!(
+        kq_fma_gemv_rows(&tuned("gemv_kq_fma.rows=8"), 32, 768, 512),
+        8
+    );
+
+    // `gemv_f32.mo_tpo_log2`: 6 for rows of 512+ floats, 5 below, unless pinned.
+    assert_eq!(f32_mo_tpo_log2(&def, 512), 6);
+    assert_eq!(f32_mo_tpo_log2(&def, 508), 5);
+    assert_eq!(f32_mo_tpo_log2(&tuned("gemv_f32.mo_tpo_log2=7"), 512), 7);
+    assert_eq!(f32_mo_tpo_log2(&tuned("gemv_f32.mo_tpo_log2=4"), 508), 4);
+
+    // `gemv_id_sg.{min_out, max_out, rows}` govern the expert route on their own: the dense
+    // band's parameters no longer move it.
+    assert_eq!(native_id_sg_choice(Q6K, 4096, 2048, &def), Some(2));
+    assert_eq!(native_id_sg_choice(Q6K, 4096, 1024, &def), None);
+    assert_eq!(native_id_sg_choice(Q6K, 4096, 16384, &def), None);
+    let id = tuned("gemv_id_sg.min_out=512,gemv_id_sg.max_out=16384,gemv_id_sg.rows=4");
+    assert_eq!(native_id_sg_choice(Q6K, 4096, 1024, &id), Some(4));
+    assert_eq!(native_id_sg_choice(Q6K, 4096, 16384, &id), Some(4));
+    let dense = tuned("gemv_sg.min_out=512,gemv_sg.rows=4");
+    assert_eq!(native_id_sg_choice(Q6K, 4096, 1024, &dense), None);
+    assert_eq!(native_id_sg_choice(Q6K, 4096, 2048, &dense), Some(2));
+}
+
+/// Each entry whose shader keeps a slot per activation row, or reads an expert's weights as words,
+/// refuses a dispatch past that limit, before anything is dispatched.
+#[test]
+#[ignore = "requires a Vulkan-capable GPU"]
+fn entries_refuse_a_dispatch_past_the_shader_limits() {
+    use infr_core::DType;
+    let be = be_with(|_| {});
+    let buf = || be.alloc(1 << 16, BufferUsage::KvCache).unwrap();
+    let (x, w, y, ids, aux) = (buf(), buf(), buf(), buf(), buf());
+    let (x, w, y, ids, aux) = (
+        x.as_ref(),
+        w.as_ref(),
+        y.as_ref(),
+        ids.as_ref(),
+        aux.as_ref(),
+    );
+    let addr = w.device_addr().unwrap();
+    let (k, n) = (32usize, 64);
+    let rec = be.recorder().unwrap();
+    let entries: Vec<Refusal> = vec![
+        (
+            "linear_native_mrow_at",
+            format!("rows={}", GEMV_MROW_ROWS + 1),
+            Box::new(|| {
+                let rows = GEMV_MROW_ROWS + 1;
+                rec.linear_native_mrow_at(DType::Q8_0, addr, 0, x, y, rows, k, n)
+            }),
+        ),
+        (
+            "linear_native_mrow_at",
+            format!("rows={}", GEMV_MROW_M16_ROWS + 1),
+            Box::new(|| {
+                let rows = GEMV_MROW_M16_ROWS + 1;
+                rec.linear_native_mrow_at(DType::F16, addr, 0, x, y, rows, k, n)
+            }),
+        ),
+        (
+            "linear_mmv_mrow_at",
+            format!("rows={}", MMV_MROW_M16_ROWS + 1),
+            Box::new(|| {
+                let rows = MMV_MROW_M16_ROWS + 1;
+                rec.linear_mmv_mrow_at(DType::Q4K, addr, 0, x, aux, aux, None, y, rows, k, n)
+            }),
+        ),
+        (
+            "linear_mmv_mrow_at",
+            "fused residual is decode-only (got rows=2)".into(),
+            Box::new(|| {
+                rec.linear_mmv_mrow_at(DType::Q4K, addr, 0, x, aux, aux, Some(x), y, 2, k, n)
+            }),
+        ),
+        (
+            "linear_mmv_mrow_fuseq_at",
+            format!("rows={}", MMV_MROW_M4_ROWS + 1),
+            Box::new(|| {
+                let rows = MMV_MROW_M4_ROWS + 1;
+                rec.linear_mmv_mrow_fuseq_at(DType::Q4K, addr, 0, x, None, y, rows, k, n)
+            }),
+        ),
+        (
+            "linear_mmv_mrow_fuseq_at",
+            "fused residual is decode-only (got rows=2)".into(),
+            Box::new(|| rec.linear_mmv_mrow_fuseq_at(DType::Q4K, addr, 0, x, Some(x), y, 2, k, n)),
+        ),
+        (
+            "matmul_mmq_experts",
+            "not a multiple of 4".into(),
+            Box::new(|| {
+                rec.matmul_mmq_experts(
+                    DType::Q8_0,
+                    "test",
+                    x,
+                    aux,
+                    None,
+                    w,
+                    0,
+                    k,
+                    aux,
+                    aux,
+                    y,
+                    1,
+                    k,
+                    n,
+                    1,
+                    1,
+                );
+                raise_recording_error(&rec);
+            }),
+        ),
+        (
+            "linear_native_id",
+            "not a multiple of 4".into(),
+            Box::new(|| {
+                rec.linear_native_id(DType::Q8_0, w, ids, 0, k, x, y, 1, k, n);
+                raise_recording_error(&rec);
+            }),
+        ),
+        (
+            "linear_native_id_multi",
+            "not a multiple of 4".into(),
+            Box::new(|| {
+                rec.linear_native_id_multi(DType::Q8_0, w, ids, 1, k, x, false, y, k, n, 1);
+                raise_recording_error(&rec);
+            }),
+        ),
+        (
+            "linear_mmv_id_multi_q4k",
+            format!("expert stride {k}"),
+            Box::new(|| {
+                rec.linear_mmv_id_multi_q4k(w, x, aux, aux, ids, 1, k, y, k, n);
+                raise_recording_error(&rec);
+            }),
+        ),
+    ];
+    assert_each_refuses(&entries);
+    drop(entries);
+    rec.finish().unwrap();
+}
+
+/// Run `call` on bindings of the `lens` bytes, then once more with each in turn four bytes
+/// short: the first records and runs, and each other fails the recording naming the short one.
+fn assert_refuses_each_short<const N: usize>(
+    be: &VulkanBackend,
+    kernel: &str,
+    lens: [(&str, usize); N],
+    call: impl Fn(&Recorder, [&dyn Buffer; N]),
+) {
+    for short in std::iter::once(None).chain((0..N).map(Some)) {
+        let bufs: [_; N] = std::array::from_fn(|i| {
+            let len = lens[i].1 - if short == Some(i) { 4 } else { 0 };
+            be.alloc(len, BufferUsage::Activations).unwrap()
+        });
+        let rec = be.recorder().unwrap();
+        call(&rec, bufs.each_ref().map(|b| b.as_ref()));
+        let Some(i) = short else {
+            rec.finish().unwrap();
+            continue;
+        };
+        let (what, need) = lens[i];
+        let err = rec
+            .finish()
+            .expect_err(&format!("{kernel}: dispatched past a short `{what}`"))
+            .to_string();
+        let says = format!(
+            "{kernel}: `{what}` holds {} bytes and the dispatch takes {need}",
+            need - 4
+        );
+        assert!(err.contains(&says), "{err}");
+    }
+}
+
+/// Each expert GEMV entry holds every binding to the bytes its dispatch reads or writes. The
+/// sizes are written out here, so a wrong figure in the recorder fails too.
+#[test]
+#[ignore = "requires a Vulkan-capable GPU"]
+fn expert_gemv_entries_refuse_each_short_binding() {
+    use infr_core::DType;
+    let be = be_with(|_| {});
+    let (in_f, out_f, rows, n_used) = (256usize, 4usize, 2usize, 2usize);
+    // All zero, as are the activations, ids and LUT: every dispatch reads expert 0.
+    let arena = be.alloc(1 << 14, BufferUsage::Weights).unwrap();
+    let addr = arena.device_addr().unwrap();
+    let q8_stride = (in_f * out_f / 32 * 34) as u32;
+    let q4k_stride = (in_f * out_f / 256 * 144) as u32;
+    // One row of f32 activations in and out.
+    let (x1, y1) = (in_f * 4, out_f * 4);
+
+    assert_refuses_each_short(
+        &be,
+        "linear_native_id_at",
+        [("ids", 2 * 4), ("x", rows * x1), ("y", rows * y1)],
+        |rec, [ids, x, y]| {
+            rec.linear_native_id_at(
+                DType::Q8_0,
+                addr,
+                q8_stride,
+                ids,
+                1,
+                x,
+                y,
+                rows,
+                in_f,
+                out_f,
+            )
+        },
+    );
+    assert_refuses_each_short(
+        &be,
+        "linear_native_id_multi_at",
+        [
+            ("ids", rows * n_used * 4),
+            ("x", rows * n_used * x1),
+            ("y", rows * n_used * y1),
+        ],
+        |rec, [ids, x, y]| {
+            rec.linear_native_id_multi_at(
+                DType::Q8_0,
+                addr,
+                q8_stride,
+                ids,
+                n_used,
+                x,
+                true,
+                y,
+                in_f,
+                out_f,
+                rows,
+            )
+        },
+    );
+    assert_refuses_each_short(
+        &be,
+        "linear_native_id_paged",
+        [
+            ("ids", 2 * 4),
+            ("x", rows * x1),
+            ("y", rows * y1),
+            ("lut", 2 * 4),
+        ],
+        |rec, [ids, x, y, lut]| {
+            rec.linear_native_id_paged(
+                DType::Q8_0,
+                addr,
+                q8_stride,
+                lut,
+                ids,
+                1,
+                1,
+                x,
+                y,
+                rows,
+                in_f,
+                out_f,
+            )
+        },
+    );
+    assert_refuses_each_short(
+        &be,
+        "linear_native_id_multi_paged",
+        [
+            ("ids", rows * n_used * 4),
+            ("x", rows * x1),
+            ("y", rows * n_used * y1),
+            ("lut", 2 * 4),
+        ],
+        |rec, [ids, x, y, lut]| {
+            rec.linear_native_id_multi_paged(
+                DType::Q8_0,
+                addr,
+                q8_stride,
+                lut,
+                ids,
+                n_used,
+                1,
+                x,
+                false,
+                y,
+                in_f,
+                out_f,
+                rows,
+            )
+        },
+    );
+    // One row: the int8 activation, two f16 figures a 32-element block, the ids and the output.
+    assert_refuses_each_short(
+        &be,
+        "linear_mmv_id_multi_q4k_at",
+        [
+            ("qa", in_f),
+            ("dact", in_f / 32 * 2),
+            ("sact", in_f / 32 * 2),
+            ("ids", n_used * 4),
+            ("y", n_used * y1),
+        ],
+        |rec, [qa, dact, sact, ids, y]| {
+            rec.linear_mmv_id_multi_q4k_at(
+                addr, q4k_stride, qa, dact, sact, ids, n_used, y, in_f, out_f,
+            )
+        },
+    );
+}

@@ -6,23 +6,59 @@ headline.
 
 ## What is where
 
-- **[results.md](results.md)** — the numbers. Every validated model × quant
-  against llama.cpp on an RX 7900 XTX, the per-row footnotes explaining each
-  kernel slice that moved a column, and an honest accounting of where infr still
-  loses. This is the file to regenerate after a perf campaign.
+- **[results.md](results.md)** — the index: what a row means, how to rebuild the
+  oracle and rerun a sweep, and one summary per device. The full tables are in
+  **[devices/](devices/)**, one file per device with the same columns, each row
+  carrying infr t/s, oracle t/s and the ratio. Regenerate the device file after
+  a perf campaign and update its summary line here.
 - **[benchmarking.md](benchmarking.md)** — how to produce those numbers:
-  `infr bench` / `infr compare --sweep` flag-for-flag against `llama-bench`,
-  per-op GPU profiling with `INFR_PROF_OPS`, shape-itemised buckets, and the
-  CPU-side `samply` loop.
+  `infr bench` / `infr compare --sweep` / `--standard` flag-for-flag against
+  `llama-bench`, per-op GPU profiling with `INFR_PROF_OPS`, shape-itemised
+  buckets, and the CPU-side `samply` loop.
 - **[playbook.md](playbook.md)** — the optimization method: measure → profile →
   one lever at a time, the bottleneck taxonomy, and a long tail of dead ends
   recorded so they are not re-tried. Read before starting a perf slice.
+- **[kernel-optimization-loop.md](kernel-optimization-loop.md)** — the
+  continuous batch optimization workflow: audit shaders, kernels, and runtime
+  code → write a batch plan → land slices with light gates → run the full
+  workspace gate, GPU parity, ABBA benchmarks, and per-device doc refresh →
+  repeat.
+- **[vulkan-decode-attn-chunk.md](vulkan-decode-attn-chunk.md)** — the decode
+  attention split-K chunk floor: why 64 keys per chunk was the wrong floor at
+  rows==1, and what it cost at shallow depths.
+- **[vulkan-long-context.md](vulkan-long-context.md)** — prefill at depth (d8192
+  to d65536) against llama.cpp on an RX 9060 XT under RADV, with per-op profiles
+  at d32768: what grows with depth, the flash prefill's limits, and the three
+  fixes of 2026-12-03, and the AMD Windows driver at depth on the RX 9060 XT and
+  the Ryzen 5 7600 iGPU (short-turn attention kernels at 32k, the bring-up
+  profiles).
+- **[vulkan-decode.md](vulkan-decode.md)** — the decode half: grouped decode
+  attention across the four GPUs, and the cache-aware ladder that picks when to
+  group, and the AMD Windows bring-up microbenchmarks (2026-11-28/29) on the RX
+  9060 XT and the Ryzen 5 7600 iGPU.
 - **[kernels.md](kernels.md)** — cross-backend fast-kernel coverage: which
   weight-quant formats have a native kernel on CPU / Vulkan / Metal, and each
   backend's decode strategy.
-- **[cpu.md](cpu.md)** — the CPU backend's own roadmap: the two-regime model
-  (decode DRAM-bound, prefill cache-bound), the native int8-quant landing
-  history, and what is left.
+- **[vulkan-q4k-packed-meta.md](vulkan-q4k-packed-meta.md)** — the Q4_K decode
+  GEMV's packed 16-byte header load: what it buys on an AMD integrated GPU,
+  where it is on by default, and why decode on a discrete card gains nothing
+  from it.
+- **[vulkan-uma-memory.md](vulkan-uma-memory.md)** — memory placement
+  (device-local or system memory) and upload mode (direct or staged) on the
+  Raphael iGPU and the RX 7900 XTX under the AMD Windows driver, and a Raphael
+  iGPU and the RX 9060 XT under RADV: read bandwidth and decode GEMV time per
+  placement, upload throughput, Resizable BAR, and what each would need as a
+  selectable path (plan 25); and the WDDM video-memory budget probe on the RX
+  9060 XT and the Ryzen 5 7600 iGPU under the AMD Windows driver.
+- **[devices/](devices/)** — one page per machine's GPU; every page is in the
+  table under "Device pages" below and in the Devices table of
+  [results.md](results.md). `rdna4-amdwin/` is not a page: it holds raw data
+  files (the `infr tune show` JSON for the RX 9060 XT on the AMD Windows driver)
+  that runs link to.
+- **[cpu.md](cpu.md)** — the CPU backend's perf notes: the two-regime model
+  (decode DRAM-bound, prefill cache-bound) and the native int8-quant landing
+  history. Open CPU items are under
+  [CPU in the backlog](../backlog/README.md#cpu).
 - **[vulkan-review.md](vulkan-review.md)** — multi-vendor review of the Vulkan
   backend: what is RDNA3-tuned versus genuinely portable, and the per-vendor
   gaps (Intel Arc, NVIDIA) that follow from it.
@@ -33,6 +69,131 @@ headline.
   verdict having been taken on RADV emulation), the measurement asymmetries not
   yet controlled for, and the profiling phase that would attribute the gap.
 
+## Device pages
+
+Every page in [devices/](devices/) is written the same way, so a reader can find
+the same fact in the same place on any of them.
+
+**Ownership.** A page describes one machine's hardware, and only a session
+running on that machine edits it: it is the only one that can measure, and the
+only one that knows the facts in the header. A session that finds a stale figure
+on another machine's page records it in the backlog (`docs/backlog/`) instead.
+Each session updates the pages it owns in the same commit as the change that
+moved a number (AGENTS.md, "Keep the docs up to date"). The owners:
+
+| page                                  | machine                              |
+| ------------------------------------- | ------------------------------------ |
+| `rx7900xtx-radv.md`                   | the 9950X3D PC, Linux                |
+| `rx7900xtx-amdwin.md`                 | the 9950X3D PC, Windows install      |
+| `raphael-radv-ddr5-6000-64gb.md`      | the 9950X3D PC, Linux                |
+| `raphael-amdwin-ddr5-6000-64gb.md`    | the 9950X3D PC, Windows install      |
+| `raphael-radv-ddr5-5600-32gb.md`      | `linux-9060xt-infr` (Ryzen 5 7600)   |
+| `raphael-amdwin-ddr5-5600-32gb.md`    | `windows-9060xt-infr` (Ryzen 5 7600) |
+| `rx9060xt-radv.md`                    | `linux-9060xt-infr`                  |
+| `rx9060xt-amdwin.md`, `rdna4-amdwin/` | `windows-9060xt-infr`                |
+| `mx550.md`, `xe1-anv.md`              | `office-infr`                        |
+
+**File name.** `<gpu>-<driver>.md` (`rx7900xtx-radv.md`, `xe1-anv.md`) for a
+discrete card or an integrated GPU that exists on one machine. The Raphael iGPU
+(2 CUs, RDNA2) is the same silicon on several machines with different memory,
+and memory sets its speed, so its name carries the memory:
+`raphael-<driver>-<memory type>-<configured speed>-<total size>.md`
+(`raphael-radv-ddr5-6000-64gb.md`). The speed is the configured one in MT/s, not
+the sticks' rating. A hostname is appended only when two machines still collide
+on the whole name: `raphael-<driver>-<memory>-<speed>-<size>-<hostname>.md`.
+
+**Header table.** The title is `# <GPU> (<architecture>, <memory>) — <driver>`,
+and a table of these rows follows, each filled in or written "not recorded":
+
+| row                  | content                                                                               |
+| -------------------- | ------------------------------------------------------------------------------------- |
+| GPU and architecture | name, architecture, CU count                                                          |
+| Device memory        | VRAM size, or for an iGPU the carve-out and the device-local heap size Vulkan reports |
+| Host                 | CPU; memory type, configured speed, size and channel count                            |
+| Driver               | name and version, with how it was read (`vulkaninfo`, `infr devices`)                 |
+| OS                   | distribution and kernel, or Windows build                                             |
+| Owner                | the machine, as in the table above                                                    |
+| Last full sweep      | date and the `infr` sha, and the oracle (`llama-bench` build and flags)               |
+
+A field the repo's own records do not state is "not recorded"; it is never
+guessed. A figure measured before a field changed (a driver update, a memory
+swap) names the value it was measured on in its own entry.
+
+**Summary table and `Runs` list.** Immediately after the header table, a device
+page holds one current summary table covering every model tested on that card,
+with the latest figure only per (model, quant, shape), comparing `infr` against
+`llama.cpp`, the Bonsai fork, or any other compared inference engine. It uses
+plan 40's canonical shape names and columns
+(`Model | Quant | Shape | infr t/s | llama.cpp t/s | infr/llama` — or the
+compared engine's column when comparing against another engine) plus a final
+`Run` column keyed to a short `Runs` provenance list under the table containing
+**only** the runs referenced by that current table. A `Runs` entry gives the
+date, the `infr` sha, the compared engine's `build_commit` (and fork or engine
+name, when not upstream `llama.cpp`) and build type, the driver, the exact
+command, the arm order, the reps, the load or `gatr perf` window, and each
+tool's ubatch. Per-cell spread and load go in `infr compare --standard`'s detail
+table under the `Runs` entry.
+
+The required models and shapes come first, in the order of the canonical shapes
+in `docs/perf/benchmarking.md` (until moved into `docs/perf/benchmarking.md`,
+plan 40 holds them), and carry both ends of the context range (`@16k` and
+`@32k`). Other models follow with whatever shapes they were measured at. A cell
+that cannot run says the tool's own `not run: …` / `error: …` text, plus these
+for hand-entered cells: `not run: context`, `not run: memory`, `not run: time`;
+`owed` for a model with no oracle figure; `n/a: format` for a format the oracle
+cannot run. A page with no sweep yet says so in one line here and has no table.
+
+Ratios keep each source's own precision. `0.000` is only for a ratio computed
+from the tools' unrounded t/s, and those t/s go in the entry; a three-decimal
+ratio is never recomputed from rounded integer t/s.
+
+**Perf data only — latest state, no history.** A device page holds **only** the
+latest information: the device specs/details header table, the single current
+summary table, and the `Runs` provenance list for the runs referenced by that
+table (each entry may carry its run's detail table) — nothing else.
+
+- **No history of old perf and no dated A/B sections.** `git log -p -- <page>`
+  is the history.
+- **No prose.** Readers get wins and losses from the table, and cross-device
+  reading lives in [results.md](results.md). Lever A/Bs, analysis, diagnosis,
+  profiles, hypotheses, history and methodology go to the topic doc that owns
+  them (`docs/kernel-tuning.md`, `docs/perf/vulkan-*.md`,
+  `docs/testing/gpu-tolerance.md`, `docs/perf/benchmarking.md`), linked in one
+  line where needed, never written on the device page.
+
+**Freshness.** The page is kept current, not accumulated.
+
+- When a newer figure supersedes a summary row, replace it in place and delete
+  any `Runs` entry no longer referenced by the summary table.
+- Never keep older snapshots, "Earlier point measurements" sections, or dated
+  A/B sections on a device page.
+- If something still cites an older entry being removed (a `table.toml` evidence
+  string, `docs/kernel-tuning.md`, another doc, a plan or the backlog), repoint
+  each citation to `<path>` at `<sha>`, where `<sha>` is a commit that still has
+  the entry (the `HEAD` you start from), in the same commit as the removal. Find
+  citers with `grep -rn '<page file name>' docs crates AGENTS.md README.md`
+  (`table.toml` evidence strings are the most common citers). A `table.toml`
+  edit is a change under `crates/`, so the code gate applies. A citer on another
+  machine's page is recorded in the backlog for its owner, and the entry stays
+  until that owner repoints it.
+- `git log -p -- <page>` is the history.
+- A measurement that is not about the card (a CPU math table, say) moves to the
+  doc that owns its topic.
+
+**How a measurement is recorded.** Every entry states:
+
+- the date, the `infr` sha (or both shas of an A/B), and the oracle build;
+- the exact command line, with `--config` and the env knobs set, and the model
+  and quant;
+- the rounds (`-r`), whether the arms were alternated (A, B, A, B) or ran in
+  blocks, and the spread between rounds;
+- the load: taken under `gatr perf`, or the CPU load read beside it;
+- the raw `t/s` of both sides and the ratio, never the ratio alone.
+
+An A/B of one lever (recorded in the owning topic doc, such as
+`docs/kernel-tuning.md`, not on a device page) follows the same rules, with the
+two values of the parameter in place of the two tools.
+
 ## Reading the numbers
 
 Two things bite people:
@@ -40,8 +201,9 @@ Two things bite people:
 **Ratios are against a moving target.** Every ratio is `infr ÷ llama.cpp` on
 matched flags, so it shifts when _either_ side changes. A row that drops between
 two snapshots may mean upstream got faster, not that infr got slower — the
-provenance block in [results.md](results.md) names the exact `llama-bench` build
-each snapshot used, and comparing across different oracles is invalid.
+`Runs` list in the device file under [devices/](devices/) names the
+`llama-bench` build each figure used, and comparing across different oracles is
+invalid.
 
 **To ask "did WE regress?", compare infr against infr.** Build the older commit
 and A/B it on the same GPU, alternating order with cooldowns between runs. The

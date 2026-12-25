@@ -4,44 +4,44 @@
 //! allocation lands in that arena, and the actual dispatch (streamed, arena-addressed reads) lives
 //! on [`crate::Recorder`], not here.
 //!
-//! Build-compiled GLSL → SPIR-V (see build.rs / shaders/).
+//! Build-compiled GLSL → SPIR-V (see build/ and shaders/).
 
 use infr_core::{
+    Backend,
     backend::{Buffer, BufferUsage},
     error::Result,
-    Backend,
 };
 
 use super::VulkanBackend;
 
 /// Unified quant dequant GEMV with fused residual add: `y = residual + x·Wᵀ`.
-// ─── Native-block dequant GEMV shaders (Phase 0-2) ─────────────────────────
+// ─── Native-block dequant GEMV shaders ─────────────────────────────────────
 //
 // Each shader reads raw GGUF block bytes (uploaded padded to a u32-multiple)
 // from `w_buf: array<u32>` and dequantizes elements in-shader. The outer GEMV
 // cooperative-over-K structure matches LINEAR_F16_WGSL: one workgroup per
 // output element, 64 threads stride K, tree-reduce.
 //
-/// Return the static kernel name for a native-block GEMV (Phase 0-2).
+/// Return the static kernel name for a native-block GEMV.
 /// Kernel cache name for the id-indexed native GEMV; `None` only for non-weight dtypes. Covers the
 /// FULL dense native-GEMV format set (affine quants, codebook/grid i-quants, fp4, ternary, bf16)
 /// plus F16/F32 for float expert banks — resident float banks arrive as effective f16 (the seam's
 /// `bind_weight` converts and reports the effective dtype), while PAGED float banks stage raw GGUF
 /// bytes into the arena, so both float variants exist.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn native_id_kernel_name(dtype: infr_core::DType) -> Option<&'static str> {
     // Delegate to the SPIR-V source of truth so the recorder's `is_some()` gate and its
     // `native_id_build_spv().expect()` load can never disagree — a name-table-only dtype used to be
-    // a mid-inference panic (see AUDIT #1). The name is `build_spv`'s first tuple field.
-    crate::gemm::native_id_build_spv(dtype).map(|(name, _)| name)
+    // a mid-inference panic. The name is `build_spv`'s first tuple field.
+    crate::kernels::native_id_build_spv(dtype).map(|(name, _)| name)
 }
 
 /// Kernel cache name for the multi-slot id-indexed native GEMV; `None` for formats without it.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn native_idm_kernel_name(dtype: infr_core::DType) -> Option<&'static str> {
-    // Delegate to the SPIR-V source of truth so the gate and the loaded shader can never drift
-    // (see AUDIT #1 and [`native_id_kernel_name`]).
-    crate::gemm::native_idm_build_spv(dtype).map(|(name, _)| name)
+    // Delegate to the SPIR-V source of truth so the gate and the loaded shader can never drift (see
+    // [`native_id_kernel_name`]).
+    crate::kernels::native_idm_build_spv(dtype).map(|(name, _)| name)
 }
 
 /// Whether the Vulkan MoE expert paths can dispatch a bank of this dtype AT ALL — the id-indexed
@@ -57,10 +57,10 @@ pub fn moe_expert_dtype_ok(dtype: infr_core::DType) -> bool {
 }
 
 /// [`native_id_kernel_name`]'s paged twin (`infr_vulkan::pager::GpuPager` build — one extra LUT
-/// hop, `w_addr = arena_base + uint64_t(lut[expert_id]) * slot_bytes` (a resident slot index
-/// scaled onto the arena's 64-bit device address), see `shaders/native_gemv_id.comp`'s `-DPAGED`
-/// doc comment).
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+/// hop, `w_addr = arena_base + uint64_t(lut[expert_id]) * slot_bytes` (a resident slot index scaled
+/// onto the arena's 64-bit device address), see `shaders/native_gemv_id.comp`'s `-DPAGED` doc
+/// comment).
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn native_id_paged_kernel_name(dtype: infr_core::DType) -> Option<&'static str> {
     use infr_core::DType::*;
     Some(match dtype {
@@ -79,8 +79,12 @@ pub fn native_id_paged_kernel_name(dtype: infr_core::DType) -> Option<&'static s
         Mxfp4 => "native_id_mxfp4_paged",
         Nvfp4 => "native_id_nvfp4_paged",
         Tq1_0 => "native_id_tq1_0_paged",
+        Ptq1_0 => "native_id_ptq1_0_paged",
+        Q1_0 => "native_id_q1_0_paged",
+        Pq1_0 => "native_id_pq1_0_paged",
         Tq2_0 => "native_id_tq2_0_paged",
         Q2_0 => "native_id_q2_0_paged",
+        Pq2_0 => "native_id_pq2_0_paged",
         Iq2Xxs => "native_id_iq2xxs_paged",
         Iq2Xs => "native_id_iq2xs_paged",
         Iq2S => "native_id_iq2s_paged",
@@ -97,7 +101,7 @@ pub fn native_id_paged_kernel_name(dtype: infr_core::DType) -> Option<&'static s
 
 /// [`native_idm_kernel_name`]'s paged twin — same LUT hop, for the decode/small-m multi-expert
 /// dispatch.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn native_idm_paged_kernel_name(dtype: infr_core::DType) -> Option<&'static str> {
     use infr_core::DType::*;
     Some(match dtype {
@@ -116,8 +120,12 @@ pub fn native_idm_paged_kernel_name(dtype: infr_core::DType) -> Option<&'static 
         Mxfp4 => "native_idm_mxfp4_paged",
         Nvfp4 => "native_idm_nvfp4_paged",
         Tq1_0 => "native_idm_tq1_0_paged",
+        Ptq1_0 => "native_idm_ptq1_0_paged",
+        Q1_0 => "native_idm_q1_0_paged",
+        Pq1_0 => "native_idm_pq1_0_paged",
         Tq2_0 => "native_idm_tq2_0_paged",
         Q2_0 => "native_idm_q2_0_paged",
+        Pq2_0 => "native_idm_pq2_0_paged",
         Iq2Xxs => "native_idm_iq2xxs_paged",
         Iq2Xs => "native_idm_iq2xs_paged",
         Iq2S => "native_idm_iq2s_paged",
@@ -132,7 +140,13 @@ pub fn native_idm_paged_kernel_name(dtype: infr_core::DType) -> Option<&'static 
     })
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+/// Kernel-cache key of the native-block decode GEMV of `dtype`, `residual` for its build that
+/// adds a residual.
+///
+/// # Panics
+///
+/// On a `dtype` with no native build: callers route only the dense native set here.
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn native_kernel_name(dtype: infr_core::DType, residual: bool) -> &'static str {
     use infr_core::DType::*;
     match (dtype, residual) {
@@ -168,10 +182,18 @@ pub fn native_kernel_name(dtype: infr_core::DType, residual: bool) -> &'static s
         (Nvfp4, true) => "native_nvfp4_res",
         (Tq1_0, false) => "native_tq1_0",
         (Tq1_0, true) => "native_tq1_0_res",
+        (Ptq1_0, false) => "native_ptq1_0",
+        (Ptq1_0, true) => "native_ptq1_0_res",
+        (Q1_0, false) => "native_q1_0",
+        (Q1_0, true) => "native_q1_0_res",
+        (Pq1_0, false) => "native_pq1_0",
+        (Pq1_0, true) => "native_pq1_0_res",
         (Tq2_0, false) => "native_tq2_0",
         (Tq2_0, true) => "native_tq2_0_res",
         (Q2_0, false) => "native_q2_0",
         (Q2_0, true) => "native_q2_0_res",
+        (Pq2_0, false) => "native_pq2_0",
+        (Pq2_0, true) => "native_pq2_0_res",
         (Iq2Xxs, false) => "native_iq2xxs",
         (Iq2Xxs, true) => "native_iq2xxs_res",
         (Iq2Xs, false) => "native_iq2xs",
@@ -191,7 +213,11 @@ pub fn native_kernel_name(dtype: infr_core::DType, residual: bool) -> &'static s
 }
 
 /// Kernel-cache key for the native-block prefill GEMM (one coopmat pipeline per quant format).
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+///
+/// # Panics
+///
+/// On a `dtype` with no native build: callers route only the dense native set here.
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn native_gemm_kernel_name(dtype: infr_core::DType) -> &'static str {
     use infr_core::DType::*;
     match dtype {
@@ -211,8 +237,12 @@ pub fn native_gemm_kernel_name(dtype: infr_core::DType) -> &'static str {
         Mxfp4 => "native_gemm_mxfp4",
         Nvfp4 => "native_gemm_nvfp4",
         Tq1_0 => "native_gemm_tq1_0",
+        Ptq1_0 => "native_gemm_ptq1_0",
+        Q1_0 => "native_gemm_q1_0",
+        Pq1_0 => "native_gemm_pq1_0",
         Tq2_0 => "native_gemm_tq2_0",
         Q2_0 => "native_gemm_q2_0",
+        Pq2_0 => "native_gemm_pq2_0",
         Iq2Xxs => "native_gemm_iq2xxs",
         Iq2Xs => "native_gemm_iq2xs",
         Iq2S => "native_gemm_iq2s",
@@ -224,38 +254,52 @@ pub fn native_gemm_kernel_name(dtype: infr_core::DType) -> &'static str {
     }
 }
 
-/// True if `dtype` has the full dense native-block pipeline — a decode GEMV (`native_*`, see
-/// [`native_kernel_name`]) AND a prefill coopmat GEMM (`native_gemm_*`, see
-/// [`native_gemm_kernel_name`]). When true, the weight can be uploaded as raw GGUF block bytes and
-/// run on the GPU with in-shader dequant — no host dequant → f16. Covers every quant format
-/// (affine k-quants, legacy round, codebook i-quants, fp4, ternary, and grid i-quants). Float types
-/// (F16/F32/BF16) are not quants and stay on the plain f16 GEMV.
-///
-/// The MoE *stacked/id-indexed* path (`native_id_*`/`native_idm_*`) covers this whole set PLUS
-/// F16/F32 (float expert banks); use [`native_id_kernel_name`] for that.
-/// Formats the `embed_gather` kernel family covers (`Op::EmbedGather` — see
-/// `gemm::embed_gather_kernel_name`). The runner gates the token-ids input path on this.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-pub fn embed_gather_supported(dtype: infr_core::DType) -> bool {
-    crate::gemm::embed_gather_kernel_name(dtype).is_some()
+// The dense native-block pipeline's dtype set (a decode GEMV `native_*`, see
+// [`native_kernel_name`], AND a prefill coopmat GEMM `native_gemm_*`, see
+// [`native_gemm_kernel_name`]) and the `embed_gather` set (`Op::EmbedGather`, see
+// `kernels::embed_gather_spv`) are `infr-core`'s tables: the CPU reference reads them, and
+// the reference cache's fingerprint hashes `infr-core` but not this crate. The MoE *stacked/
+// id-indexed* path (`native_id_*`/`native_idm_*`) covers the dense set PLUS F16/F32 (float expert
+// banks); use [`native_id_kernel_name`] for that.
+pub use infr_core::tensor::{NATIVE_DENSE_DTYPES, embed_gather_supported, native_dense_supported};
+
+/// Dtypes whose dense `Op::Linear` weight can live in a dense layer-streaming arena slot (see
+/// [`crate::pager::DensePagerSession`]): every [`native_dense_supported`] format, plus F16 and
+/// F32. A streamed float weight runs the resident float dispatch with the slot's address in place
+/// of the resident buffer's: every float kernel takes its weight's base as a 64-bit address
+/// (`Recorder::linear_at`, `matmul_proj_at`, `linear_f32_at`, `matmul_native_splitk`,
+/// `matmul_fma_at`), so the same kernels read the same bytes, relocated.
+pub fn dense_stream_supported(dtype: infr_core::DType) -> bool {
+    native_dense_supported(dtype) || matches!(dtype, infr_core::DType::F16 | infr_core::DType::F32)
 }
 
-/// The canonical set of dtypes with the full dense native-block pipeline — the SINGLE SOURCE for
-/// [`native_dense_supported`] (a `.contains` over this) and, crucially, the iteration set the MoE-
-/// floor drift guard (`moe_expert_floor_covers_dense_set`) walks. Adding a format here therefore
-/// enrolls it in that guard automatically — a dtype can no longer become dense-supported yet slip
-/// past the "does the MoE id-GEMV floor cover it?" check (AUDIT #7).
-pub fn native_dense_dtypes() -> &'static [infr_core::DType] {
-    use infr_core::DType::*;
-    &[
-        Bf16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2K, Q3K, Q4K, Q5K, Q6K, Iq4Nl, Iq4Xs, Mxfp4, Nvfp4,
-        Tq1_0, Tq2_0, Q2_0, Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S, Iq1S, Iq1M,
-    ]
+/// The byte alignment a dense-streaming slot of `dtype` must start on, on top of holding a whole
+/// number of quant blocks. The native kernels read u32 words, so 4 is enough for them. The float
+/// kernels are the resident ones, written against the resident arena's `BDA_WEIGHT_ALIGN`
+/// placement (`native_gemv_f32`'s vec4 build declares a 16-byte `buffer_reference_align`), so a
+/// float slot is aligned the way a resident float weight is.
+pub fn dense_stream_slot_align(dtype: infr_core::DType) -> usize {
+    match dtype {
+        infr_core::DType::F16 | infr_core::DType::F32 => crate::BDA_WEIGHT_ALIGN as usize,
+        _ => 4,
+    }
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
-pub fn native_dense_supported(dtype: infr_core::DType) -> bool {
-    native_dense_dtypes().contains(&dtype)
+/// The slot stride a dense-streaming pool of `dtype` uses for a block of `raw_bytes`: rounded up
+/// to whole quant blocks AND to [`dense_stream_slot_align`], so every slot of an aligned arena
+/// starts block- and kernel-aligned. The seam's planner sizes its pools with it, and
+/// [`crate::pager::DensePagerSession::new`] refuses a pool whose stride it would change.
+pub fn dense_stream_slot_stride(dtype: infr_core::DType, raw_bytes: usize) -> usize {
+    let (_, block) = infr_gguf::block_layout(dtype);
+    let align = dense_stream_slot_align(dtype);
+    let gcd = {
+        let (mut x, mut y) = (block, align);
+        while y != 0 {
+            (x, y) = (y, x % y);
+        }
+        x
+    };
+    raw_bytes.next_multiple_of(block / gcd * align)
 }
 
 /// Pad raw GGUF block bytes to the next multiple of 4 for upload as `array<u32>`.
@@ -268,7 +312,7 @@ pub fn native_dense_supported(dtype: infr_core::DType) -> bool {
 /// `to_vec()` every tensor — a full host copy of the entire model (~9 GiB on Qwen3-14B, ~1.26s of
 /// pure memcpy + allocation) purely to append zero bytes that, in the overwhelming majority of
 /// cases, did not exist.
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn pad_to_u32_align(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let padded = (bytes.len() + 3) & !3;
     if padded == bytes.len() {
@@ -279,7 +323,7 @@ pub fn pad_to_u32_align(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(v)
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl VulkanBackend {
     /// Upload an `[out, in]` f32 weight to a persistent device buffer.
     pub fn upload_weight(&self, data: &[f32]) -> Result<Box<dyn Buffer>> {
@@ -344,11 +388,11 @@ mod tests {
     #[test]
     fn moe_expert_floor_covers_dense_set() {
         use infr_core::DType::{F16, F32};
-        // Derive the iteration set from `native_dense_dtypes` (the SINGLE SOURCE behind
-        // `native_dense_supported`) plus the two float-bank forms — a newly dense-supported dtype is
-        // now covered here automatically, it can't escape the guard by being absent from a
-        // hand-written list (AUDIT #7).
-        let all = native_dense_dtypes()
+        // Derive the iteration set from `NATIVE_DENSE_DTYPES` (the SINGLE SOURCE behind
+        // `native_dense_supported`) plus the two float-bank forms — a newly dense-supported dtype
+        // is now covered here automatically, it can't escape the guard by being absent from a
+        // hand-written list.
+        let all = NATIVE_DENSE_DTYPES
             .iter()
             .copied()
             .chain([F16, F32])
@@ -374,8 +418,8 @@ mod tests {
         use infr_core::DType::*;
         &[
             F32, F16, Bf16, I32, U32, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, Iq1S,
-            Iq1M, Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S, Iq4Nl, Iq4Xs, Tq1_0, Tq2_0, Q2_0, Mxfp4,
-            Nvfp4, I2S, Turbo2, Turbo3, Turbo4,
+            Iq1M, Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S, Iq4Nl, Iq4Xs, Tq1_0, Tq2_0, Ptq1_0, Q2_0,
+            Pq2_0, Q1_0, Pq1_0, Mxfp4, Nvfp4, I2S, Exl3, Turbo2, Turbo3, Turbo4,
         ]
     };
 
@@ -391,86 +435,118 @@ mod tests {
                 // I2S (BitNet i2_s): host-converted to f16 in the runner's wload, so it never
                 // reaches the Vulkan backend as I2S — no native kernel (all *_kernel_name/spv gates
                 // return None), correctly excluded from native_dense_dtypes.
-                | Iq4Xs | Tq1_0 | Tq2_0 | Q2_0 | Mxfp4 | Nvfp4 | I2S | Turbo2 | Turbo3 | Turbo4 => {}
+                | Iq4Xs | Tq1_0 | Tq2_0 | Ptq1_0 | Q2_0 | Pq2_0 | Q1_0 | Pq1_0 | Mxfp4 | Nvfp4
+                // Exl3 (ExLlamaV3 trellis tiles): the runner dequantizes it to a dense f16 weight
+                // on the host at load, so it never reaches Vulkan as Exl3 and no gate takes it
+                // until the trellis kernels land.
+                | I2S | Exl3 | Turbo2 | Turbo3 | Turbo4 => {}
             }
         }
         // Count sanity: the arm above and ALL_DTYPES must list the same number of variants.
-        assert_eq!(ALL_DTYPES.len(), 33);
+        assert_eq!(ALL_DTYPES.len(), 38);
     }
 
-    /// AUDIT #1 drift guard: for EVERY `DType`, each `*_kernel_name` gate the recorder tests with
+    /// Drift guard: for EVERY `DType`, each `*_kernel_name` gate the recorder tests with
     /// `is_some()` returns EXACTLY the name its `*_build_spv` twin loads with `expect()`. The
     /// delegation makes this true by construction; the test pins it so a future edit that re-forks
     /// the tables (or a paged twin that goes out of sync) fails in CI, not mid-inference. Pure
     /// name/`&[u32]`-pointer lookups — no GPU.
     #[test]
     fn kernel_name_gate_matches_spv_source() {
-        use crate::gemm;
+        use crate::kernels;
         for &d in ALL_DTYPES {
-            // id / idm families (name table in this module, spv in gemm).
+            // id / idm families (name table in this module, spv in kernels).
             assert_eq!(
                 native_id_kernel_name(d),
-                gemm::native_id_build_spv(d).map(|(n, _)| n),
+                kernels::native_id_build_spv(d).map(|(n, _)| n),
                 "native_id gate vs spv disagree for {d:?}"
             );
             assert_eq!(
                 native_idm_kernel_name(d),
-                gemm::native_idm_build_spv(d).map(|(n, _)| n),
+                kernels::native_idm_build_spv(d).map(|(n, _)| n),
                 "native_idm gate vs spv disagree for {d:?}"
             );
             // Paged twins: the gate returns a name, the spv returns words — so pin availability
             // parity (the recorder gates on the name, loads the paged spv).
             assert_eq!(
                 native_id_paged_kernel_name(d).is_some(),
-                gemm::native_id_paged_build_spv(d).is_some(),
+                kernels::native_id_paged_build_spv(d).is_some(),
                 "native_id_paged gate vs spv availability disagree for {d:?}"
             );
             assert_eq!(
                 native_idm_paged_kernel_name(d).is_some(),
-                gemm::native_idm_paged_build_spv(d).is_some(),
+                kernels::native_idm_paged_build_spv(d).is_some(),
                 "native_idm_paged gate vs spv availability disagree for {d:?}"
             );
-            // embed_gather family (both in gemm).
+            // embed_gather family (both in kernels).
             assert_eq!(
-                gemm::embed_gather_kernel_name(d),
-                gemm::embed_gather_spv(d).map(|(n, _)| n),
+                kernels::embed_gather_kernel_name(d),
+                kernels::embed_gather_spv(d).map(|(n, _)| n),
                 "embed_gather gate vs spv disagree for {d:?}"
+            );
+            // The set the CPU reference reads (`infr-core`'s table) is exactly the set with a
+            // shader, so editing one without the other fails here.
+            assert_eq!(
+                embed_gather_supported(d),
+                kernels::embed_gather_spv(d).is_some(),
+                "infr_core::tensor::EMBED_GATHER_DTYPES vs the embed_gather spv disagree for {d:?}"
             );
             // mmv families.
             for res in [false, true] {
                 assert_eq!(
-                    gemm::native_mmv_kernel_name(d, res),
-                    gemm::native_mmv_spv(d, res).map(|(n, _)| n),
+                    kernels::native_mmv_kernel_name(d, res),
+                    kernels::native_mmv_spv(d, res).map(|(n, _)| n),
                     "native_mmv gate vs spv disagree for {d:?} res={res}"
                 );
             }
             assert_eq!(
-                gemm::native_mmv_mrow_kernel_name(d),
-                gemm::native_mmv_mrow_variant_spv(d, false, false, false).map(|(n, _)| n),
+                kernels::native_mmv_mrow_kernel_name(d),
+                kernels::native_mmv_mrow_variant_spv(d, false, false, false).map(|(n, _)| n),
                 "native_mmv_mrow gate vs spv disagree for {d:?}"
             );
             assert_eq!(
-                gemm::native_mmv_mrow_m16_kernel_name(d),
-                gemm::native_mmv_mrow_m16_spv(d).map(|(n, _)| n),
+                kernels::native_mmv_mrow_m16_kernel_name(d),
+                kernels::native_mmv_mrow_m16_spv(d).map(|(n, _)| n),
                 "native_mmv_mrow_m16 gate vs spv disagree for {d:?}"
             );
-            for o4 in [false, true] {
-                for m4 in [false, true] {
-                    for res in [false, true] {
-                        assert_eq!(
-                            gemm::native_mmv_mrow_variant_kernel_name(d, o4, m4, res),
-                            gemm::native_mmv_mrow_variant_spv(d, o4, m4, res).map(|(n, _)| n),
-                            "native_mmv_mrow_variant gate vs spv disagree {d:?} o4={o4} m4={m4} res={res}"
-                        );
-                    }
-                }
+            assert_eq!(
+                kernels::native_mrow_kernel_name(d),
+                kernels::native_mrow_spv(d).map(|(n, _)| n),
+                "native_mrow gate vs spv disagree for {d:?}"
+            );
+            assert_eq!(
+                kernels::native_gemm_fma_kernel_name(d),
+                kernels::native_gemm_fma_spv(d).map(|(n, _)| n),
+                "native_gemm_fma gate vs spv disagree for {d:?}"
+            );
+            for bn in kernels::FMA_WIDE_BN {
+                assert_eq!(
+                    kernels::native_gemm_fma_kernel_name(d).is_some(),
+                    kernels::native_gemm_fma_wide_spv(d, bn).is_some(),
+                    "native_gemm_fma_wide gate vs spv availability disagree for {d:?} bn={bn}"
+                );
+            }
+            // The non-coopmat mmq tier gates on `moe_mmq_ok` and loads this table.
+            assert_eq!(
+                infr_core::tensor::moe_mmq_ok(d),
+                kernels::native_gemm_mmq_dense_spv(d).is_some(),
+                "nc_mmq gate vs native_gemm_mmq_dense_spv availability disagree for {d:?}"
+            );
+            // The non-coopmat tier gates the fp32 K-quant GEMM on the dtype alone, then loads a
+            // build at whichever tile width it planned.
+            for bn in kernels::KQ_FMA_BN {
+                assert_eq!(
+                    kernels::native_gemm_kq_fma_supported(d),
+                    kernels::native_gemm_kq_fma_spv(d, bn).is_some(),
+                    "native_gemm_kq_fma gate vs spv availability disagree for {d:?} bn={bn}"
+                );
             }
             for &warps in &[1u32, 2, 4, 8, 16] {
                 for res in [false, true] {
                     for sg16 in [false, true] {
                         assert_eq!(
-                            gemm::native_mmv_mw_kernel_name(d, res, warps, sg16),
-                            gemm::native_mmv_mw_spv(d, res, warps, sg16).map(|(n, _)| n),
+                            kernels::native_mmv_mw_kernel_name(d, res, warps, sg16),
+                            kernels::native_mmv_mw_spv(d, res, warps, sg16).map(|(n, _)| n),
                             "native_mmv_mw gate vs spv disagree {d:?} res={res} warps={warps} sg16={sg16}"
                         );
                     }
@@ -479,30 +555,64 @@ mod tests {
         }
     }
 
-    /// AUDIT #2: Iq4Xs is mrow-eligible (`native_mmv_mrow_kernel_name` = Some) but has NO fused-
-    /// residual build — the res-legality predicate must report that, and the variant table must
-    /// agree, so `linear_mmv_mrow_at`'s residual assert catches an illegal residual Iq4Xs decode at
-    /// the boundary instead of panicking in the SPV `expect()`.
+    /// Every `(dtype, res, warps)` with `warps ∈ {4, 8}` that has a `sg16 = false` build in
+    /// `kernels::native_mmv_mw_spv` must also have a `sg16 = true` twin (so 16-lane-subgroup
+    /// devices match 32-lane coverage, including `Q5K`), and unsupported dtypes (such as `F32`)
+    /// must return `None`.
     #[test]
-    fn iq4xs_reports_no_mrow_residual() {
-        use crate::gemm;
+    fn native_mmv_mw_spv_sg16_covers_every_sg32_w4_w8_build() {
+        use crate::kernels;
+        use infr_core::DType;
+        for &d in ALL_DTYPES {
+            for &warps in &[4u32, 8] {
+                for res in [false, true] {
+                    if kernels::native_mmv_mw_spv(d, res, warps, false).is_some() {
+                        assert!(
+                            kernels::native_mmv_mw_spv(d, res, warps, true).is_some(),
+                            "native_mmv_mw_spv has sg16=false build for {d:?} res={res} \
+                             warps={warps} but is missing sg16=true"
+                        );
+                    }
+                }
+            }
+        }
+        for &warps in &[4u32, 8] {
+            for res in [false, true] {
+                assert!(
+                    kernels::native_mmv_mw_spv(DType::Q5K, res, warps, true).is_some(),
+                    "Q5K must have a sg16=true native_mmv_mw build for res={res} warps={warps}"
+                );
+                for sg16 in [false, true] {
+                    assert!(
+                        kernels::native_mmv_mw_spv(DType::F32, res, warps, sg16).is_none(),
+                        "F32 must not have a native_mmv_mw build for \
+                         res={res} warps={warps} sg16={sg16}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Iq4Xs has both plain and fused-residual (`_m4_res` / `_o4_m4_res`) mrow builds, matching
+    /// Q4K and every other `MMV_MW_DTYPES` format.
+    #[test]
+    fn iq4xs_reports_mrow_residual() {
+        use crate::kernels;
         use infr_core::DType::{Iq4Xs, Q4K};
+        let vk = infr_core::config::VulkanCfg::default();
+        let o4 =
+            crate::recorder::MmvO4::of(&crate::tuning::tests::fixture_tuning("rx7900xtx-amdwin"));
         assert!(
-            gemm::native_mmv_mrow_kernel_name(Iq4Xs).is_some(),
-            "Iq4Xs should still be plain-mrow eligible"
+            kernels::native_mmv_mrow_kernel_name(Iq4Xs).is_some(),
+            "Iq4Xs should be plain-mrow eligible"
         );
-        assert!(
-            !gemm::native_mmv_mrow_res_supported(Iq4Xs),
-            "Iq4Xs has no _res mrow build — predicate must say so"
-        );
-        assert!(
-            gemm::native_mmv_mrow_variant_spv(Iq4Xs, false, true, true).is_none(),
-            "Iq4Xs _res variant must not exist"
-        );
-        // A dtype that DOES have the residual build reports true, so the predicate isn't vacuously
-        // false for everyone.
-        assert!(gemm::native_mmv_mrow_res_supported(Q4K));
-        assert!(gemm::native_mmv_mrow_variant_spv(Q4K, false, true, true).is_some());
+        for in_f in [1024, 4096] {
+            assert!(
+                crate::recorder::mmv_mrow_variant(&vk, Iq4Xs, 1, in_f, true, o4).is_some(),
+                "Iq4Xs has _res mrow builds — the lookup must report them (in_f={in_f})"
+            );
+            assert!(crate::recorder::mmv_mrow_variant(&vk, Q4K, 1, in_f, true, o4).is_some());
+        }
     }
 
     #[test]
@@ -548,7 +658,6 @@ mod tests {
     /// kernel-pipeline path the same way the old eager-runner tests did — and returns the second
     /// run's downloaded `y`. `w` must already be a `BufferUsage::Weights` allocation (resident-BDA,
     /// `device_addr()` is `Some`) — the ONLY shape production ever hands these entry points.
-    #[allow(clippy::too_many_arguments)]
     fn run_linear(
         be: &VulkanBackend,
         w: &dyn Buffer,
@@ -574,7 +683,7 @@ mod tests {
     }
 
     /// f32 weight: production entry is [`crate::Recorder::linear_f32`] (routes to the
-    /// `linear_f32r` mrow/vec4 family at rows>1 — see that fn's doc). Formerly covered by the
+    /// `native_gemv_f32` mrow/vec4 family at rows>1 — see that fn's doc). Formerly covered by the
     /// now-deleted eager `VulkanBackend::linear` (linear.rs), which bound the weight at raw offset
     /// 0 instead of through `vkb`'s sub-range — a latent bug for arena sub-tensors this rewrite
     /// also retires by construction (the weight here is a real `BufferUsage::Weights` allocation).

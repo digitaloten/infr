@@ -24,33 +24,32 @@ use infr_core::error::{Error, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The grid's chunk size in production: 64 MiB.
+/// The grid's chunk size in production.
 ///
-/// It trades two costs against each other. Each chunk is one HTTP request — and against HF each is
-/// a redirect from `huggingface.co` to the CDN as well — so a smaller chunk spends more of the
-/// transfer on request setup: a 161 GB object at 64 MiB is ~2 570 requests, which at ~100 ms of
-/// setup spread over eight connections is tens of seconds against a transfer measured in tens of
-/// minutes. A larger chunk costs the other way: an interrupted download loses the in-flight chunks,
-/// so the worst case thrown away is `pull_jobs × CHUNK_BYTES` — half a gigabyte at eight
-/// connections, seconds of re-transfer, and bounded no matter how large the object is.
+/// It trades two costs against each other. While several workers share a file each chunk is one
+/// HTTP request — and against HF each is a redirect from `huggingface.co` to the CDN as well (a
+/// file on one connection asks for all its chunks at once instead) — so a smaller chunk spends more
+/// of the transfer on request setup, which on a very large object split finely adds up to a
+/// noticeable part of the transfer. A larger chunk costs the other way: an interrupted download
+/// loses the in-flight chunks, so the worst case thrown away is `pull_jobs × CHUNK_BYTES`, seconds
+/// of re-transfer, and bounded no matter how large the object is.
 ///
 /// It is ALSO the threshold for splitting at all, and deliberately the same number rather than a
 /// second constant: an object of one chunk or less has exactly one cell in its grid, so it is
 /// fetched by one request on one connection with no sidecar involved. That is what keeps every
-/// small file — a `generation_config.json`, a 20 MB tokenizer, a tiny GGUF — on precisely the path
-/// it used before ranges existed.
-pub(crate) const CHUNK_BYTES: u64 = 64 << 20;
+/// small file — a `generation_config.json`, a tokenizer, a tiny GGUF — to a single request.
+pub const CHUNK_BYTES: u64 = 64 << 20;
 
 /// The chunk size a FRESH plan is built with. Tests use a small grid so that a fan-out over many
 /// chunks costs a few hundred KB of loopback traffic instead of gigabytes; every byte offset here
 /// is `u64` arithmetic that does not care which value it is given, and the production constant is
 /// what the real-object pull exercises.
 #[cfg(not(test))]
-pub(crate) fn chunk_bytes() -> u64 {
+pub fn chunk_bytes() -> u64 {
     CHUNK_BYTES
 }
 #[cfg(test)]
-pub(crate) fn chunk_bytes() -> u64 {
+pub fn chunk_bytes() -> u64 {
     32 << 10
 }
 
@@ -61,7 +60,7 @@ const MAGIC: &str = "infr-dl-plan 1";
 
 /// One interrupted ranged download's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Plan {
+pub struct Plan {
     /// The object's total size, from the `Content-Range` of the probe that planned it.
     pub(crate) size: u64,
     /// The grid's cell size. Read back from disk on resume rather than taken from [`chunk_bytes`].
@@ -90,7 +89,7 @@ impl Plan {
         validator: Option<String>,
     ) -> Self {
         let cells = cell_count(size, chunk);
-        Plan {
+        Self {
             size,
             chunk,
             oid,
@@ -185,7 +184,7 @@ impl Plan {
                 _ => None,
             })
             .collect();
-        Some(Plan {
+        Some(Self {
             size,
             chunk,
             oid: dash_to_none(oid?),
@@ -208,14 +207,14 @@ fn cell_count(size: u64, chunk: u64) -> usize {
 }
 
 /// The sidecar's path for a ranged partial.
-pub(crate) fn plan_path(tmp: &Path) -> PathBuf {
+pub fn plan_path(tmp: &Path) -> PathBuf {
     let mut name = tmp.as_os_str().to_os_string();
     name.push(".plan");
     PathBuf::from(name)
 }
 
 /// Read the sidecar beside `tmp`, or `None` when there is none or it is not usable.
-pub(crate) fn load(tmp: &Path) -> Option<Plan> {
+pub fn load(tmp: &Path) -> Option<Plan> {
     let text = fs::read_to_string(plan_path(tmp)).ok()?;
     Plan::parse(&text)
 }
@@ -226,7 +225,7 @@ pub(crate) fn load(tmp: &Path) -> Option<Plan> {
 /// plan or the new one and never a half-written line that would read as "this file has no plan" and
 /// throw away a 100 GB partial. `sync_all` before the rename is what makes that a promise rather
 /// than a hope — a rename can otherwise reach the disk before the bytes it points at.
-pub(crate) fn save(tmp: &Path, plan: &Plan) -> Result<()> {
+pub fn save(tmp: &Path, plan: &Plan) -> Result<()> {
     let path = plan_path(tmp);
     let mut staging = path.as_os_str().to_os_string();
     staging.push(".new");
@@ -244,7 +243,7 @@ pub(crate) fn save(tmp: &Path, plan: &Plan) -> Result<()> {
 /// Remove a ranged partial and its sidecar. Used when the object turns out not to be the one the
 /// partial belongs to — the ONE case where deleting downloaded bytes is the correct answer, because
 /// keeping them is what splices two uploads into one plausible-sized corrupt file.
-pub(crate) fn discard(tmp: &Path) {
+pub fn discard(tmp: &Path) {
     let _ = fs::remove_file(tmp);
     let _ = fs::remove_file(plan_path(tmp));
 }
@@ -292,7 +291,7 @@ mod tests {
 
     #[test]
     fn a_plan_round_trips_through_the_sidecar() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = infr_plat::test_support::retry_denied(tempfile::tempdir).unwrap();
         let partial = tmp.path().join(".dlr-x");
         let mut p = plan();
         p.mark_done(1);

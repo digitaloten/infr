@@ -3,9 +3,9 @@
 //! Deciding *where* a KV cache or a weight bank lives is two separable things: the device half
 //! (`vkCreateBuffer`, the memory type, the arena, the staging ring) and a
 //! device-INDEPENDENT half — how many bytes a KV format costs, which `INFR_*` knob spells what,
-//! the cumulative-cap gate the VRAM-first spill applies, and the one-shot placement banner. The
-//! second half was re-derived per backend (and, inside `infr-vulkan`, per multi-device wrapper)
-//! and drifted. This module hosts it ONCE.
+//! the cumulative-cap gate the VRAM-first spill applies, and the one-shot placement banner. This
+//! module hosts the second half ONCE, for every backend and multi-device wrapper, so that they
+//! cannot drift apart.
 //!
 //! What is here:
 //!
@@ -14,10 +14,9 @@
 //! - [`kv_fmt_bytes`] — the EXACT allocation size of a KV buffer of `elems` elements, and
 //!   [`kv_bytes_per_elem`] — the same thing as a fractional per-element rate, which is what the
 //!   context-fit ESTIMATES divide by. The two must agree; a test pins them against each other.
-//! - [`flag_from`] / [`mib_bytes`] / [`reserve_bytes`] — the grammars and accessors the spill
-//!   knobs share (`empty`/`0` = off; a MiB count → bytes; the 12%-of-VRAM-floored-at-2-GiB
-//!   reserve). The VALUES come from the backend's [`Config`](crate::config::Config); nothing here
-//!   reads the environment (R3).
+//! - [`parse_switch`] / [`mib_bytes`] / [`reserve_bytes`] — the grammars and accessors the spill
+//!   knobs share (`empty`/`0` = off; a MiB count → bytes; the KV spill's extra reserve). The VALUES
+//!   come from the backend's [`Config`](crate::config::Config); nothing here reads the environment.
 //! - [`SpillTally`] / [`SpillCounts`] / [`spill_report_line`] — the VRAM-first placement
 //!   bookkeeping and its banner. The counters and the message SKELETON are shared; every noun and
 //!   every device-specific clause is passed in ([`SpillNouns`]), and so is the byte formatter,
@@ -26,7 +25,7 @@
 //! What is deliberately NOT here (device facts that only look shared):
 //!
 //! - The placement itself. Whether VRAM has room is a device question (Vulkan's live
-//!   `VK_EXT_memory_budget` heap probe minus a guard headroom, in `vram_budget_fits`). Only the
+//!   `VK_EXT_memory_budget` heap probe minus a guard headroom, in `kv_stays_in_vram`). Only the
 //!   cumulative *cap* gate ([`SpillTally::admits`]), which is pure arithmetic over the tally, is
 //!   shared.
 //! - The human-readable byte formatter. Vulkan prints MiB to one decimal; unifying the spellings
@@ -47,9 +46,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 ///
 /// This is the ONLY table of KV format names. The runner turns the dtype into an allocation after
 /// applying its backend/alignment gates; the placement estimator turns the same dtype into a
-/// bytes-per-element rate via [`kv_bytes_per_elem`]. Both used to spell the names themselves, so a
-/// format added to one and not the other was priced as f16 while being allocated as something
-/// else.
+/// bytes-per-element rate via [`kv_bytes_per_elem`]. Were each to spell the names itself, a format
+/// added to one and not the other would be priced as f16 while being allocated as something else.
 pub fn parse_kv_dtype(name: &str) -> Option<DType> {
     Some(match name {
         // TurboQuant: WHT-rotated, 128-elem blocks.
@@ -82,18 +80,24 @@ pub fn parse_kv_dtype(name: &str) -> Option<DType> {
 /// the KV dtype is chosen by [`parse_kv_dtype`], so the fallthrough is only ever reached for F32
 /// itself.
 pub fn kv_fmt_bytes(dt: DType, elems: usize) -> usize {
+    // Whole blocks only. Asked per arm: the fallthrough takes any dtype, block layout or none.
+    let blocks = || {
+        let (per_block, bytes) = block_layout(dt);
+        elems / per_block * bytes
+    };
     match dt {
-        DType::Q8_0 => (elems / 32 * 34).next_multiple_of(4),
-        // TurboQuant 128-elem blocks: turbo2 = 34 B, turbo3 = 50 B, turbo4 = 66 B.
-        DType::Turbo2 => elems / 128 * 34,
-        DType::Turbo3 => elems / 128 * 50,
-        DType::Turbo4 => elems / 128 * 66,
-        // Mainline low-bit KV quants (32-elem blocks) + bf16.
-        DType::Q4_0 | DType::Iq4Nl => elems / 32 * 18,
-        DType::Q4_1 => elems / 32 * 20,
-        DType::Q5_0 => elems / 32 * 22,
-        DType::Q5_1 => elems / 32 * 24,
-        DType::F16 | DType::Bf16 => elems * 2,
+        DType::Q8_0 => blocks().next_multiple_of(4),
+        // TurboQuant, the mainline low-bit KV quants, then the 16-bit floats.
+        DType::Turbo2
+        | DType::Turbo3
+        | DType::Turbo4
+        | DType::Q4_0
+        | DType::Iq4Nl
+        | DType::Q4_1
+        | DType::Q5_0
+        | DType::Q5_1
+        | DType::F16
+        | DType::Bf16 => blocks(),
         _ => elems * 4, // F32
     }
 }
@@ -113,20 +117,27 @@ pub fn kv_bytes_per_elem(dt: DType) -> f64 {
 
 // ── grammars + accessors shared by the spill knobs ───────────────────────────
 
-/// The boolean-flag grammar every overflow knob uses, over an explicit value: `Some(v)` with `v`
-/// neither empty nor `"0"` ⇒ on; unset ⇒ off. (`INFR_KV_OVERFLOW`.)
-/// NOT the same as the `is_ok()` presence grammar, where an empty
-/// value is ON — `config::env`'s `flag` reader calls this so the difference survives the
-/// migration; the read sites take the resolved `bool` off their backend's `Config`.
-pub fn flag_from(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| !v.is_empty() && v != "0")
+/// The words a boolean `INFR_*` variable takes, for the message that refuses another.
+pub const SWITCH_WORDS: &str = "1, true, on or yes, or 0, false, off, no or empty";
+
+/// The one grammar of every boolean `INFR_*` variable, ASCII case ignored: empty, `0`, `false`,
+/// `off` and `no` are off; `1`, `true`, `on` and `yes` are on. `None` for anything else.
+pub fn parse_switch(raw: &str) -> Option<bool> {
+    let is = |words: &[&str]| words.iter().any(|w| raw.eq_ignore_ascii_case(w));
+    if is(&["", "0", "false", "off", "no"]) {
+        Some(false)
+    } else if is(&["1", "true", "on", "yes"]) {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 /// A MiB-valued knob's CONFIG field in bytes. (`Some(0)` stays `Some(0)` — the diagnostic caps use
 /// it to mean "nothing resident", which is NOT the same as "no cap".)
 ///
 /// The multiply SATURATES. The input is a `u64` MiB count straight off a config file or
-/// `INFR_KV_OVERFLOW_VRAM_MB`, and anything above ~17.6 trillion MiB overflows the byte product —
+/// `INFR_KV_OVERFLOW_VRAM_MIB`, and anything above ~17.6 trillion MiB overflows the byte product —
 /// a value a user can type and `parse::<u64>()` happily accepts. Wrapping is the dangerous
 /// direction here, not panicking: in release the product wraps to a SMALL number, so "cap
 /// placement at an absurdly high value" silently becomes "cap at a few bytes", which forces the
@@ -137,19 +148,12 @@ pub fn mib_bytes(mib: Option<u64>) -> Option<u64> {
     mib.map(|mb| mb.saturating_mul(1024 * 1024))
 }
 
-/// VRAM headroom a VRAM-first spill keeps free below the live free-byte figure, so the consumers
-/// that allocate AFTER the spilled class (per-forward activation scratch, dequant caches, BLAS
-/// workspace, a paged-MoE arena) still have room. Default 12% of total VRAM floored at 2 GiB —
-/// enough for a several-hundred-row prefill on a large-vocab model — overridden by the knob's
-/// config field (`kv.overflow_reserve_mb`, in MiB).
-///
-/// Over-reserving costs residency; under-reserving OOMs mid-forward in an allocator that is
-/// infallible by contract, so the floor is deliberate.
-pub fn reserve_bytes(total_vram: u64, override_mib: Option<u64>) -> u64 {
-    if let Some(bytes) = mib_bytes(override_mib) {
-        return bytes;
-    }
-    (total_vram / 100 * 12).max(2 * 1024 * 1024 * 1024)
+/// Device memory, in bytes, a `kv.overflow` KV spill leaves free on top of what the run is priced
+/// to need after its cache (the activation reserve, the driver's later allocations): the config
+/// field `kv.overflow_reserve_mib`, in MiB. Unset is `0`: the priced terms are the reserve, and
+/// this is only the user's extra margin over them.
+pub fn reserve_bytes(override_mib: Option<u64>) -> u64 {
+    mib_bytes(override_mib).unwrap_or(0)
 }
 
 // ── VRAM-first spill bookkeeping + banner ────────────────────────────────────
@@ -341,7 +345,7 @@ mod tests {
     }
 
     /// The exact allocation sizes, verbatim from the pre-hoist `kv_fmt_bytes` in `infr-llama`'s
-    /// `seam/mod.rs` (and the copy in `infr-metal`'s parity suite).
+    /// `seam.rs` (and the copy in `infr-metal`'s parity suite).
     #[test]
     fn kv_fmt_bytes_matches_the_inline_table() {
         let e = 4096usize;
@@ -401,45 +405,29 @@ mod tests {
         }
     }
 
-    /// `empty`/`0`/unset = off; anything else = on — over explicit values via [`flag_from`], so
-    /// no test in this binary has to touch the process environment.
+    /// An unset `INFR_KV_OVERFLOW` leaves the shipped default, on; the config layer's words
+    /// move it.
     #[test]
-    fn flag_grammar() {
-        assert!(!flag_from(None));
-        for (raw, want) in [
-            ("", false),
-            ("0", false),
-            ("1", true),
-            ("00", true), // only the exact string "0" is off — matches the shipped grammar
-            ("true", true),
-            ("no", true),
-        ] {
-            assert_eq!(flag_from(Some(raw)), want, "raw={raw:?}");
-        }
-    }
-
-    /// The same grammar as the CONFIG layer resolves it: `config::env`'s `flag` reader is
-    /// `flag_from`, so a `Config` built from these spellings carries exactly the booleans above —
-    /// which is what the spill sites now read.
-    #[test]
-    fn kv_overflow_config_field_follows_the_flag_grammar() {
+    fn kv_overflow_config_field_follows_the_switch_grammar() {
         use crate::config::Config;
-        for (raw, want) in [("", false), ("0", false), ("1", true), ("true", true)] {
+        for (raw, want) in [("", false), ("off", false), ("1", true), ("true", true)] {
             let key = "INFR_KV_OVERFLOW";
             let layer =
                 crate::config::env::parse(&|k| (k == key).then(|| raw.to_string())).expect(key);
             let cfg = Config::load_from_layers(&[layer]);
             assert_eq!(cfg.kv.overflow, want, "{key}={raw:?}");
         }
-        // Unset ⇒ the shipped default, off.
-        assert!(!Config::default().kv.overflow);
+        // Unset ⇒ the shipped default, on: from the default itself and from an env layer that
+        // does not name the key.
+        assert!(Config::default().kv.overflow);
+        let unset = crate::config::env::parse(&|_: &str| None).expect("an empty environment");
+        assert!(Config::load_from_layers(&[unset]).kv.overflow);
     }
 
     /// MiB → bytes, with `0` distinct from unset (it forces whole-host placement) — over explicit
     /// values, no environment.
     ///
-    /// This used to run over a `&str` façade (`mib_from`), which existed only so this sweep could
-    /// avoid the process environment — something [`mib_bytes`] already allows. The STRING half of
+    /// [`mib_bytes`] takes the value, so the sweep needs no process environment. The STRING half of
     /// the grammar (trim, reject a float / a negative / an empty value) belongs to
     /// `config::env`'s `opt_mib` now and is pinned there; what is left here is the arithmetic.
     #[test]
@@ -463,57 +451,33 @@ mod tests {
         assert_eq!(mib_bytes(Some(0)), Some(0));
         assert_eq!(mib_bytes(Some(512)), Some(512 * 1024 * 1024));
         // Unset ⇒ no cap on either class; set ⇒ the MiB count, byte-converted at the site.
-        assert_eq!(Config::default().kv.overflow_vram_mb, None);
+        assert_eq!(Config::default().kv.overflow_vram_mib, None);
         let layer = crate::config::env::parse(&|k| match k {
-            "INFR_KV_OVERFLOW_VRAM_MB" => Some("  512  ".to_string()),
+            "INFR_KV_OVERFLOW_VRAM_MIB" => Some("  512  ".to_string()),
             _ => None,
         })
         .expect("env layer");
         let cfg = Config::load_from_layers(&[layer]);
-        assert_eq!(mib_bytes(cfg.kv.overflow_vram_mb), Some(512 * 1024 * 1024));
+        assert_eq!(mib_bytes(cfg.kv.overflow_vram_mib), Some(512 * 1024 * 1024));
     }
 
-    /// 12% of total, floored at 2 GiB, override in MiB — verbatim from the inline copy
-    /// (`kv_overflow_vram_reserve`), over explicit values so the case sweep needs no environment.
-    ///
-    /// This used to run over a `&str` façade (`reserve_from`) purely to keep the environment out of
-    /// the sweep, which [`reserve_bytes`] already does. An unparseable override is `None` by the
-    /// time it reaches here — `config::env` decides that — and `None` is the first case below, so
-    /// the deleted `Some("abc")` row is the same assertion spelled twice.
+    /// The extra margin is the field in bytes, and nothing when unset; read off the config, so the
+    /// env layer's spelling reaches it.
     #[test]
-    fn reserve_bytes_matches_the_inline_formula() {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        // Below the crossover (2 GiB / 0.12 ≈ 16.67 GiB) the floor wins.
-        assert_eq!(reserve_bytes(8 * GIB, None), 2 * GIB);
-        assert_eq!(reserve_bytes(16 * GIB, None), 2 * GIB);
-        // Above it, 12% — computed as `total / 100 * 12`, the shipped (truncating) order.
-        assert_eq!(reserve_bytes(24 * GIB, None), 24 * GIB / 100 * 12);
-        assert_eq!(reserve_bytes(0, None), 2 * GIB);
-        // The override wins outright, including below the floor and at zero.
-        assert_eq!(reserve_bytes(24 * GIB, Some(128)), 128 * 1024 * 1024);
-        assert_eq!(reserve_bytes(24 * GIB, Some(0)), 0);
-    }
-
-    /// The same policy driven off the CONFIG field (MiB) — the plumbing, where the test above is
-    /// the formula.
-    #[test]
-    fn reserve_bytes_takes_the_override_from_the_config() {
+    fn reserve_bytes_is_the_config_field_in_bytes() {
         use crate::config::Config;
-        const GIB: u64 = 1024 * 1024 * 1024;
-        assert_eq!(reserve_bytes(24 * GIB, None), 24 * GIB / 100 * 12);
-        assert_eq!(reserve_bytes(8 * GIB, None), 2 * GIB);
-        assert_eq!(reserve_bytes(24 * GIB, Some(128)), 128 * 1024 * 1024);
-        assert_eq!(reserve_bytes(24 * GIB, Some(0)), 0);
-        // Unset in the shipped config ⇒ the formula.
+        assert_eq!(reserve_bytes(None), 0);
+        assert_eq!(reserve_bytes(Some(0)), 0);
+        assert_eq!(reserve_bytes(Some(128)), 128 * 1024 * 1024);
         let d = Config::default();
-        assert_eq!(d.kv.overflow_reserve_mb, None);
+        assert_eq!(reserve_bytes(d.kv.overflow_reserve_mib), 0);
         let layer = crate::config::env::parse(&|k| {
-            (k == "INFR_KV_OVERFLOW_RESERVE_MB").then(|| "128".to_string())
+            (k == "INFR_KV_OVERFLOW_RESERVE_MIB").then(|| "128".to_string())
         })
         .expect("env layer");
         let cfg = Config::load_from_layers(&[layer]);
         assert_eq!(
-            reserve_bytes(24 * GIB, cfg.kv.overflow_reserve_mb),
+            reserve_bytes(cfg.kv.overflow_reserve_mib),
             128 * 1024 * 1024
         );
     }
@@ -521,7 +485,7 @@ mod tests {
     /// A MiB count large enough to overflow the byte product must SATURATE, not wrap.
     ///
     /// `u64` MiB values this big are typeable and `parse::<u64>()`-able (a fat-fingered
-    /// `INFR_KV_OVERFLOW_VRAM_MB`, a config file with a placeholder), and the wrapped result is
+    /// `INFR_KV_OVERFLOW_VRAM_MIB`, a config file with a placeholder), and the wrapped result is
     /// actively harmful: `2^44` MiB wraps to exactly `0`, i.e. the LOUDEST possible cap turns into
     /// "nothing may stay resident" and the whole class goes to host. In debug the same expression
     /// panics instead. Both are worse than clamping to "effectively no cap".
@@ -545,7 +509,7 @@ mod tests {
         assert_eq!(mib_bytes(Some(512)), Some(512 * MIB));
         // `reserve_bytes` reads the same helper, so its override saturates too rather than
         // wrapping to a tiny (or zero) reserve, which would under-reserve and OOM mid-forward.
-        assert_eq!(reserve_bytes(24 * 1024 * MIB, Some(u64::MAX)), u64::MAX);
+        assert_eq!(reserve_bytes(Some(u64::MAX)), u64::MAX);
     }
 
     /// The cumulative cap admits up to and including the cap, and `Some(0)` admits nothing —

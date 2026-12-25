@@ -11,12 +11,12 @@
 //
 // The grid table is staged into `shared` memory once per workgroup (grid_init() from the
 // generated native_grids.glsl — the same per-invocation-scratch catastrophe fix the grid decode
-// GEMVs needed, see build.rs::gen_grids). This is what invalidates the original "grid staging is
-// ALU-bound" mmq exclusion: one shared gather serves FOUR staged weight bytes, and each staged
+// GEMVs needed, see build/codegen.rs::gen_grids). This is what invalidates the original "grid staging
+// is ALU-bound" mmq exclusion: one shared gather serves FOUR staged weight bytes, and each staged
 // word is reused BM times by the dp4a loop, so staging is ~15 ALU ops per word against BM=64
 // dp4a issues — the same ~20% staging overhead the Q3_K mmq kernel already carries.
 // Block (110 bytes): [half d][u8 qs[64]][u8 qh[4]][u8 signs[32]][u8 scales[2]].
-// Ground-truthed against infr-gguf's dequant.rs IQ3_S reference and native_decode.glsl's
+// Ground-truthed against infr-gguf's dequant/iquant.rs IQ3_S reference and native_decode.glsl's
 // FMT_IQ3S dq/dqblk. Requires n%64, k%32.
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
@@ -50,7 +50,7 @@ layout(push_constant) uniform PC {
 } pc;
 #elif defined(STREAMED)
 // -DSTREAMED (resident-BDA): the stacked weight tensor lives in a resident BDA arena at the 64-bit
-// base passed as arena_lo/arena_hi — same rb() pointer read as PAGED but with NO LUT and NO slot
+// base passed as arena_lo/arena_hi — same wb_rb() pointer read as PAGED but with NO LUT and NO slot
 // stride (the base already points at THIS tensor). Under EXPERT_GRID, pc.m is the per-expert
 // BYTE stride applied on the pointer; pc.w_base keeps only the small within-bank element offset.
 // Additive: non-STREAMED builds are byte-identical.
@@ -68,7 +68,7 @@ layout(binding = 2) readonly buffer WB { uint nw[]; };          // stacked IQ3_S
 #ifdef PAGED
 // PAGED (implies EXPERT_GRID): `nw` is a GpuPager arena of uniform slots; see
 // native_gemm_mmq_q2_k.comp's PAGED doc (word base not slot index, pc.w_base = layer_base, pc.m
-// unused, rb() chokepoint).
+// unused, wb_rb() chokepoint).
 layout(binding = 3) readonly buffer LUT { uint lut[]; };
 layout(binding = 4) readonly buffer CNT { uint counts[]; };
 layout(binding = 5) readonly buffer OFF { uint offsets[]; };
@@ -92,15 +92,16 @@ shared float Bdl[BN];
 
 #if defined(PAGED) || defined(STREAMED)
 // Arena read via 64-bit device address (see native_weight_addr.glsl): `w_addr` (set in main) is
-// this expert's slot byte base; rb() reads a byte through it. The LUT stores the SLOT INDEX,
+// this expert's slot byte base; wb_rb() reads a byte through it. The LUT stores the SLOT INDEX,
 // scaled onto the arena base with a 64-bit multiply (replaces the u32 word-base SSBO read).
 #include "native_weight_addr.glsl"
-uint rb(uint byte) { return (arena_word(byte >> 2) >> ((byte & 3u) * 8u)) & 0xFFu; }
+#define NW(i) arena_word(i)
 #else
-uint rb(uint byte) { return (nw[byte >> 2] >> ((byte & 3u) * 8u)) & 0xFFu; }
+#define NW(i) nw[i]
 #endif
-uint ru16(uint byte) { return rb(byte) | (rb(byte + 1u) << 8u); }
-float f16tof32(uint bits) { return unpackHalf2x16(bits & 0xffffu).x; }
+#include "wb_rb.glsl"
+#include "wb_ru16.glsl"
+#include "wb_f16.glsl"
 
 void main() {
 #ifdef STREAMED
@@ -131,11 +132,17 @@ void main() {
 #else
     uint wbase = pc.w_base + ex * pc.m;
 #endif
-#else
-    uint wgRow = (gl_WorkGroupID.x / tilesN) * BM;
-    uint wbase = pc.w_base;
-#endif
     uint wgCol = (gl_WorkGroupID.x % tilesN) * BN;
+#else
+    // `Recorder::dispatch_wide`'s flat index: a tile grid wider than `Recorder::MAX_GROUP_COUNT_X`
+    // arrives as rows of gl_NumWorkGroups.x tiles, and the padding tiles of its last row exit
+    // here. The exit is uniform across the workgroup, so no barrier is left half-reached.
+    uint tile = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (tile >= ((pc.m + BM - 1u) / BM) * tilesN) { return; }
+    uint wgRow = (tile / tilesN) * BM;
+    uint wbase = pc.w_base;
+    uint wgCol = (tile % tilesN) * BN;
+#endif
     uint li = gl_LocalInvocationIndex;
     uint tr = li / (BN / TN);
     uint tc = li % (BN / TN);
@@ -145,7 +152,7 @@ void main() {
         [[unroll]] for (uint j = 0u; j < TN; j++) acc[i][j] = 0.0;
 
 #ifdef EXPERT_GRID
-    // Dead-row mask — see native_gemm_mmq_q4k.comp for the full rationale. A tile is only skipped
+    // Dead-row mask — see native_gemm_mmq_q4_k.comp for the full rationale. A tile is only skipped
     // WHOLESALE above (first row past the segment); inside a PARTIAL tile the rows past `rowEnd`
     // still ran the full dp4a loop and had their results thrown away by the clipped store. On the
     // 256-expert × top-8 pool this model ships (Qwen3.6-35B-A3B: ~16 routed rows/expert at pp512)
@@ -176,8 +183,8 @@ void main() {
             uint p0 = gelem % 256u;
             uint pair = p0 / 64u;
             uint grp = (p0 % 64u) / 32u;
-            float d = f16tof32(ru16(bd));
-            uint sc = rb(bd + 106u + pair);
+            float d = wb_f16tof32(wb_ru16(bd));
+            uint sc = wb_rb(bd + 106u + pair);
             Bdl[cc] = (grp == 1u) ? (d * (1.0 + 2.0 * float(sc >> 4u)))
                                   : (d * (1.0 + 2.0 * float(sc & 0xFu)));
         }
@@ -194,11 +201,11 @@ void main() {
             uint grp = (p0 % 64u) / 32u;
             uint l = p / 2u;
             uint hi4 = (p & 1u) * 4u; // j8 base of this word within the sign group
-            uint qsb = rb(bd + 2u + pair * 16u + grp * 8u + 2u * l + (p & 1u));
-            uint qh = rb(bd + 66u + pair * 2u + grp);
+            uint qsb = wb_rb(bd + 2u + pair * 16u + grp * 8u + 2u * l + (p & 1u));
+            uint qh = wb_rb(bd + 66u + pair * 2u + grp);
             uint grididx = ((p & 1u) == 0u) ? (qsb | ((qh << (8u - 2u * l)) & 256u))
                                             : (qsb | ((qh << (7u - 2u * l)) & 256u));
-            uint signs = rb(bd + 74u + pair * 8u + grp * 4u + l) >> hi4;
+            uint signs = wb_rb(bd + 74u + pair * 8u + grp * 4u + l) >> hi4;
             int gw = int(G_IQ3S[grididx]);
             uint packed = 0u;
             [[unroll]] for (uint b = 0u; b < 4u; b++) {
@@ -221,7 +228,7 @@ void main() {
             [[unroll]] for (uint j = 0u; j < TN; j++) bv[j] = int(Bs[(tc * TN + j) * SP + p]);
             [[unroll]] for (uint i = 0u; i < TM; i++)
                 [[unroll]] for (uint j = 0u; j < TN; j++)
-                    qsum[i][j] = dotPacked4x8AccSatEXT(av[i], bv[j], qsum[i][j]);
+                    qsum[i][j] += dotPacked4x8EXT(av[i], bv[j]);
         }
 
         float dval[TM];

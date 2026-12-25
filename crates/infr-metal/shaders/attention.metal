@@ -139,6 +139,117 @@ kernel void NAME(device const float* q     [[buffer(0)]],                       
 ATTN_SINKS_KERNEL(attention_sinks_f32, float)
 ATTN_SINKS_KERNEL(attention_sinks_f16kv, half)
 
+// ---- Attention with an additive per-(row, key) score BIAS (Op::Attention::key_bias, deepseek4
+// CSA's top-k mask — Op::TopkMask's output). Same shape as attention_f32/attention_f16kv above,
+// plus `bias[q_len, kv_len]` added to each key's scaled score BEFORE the running max, indexed by
+// KEY POSITION `j` (this kernel carries no ring cache, same as the sinks pair above). `p.kv_len`
+// is the bias row stride.
+// The host routes EVERY key_bias op here (no split/flash/vec sibling knows about it); see
+// `Op::Attention::key_bias` and the exec arm's sinks/key_bias branch.
+#define ATTN_BIAS_KERNEL(NAME, KVT)                                                               \
+kernel void NAME(device const float* q    [[buffer(0)]],                                          \
+                 device const KVT*   k    [[buffer(1)]],                                          \
+                 device const KVT*   v    [[buffer(2)]],                                          \
+                 device const float* bias [[buffer(3)]],                                          \
+                 device float*       dst  [[buffer(4)]],                                          \
+                 constant AttnParams& p   [[buffer(5)]],                                          \
+                 uint gid  [[thread_position_in_grid]],                                            \
+                 uint lane [[thread_index_in_simdgroup]]) {                                        \
+    uint sg = gid / 32u;                                                                           \
+    if (sg >= p.rows * p.n_head) return;                                                           \
+    uint ti = sg / p.n_head;                                                                       \
+    uint h = sg % p.n_head;                                                                        \
+    uint group = p.n_head / p.n_kv;                                                                \
+    uint kvh = h / group;                                                                          \
+    uint qb = sg * p.head_dim;                                                                     \
+    uint abs = p.pos + ti;                                                                         \
+    uint lo = (p.window > 0u && abs + 1u > p.window) ? (abs + 1u - p.window) : 0u;                 \
+    float acc[MAX_DPL];                                                                            \
+    for (uint t = 0; t < MAX_DPL; t++) acc[t] = 0.0f;                                              \
+    float m = -INFINITY, l = 0.0f;                                                                 \
+    for (uint j = lo; j <= abs; j++) {                                                             \
+        uint kb = (j * p.n_kv + kvh) * p.head_dim;                                                 \
+        float part = 0.0f;                                                                         \
+        for (uint d = lane; d < p.head_dim; d += 32u) part += q[qb + d] * (float)k[kb + d];        \
+        float sc = simd_sum(part) * p.scale + bias[ti * p.kv_len + j];                             \
+        float mnew = max(m, sc);                                                                   \
+        /* A masked-out key carries sc == -INFINITY; when it is the FIRST key of the row, m is */  \
+        /* still the -INFINITY seed, so m - mnew is inf - inf == NaN and poisons l and acc for  */  \
+        /* the rest of the row. Only this online form can reach it: the CPU arm takes the row   */  \
+        /* max in a separate pass and Vulkan seeds its per-tile max at a finite -3.0e38. An     */  \
+        /* all-masked prefix weighs nothing, so carry acc forward (corr 1) and add none (pw 0). */  \
+        bool none_yet = (mnew == -INFINITY);                                                       \
+        float corr = none_yet ? 1.0f : exp(m - mnew);                                              \
+        float pw = none_yet ? 0.0f : exp(sc - mnew);                                               \
+        l = l * corr + pw;                                                                         \
+        uint vb = (j * p.n_kv + kvh) * p.head_dim;                                                 \
+        uint t = 0;                                                                                \
+        for (uint d = lane; d < p.head_dim; d += 32u) { acc[t] = acc[t] * corr + pw * (float)v[vb + d]; t++; } \
+        m = mnew;                                                                                  \
+    }                                                                                               \
+    uint t = 0;                                                                                    \
+    for (uint d = lane; d < p.head_dim; d += 32u) { dst[qb + d] = acc[t] / l; t++; }               \
+}
+ATTN_BIAS_KERNEL(attention_bias_f32, float)
+ATTN_BIAS_KERNEL(attention_bias_f16kv, half)
+
+// ---- Attention with BOTH sinks and the score bias (Op::Attention::sinks + key_bias, DeepSeek V4
+// CSA's exact shape: `attn_sinks` plus the lightning indexer's top-k mask on the same attention).
+// `ATTN_SINKS_KERNEL` plus `ATTN_BIAS_KERNEL`'s bias term, combined rather than composed as two
+// dispatches — the whole point of keeping both in one kernel family (see the field's doc).
+#define ATTN_SINKS_BIAS_KERNEL(NAME, KVT)                                                          \
+kernel void NAME(device const float* q     [[buffer(0)]],                                          \
+                 device const KVT*   k     [[buffer(1)]],                                          \
+                 device const KVT*   v     [[buffer(2)]],                                          \
+                 device const float* sinks [[buffer(3)]],                                          \
+                 device const float* bias  [[buffer(4)]],                                          \
+                 device float*       dst   [[buffer(5)]],                                          \
+                 constant AttnParams& p    [[buffer(6)]],                                          \
+                 uint gid  [[thread_position_in_grid]],                                            \
+                 uint lane [[thread_index_in_simdgroup]]) {                                        \
+    uint sg = gid / 32u;                                                                           \
+    if (sg >= p.rows * p.n_head) return;                                                           \
+    uint ti = sg / p.n_head;                                                                       \
+    uint h = sg % p.n_head;                                                                        \
+    uint group = p.n_head / p.n_kv;                                                                \
+    uint kvh = h / group;                                                                          \
+    uint qb = sg * p.head_dim;                                                                     \
+    uint abs = p.pos + ti;                                                                         \
+    uint lo = (p.window > 0u && abs + 1u > p.window) ? (abs + 1u - p.window) : 0u;                 \
+    float acc[MAX_DPL];                                                                            \
+    for (uint t = 0; t < MAX_DPL; t++) acc[t] = 0.0f;                                              \
+    float m = -INFINITY, l = 0.0f;                                                                 \
+    for (uint j = lo; j <= abs; j++) {                                                             \
+        uint kb = (j * p.n_kv + kvh) * p.head_dim;                                                 \
+        float part = 0.0f;                                                                         \
+        for (uint d = lane; d < p.head_dim; d += 32u) part += q[qb + d] * (float)k[kb + d];        \
+        float sc = simd_sum(part) * p.scale + bias[ti * p.kv_len + j];                             \
+        float mnew = max(m, sc);                                                                   \
+        /* A masked-out key carries sc == -INFINITY; when it is the FIRST key of the row, m is */  \
+        /* still the -INFINITY seed, so m - mnew is inf - inf == NaN and poisons l and acc for  */  \
+        /* the rest of the row. Only this online form can reach it: the CPU arm takes the row   */  \
+        /* max in a separate pass and Vulkan seeds its per-tile max at a finite -3.0e38. An     */  \
+        /* all-masked prefix weighs nothing, so carry acc forward (corr 1) and add none (pw 0). */  \
+        bool none_yet = (mnew == -INFINITY);                                                       \
+        float corr = none_yet ? 1.0f : exp(m - mnew);                                              \
+        float pw = none_yet ? 0.0f : exp(sc - mnew);                                               \
+        l = l * corr + pw;                                                                         \
+        uint vb = (j * p.n_kv + kvh) * p.head_dim;                                                 \
+        uint t = 0;                                                                                \
+        for (uint d = lane; d < p.head_dim; d += 32u) { acc[t] = acc[t] * corr + pw * (float)v[vb + d]; t++; } \
+        m = mnew;                                                                                  \
+    }                                                                                               \
+    float sk = sinks[h];                                                                           \
+    float mfin = max(m, sk);                                                                       \
+    float scorr = exp(m - mfin);                                                                   \
+    l = l * scorr + exp(sk - mfin);                                                                \
+    for (uint t = 0; t < MAX_DPL; t++) acc[t] *= scorr;                                            \
+    uint t = 0;                                                                                    \
+    for (uint d = lane; d < p.head_dim; d += 32u) { dst[qb + d] = acc[t] / l; t++; }               \
+}
+ATTN_SINKS_BIAS_KERNEL(attention_sinks_bias_f32, float)
+ATTN_SINKS_BIAS_KERNEL(attention_sinks_bias_f16kv, half)
+
 // ---- Split-KV ("flash-decode") attention: same math as attention_*, but NSG simdgroups per
 // (query, head) threadgroup, each running a private online softmax over a strided slice of the KV
 // positions, merged at the end through threadgroup memory (rescale each partial to the global max,
@@ -222,7 +333,7 @@ ATTNSPLIT_KERNEL(attnsplit32_f32, float, 32u, 128u)
 ATTNSPLIT_KERNEL(attnsplit32_f16kv, half, 32u, 128u)
 
 // ---- Canvas split-KV attention (DiffusionGemma denoise, `AttnMask::Canvas` —
-// docs/diffusion-gemma.md): EVERY row attends the SAME fixed bidirectional `[lo, kv_len)` reach,
+// docs/models/diffusion-gemma.md): EVERY row attends the SAME fixed bidirectional `[lo, kv_len)` reach,
 // unlike ATTNSPLIT_KERNEL above (and every other kernel in this file), which derives a per-row
 // causal end from `pos + ti` and an optional sliding-window `lo`. Repurposing ATTNSPLIT_KERNEL's
 // fields with a sentinel would risk colliding with a genuine non-canvas dispatch (both would see
@@ -232,9 +343,9 @@ ATTNSPLIT_KERNEL(attnsplit32_f16kv, half, 32u, 128u)
 // instead of `pos + ti`) and `p.kv_len` carries `lo` directly (not the cache length). Otherwise
 // identical split-KV structure (NSG simdgroups per (query, head), merged through threadgroup
 // memory) — see ATTNSPLIT_KERNEL's doc for the shape rationale.
-// UNVERIFIED: ported from the Vulkan `attn_partial.comp` canvas branch (`attention_kv_split`'s
-// `canvas_lo` push field, `adapter.rs`) — Metal is Phase D's blind backend for this mask, never
-// run on hardware; CPU + Vulkan remain the validated references.
+// UNVERIFIED: ported from the Vulkan `attn_partial.comp` canvas branch (`attn_kv_split`'s
+// `canvas_lo` push field, `adapter/lower/attention/record.rs`) without a Mac: the
+// `attention_canvas_*` parity tests are what compares it with the CPU reference.
 #define ATTNSPLIT_CANVAS_KERNEL(NAME, KVT, NSG, MAXHD)                                             \
 kernel void NAME(device const float* q   [[buffer(0)]],                                           \
                  device const KVT*   k   [[buffer(1)]],                                           \
@@ -311,9 +422,38 @@ ATTNSPLIT_CANVAS_KERNEL(attention_canvas32_f16kv, half, 32u, 128u)
 // choked occupancy on the 8 KB tiles. Scores and the output tile accumulate in f32; the online
 // softmax runs scalar in f32 on an 8x8 score tile per 8-position KV block, with the row-rescale
 // applied as a diagonal f32 MMA. P rounds to f16 (same trade as the half-fragment GEMM).
-// Tail KV blocks may read up to 7 rows past the causal limit — always inside the bound cache
-// buffer (sized for the full context) — and those columns are masked in the softmax.
+// KV loads come in 16-row blocks, so the last one reads up to 15 rows past the causal limit. Those
+// columns are masked in the softmax (P = 0), and the V of a key no row of the tile can read — past
+// its newest key, or below its window floor — is staged as zero (`flash_v_frag`), so a non-finite
+// value there cannot turn a row non-finite. The host only selects this kernel when the bound K/V
+// buffers hold every row it reads (`policy::flash_kv_reads_fit`).
 // A partial final query tile falls back to the serial per-query path.
+
+// One 8-key V fragment for a flash kernel's P*V step, with the rows no query row of the tile can
+// read zeroed: keys below the tile's window floor or past its newest key multiply P = 0 in the
+// MMA, and 0 x non-finite is non-finite, so an inf or NaN V at such a key would turn a row
+// non-finite where the reference never reads it. Live keys keep their exact f16 bits through the
+// staging round trip, so their products are untouched. `scr` is this simdgroup's own 64-half
+// scratch (the flash kernels run several simdgroups per threadgroup).
+static inline simdgroup_half8x8 flash_v_frag(device const half* p, ulong stride, uint key0,
+                                             uint lo, uint hi, uint lane,
+                                             threadgroup half* scr) {
+    simdgroup_half8x8 vf;
+    if (key0 >= lo && key0 + 7u <= hi) {
+        simdgroup_load(vf, p, stride);
+        return vf;
+    }
+    // An edge fragment: copy the 8 keys' 8 elements in, zeroing the rows no row of the tile can
+    // read (the 32 lanes cover the 64 halves in two passes), then load the fragment from there.
+    for (uint e = lane; e < 64u; e += 32u) {
+        uint key = key0 + (e >> 3);
+        scr[e] = (key < lo || key > hi) ? 0.0h : p[(ulong)(e >> 3) * stride + (e & 7u)];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_load(vf, scr, 8);
+    return vf;
+}
+
 kernel void attnflash_f16kv(device const half*  q   [[buffer(0)]],
                             device const half*  k   [[buffer(1)]],
                             device const half*  v   [[buffer(2)]],
@@ -369,6 +509,7 @@ kernel void attnflash_f16kv(device const half*  q   [[buffer(0)]],
     threadgroup float tgS16[128];
     threadgroup float tgD[64];
     threadgroup float tgM[8], tgL[8];
+    threadgroup half tgV8[64];              // one V fragment, for the masked edge keys
     uint abs0 = p.pos + r0;                 // row i sees positions <= abs0 + i
     uint abs_max = abs0 + 7u;
     uint lo_min = (p.window > 0u && abs0 + 1u > p.window) ? (abs0 + 1u - p.window) : 0u;
@@ -435,9 +576,10 @@ kernel void attnflash_f16kv(device const half*  q   [[buffer(0)]],
             simdgroup_float8x8 tmp;
             simdgroup_multiply(tmp, df, oa[i]);
             simdgroup_half8x8 vf;
-            simdgroup_load(vf, vb + i * 8u, kvstride);
+            vf = flash_v_frag(vb + i * 8u, kvstride, j0, lo_min, abs_max, lane, tgV8);
             simdgroup_multiply_accumulate(tmp, pf0, vf, tmp);
-            simdgroup_load(vf, vb + 8u * kvstride + i * 8u, kvstride);
+            vf = flash_v_frag(vb + 8u * kvstride + i * 8u, kvstride, j0 + 8u, lo_min, abs_max,
+                              lane, tgV8);
             simdgroup_multiply_accumulate(oa[i], pf1, vf, tmp);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -474,8 +616,10 @@ kernel void attnflash_f16kv(device const half*  q   [[buffer(0)]],
 // A partial final query tile zero-pads Q rows in shared memory and skips their output store
 // (the fallback serial path in attnflash_f16kv is not needed here). Score/O accumulation is f32;
 // P rounds through f32 shared and enters the V MMA as an f32 fragment against half V fragments.
-// Tail KV blocks read up to 7 rows past the causal limit (same in-buffer contract as above);
-// 8-row blocks entirely past it are skipped, so reads never go further.
+// Tail KV blocks read up to 7 rows past the causal limit (same host-checked contract as above);
+// 8-row blocks entirely past it are skipped, so reads never go further. Keys no row of the tile can
+// read — past its newest key, or below its window floor — have their V staged as zero
+// (`flash_v_frag`), as in the single-simdgroup kernel.
 template<uint hd, uint NSG, uint C> // compile-time shape: fully unrolled, exact shared sizing
 kernel void attnflash2_f16kv_t(device const half*  q   [[buffer(0)]],
                                device const half*  k   [[buffer(1)]],
@@ -490,6 +634,7 @@ kernel void attnflash2_f16kv_t(device const half*  q   [[buffer(0)]],
     threadgroup half  sq[QT * hd];    // Q tile (rows x hd, half)
     threadgroup float so[QT * hd];    // O accumulator (rows x hd, f32)
     threadgroup float ss[QT * SH];    // scores, then P, per KV block (rows x C, f32)
+    threadgroup half  sv8[NSG * 64];  // one V fragment per simdgroup, for the masked edge keys
 
     uint ntq = (p.rows + QT - 1u) / QT;
     uint qt = tgpig.x % ntq;          // same-head tiles adjacent (SLC — see attnflash_f16kv)
@@ -601,8 +746,11 @@ kernel void attnflash2_f16kv_t(device const half*  q   [[buffer(0)]],
                 simdgroup_load(vs[1], ss + 8u * cc + 8u, SH);
                 for (uint ii = 0; ii < no; ii++) {
                     simdgroup_half8x8 mv[2];
-                    simdgroup_load(mv[0], pv + 8u * NSG * ii, kvstride);
-                    simdgroup_load(mv[1], pv + 8u * NSG * ii + 8u * kvstride, kvstride);
+                    mv[0] = flash_v_frag(pv + 8u * NSG * ii, kvstride, ic + 8u * cc, lo_min,
+                                         abs_max, tiisg, sv8 + sgitg * 64u);
+                    mv[1] = flash_v_frag(pv + 8u * NSG * ii + 8u * kvstride, kvstride,
+                                         ic + 8u * cc + 8u, lo_min, abs_max, tiisg,
+                                         sv8 + sgitg * 64u);
                     simdgroup_multiply_accumulate(lo[ii], vs[0], mv[0], lo[ii]);
                     simdgroup_multiply_accumulate(lo[ii], vs[1], mv[1], lo[ii]);
                 }
@@ -613,7 +761,8 @@ kernel void attnflash2_f16kv_t(device const half*  q   [[buffer(0)]],
                 simdgroup_load(vs, ss + 8u * (nblk - 1u), SH);
                 for (uint ii = 0; ii < no; ii++) {
                     simdgroup_half8x8 mv;
-                    simdgroup_load(mv, pv + 8u * NSG * ii, kvstride);
+                    mv = flash_v_frag(pv + 8u * NSG * ii, kvstride, ic + 8u * (nblk - 1u), lo_min,
+                                      abs_max, tiisg, sv8 + sgitg * 64u);
                     simdgroup_multiply_accumulate(lo[ii], vs, mv, lo[ii]);
                 }
             }
@@ -636,7 +785,8 @@ kernel void attnflash2_f16kv_t(device const half*  q   [[buffer(0)]],
 typedef decltype(attnflash2_f16kv_t<64, 4, 64>) attnflash2_t;
 template [[host_name("attnflash2_f16kv_hd64")]]  kernel attnflash2_t attnflash2_f16kv_t<64, 4, 64>;
 template [[host_name("attnflash2_f16kv_hd128")]] kernel attnflash2_t attnflash2_f16kv_t<128, 4, 64>;
-// hd=256 (gemma): sq 4KB + so 8KB + ss 2KB = 14KB shared, 8 O fragments per simdgroup.
+// hd=256 (gemma): sq 4KB + so 8KB + ss 2KB + the 512B V-fragment scratch = 14.5KB shared,
+// 8 O fragments per simdgroup.
 template [[host_name("attnflash2_f16kv_hd256")]] kernel attnflash2_t attnflash2_f16kv_t<256, 4, 64>;
 typedef decltype(attnflash2_f16kv_t<128, 4, 128>) attnflash2_c128_t;
 template [[host_name("attnflash2_c128_f16kv_hd128")]]
@@ -845,9 +995,9 @@ template [[host_name("attnvec_dyn_f16kv_hd256")]] kernel attnvec_dyn_t attnvec_d
 // `mla_f16kv_one`'s two scratch arrays are FIXED-size private arrays sized for DeepSeek V2/V3
 // (kv_lora_rank 512, qk_rope_dim 64), and they are the kernel's only hard dimension limits. A
 // kernel cannot reject a dispatch, so the HOST enforces them: `MLA_MAX_KEY_LEN` /
-// `MLA_MAX_KV_LORA_RANK` in `src/exec.rs` mirror these two numbers, are asserted equal to them by
-// the `mla_shader_bounds_match_host` test (which parses THIS file), and the `Op::Mla` arm fails
-// loudly with the offending dims before encoding.
+// `MLA_MAX_KV_LORA_RANK` in `src/exec/attention_mla.rs` mirror these two numbers, are asserted
+// equal to them by the `mla_shader_bounds_match_host` test (which parses THIS file), and the
+// `Op::Mla` arm fails loudly with the offending dims before encoding.
 constant constexpr uint MLA_MAX_KEY_LEN = 576;       // kv_lora_rank + qk_rope_dim
 constant constexpr uint MLA_MAX_KV_LORA_RANK = 512;  // kv_lora_rank
 
@@ -1002,9 +1152,9 @@ static inline void mla_f16kv_one(device const float* q,
     }
 }
 
-// Four entry points for the two independent optional inputs. `exec.rs` pushes ff then kbias AFTER
-// dst and binds the params bytes at `bufs.len()` (the LAST index) — the convention every kernel
-// here follows — so each variant's buffer indices are exactly the ones written below.
+// Four entry points for the two independent optional inputs. `exec/attention_mla.rs` pushes ff then
+// kbias AFTER dst and binds the params bytes at `bufs.len()` (the LAST index) — the convention
+// every kernel here follows — so each variant's buffer indices are exactly the ones written below.
 
 // Plain entry point: no frequency divisors, no top-k mask (non-yarn MLA / no rope scaling).
 kernel void mla_f16kv(device const float* q       [[buffer(0)]],
@@ -1019,7 +1169,8 @@ kernel void mla_f16kv(device const float* q       [[buffer(0)]],
 
 // YaRN freq_factors twin (DeepSeek V2+ `rope.scaling.type == "yarn"`): the internal q_pe rope
 // angle is DIVIDED by the per-pair divisor `ff[pair]` (`qk_rope_dim/2` floats, buffer 5) — the
-// Vulkan `mla_ff` build's analogue; `exec.rs` picks this kernel when `Op::Mla.freq_factors` is set.
+// Vulkan `mla_ff` build's analogue; `exec/attention_mla.rs` picks this kernel when
+// `Op::Mla.freq_factors` is set.
 kernel void mla_f16kv_ff(device const float* q       [[buffer(0)]],
                          device const half*  k_cache [[buffer(1)]],
                          device const float* wk_b    [[buffer(2)]],
@@ -1083,7 +1234,7 @@ kernel void topk_mask_f32(device const uint*  idx [[buffer(0)]],
 // order; the Metal f16 cache is `device half*` (one half per element), so there is no
 // u32-packed-pair unpacking — index it directly.
 //
-//   score[t, j] = Sum_h (w[t, h] * scale) * relu( q[t, h] . k[j] )     for j <= pos + t
+//   score[t, j] = Sum_h (w[t, h] * scale) * relu( q[t, h] . k[j] )     for j < (pos + t + 1) / block_ratio
 //   dst[t, :]   = the top_k key positions by (score DESC, index ASC)
 //
 // The ReLU is INSIDE the head-weighted sum and `scale` multiplies the WEIGHT, never the score —
@@ -1102,6 +1253,7 @@ struct LidxParams {
     uint top_k;
     float scale;           // 1/sqrt(head_dim * n_head) — applied to the WEIGHT
     uint pos;              // absolute position of the first query row
+    uint block_ratio;      // positions per key: 1 for V3.2's per-token keys, V4's LID block size
 };
 
 constant constexpr uint LIDX_NTHREAD = 256u;
@@ -1139,9 +1291,9 @@ kernel void lightning_indexer_f16kv(device const float* q       [[buffer(0)]],
     // loop by it and never read a `sval`/`sidx` slot no thread wrote.
     uint ntg = min(ntgr, LIDX_NTHREAD);
 
-    // Causal bound: a key at an absolute position past the query's is not eligible, and only
-    // `kv_len` positions are cached.
-    uint hi = min(p.pos + row + 1u, p.kv_len);
+    // Causal bound: a key whose block the query has not completed is not eligible (with one
+    // position per key, any key past the query's own position), and only `kv_len` keys are cached.
+    uint hi = min((p.pos + row + 1u) / p.block_ratio, p.kv_len);
     uint sbase = row * p.kv_len;
 
     // -- Phase 1: score every key --

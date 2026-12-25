@@ -47,15 +47,12 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      # Pinned: `deny.toml`'s gates were written and verified against this
-      # version, and cargo-deny changes what its checks mean between minors.
-      # A prebuilt binary rather than `cargo install` — nothing here needs to
-      # compile it, and it is the difference between seconds and minutes.
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny@0.19.7
-      - run: cargo deny --all-features check
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Runs the cargo-deny version the pinned action commit below defaults to,
+      # not a version pinned here, so it changes when that commit is bumped. The
+      # action installs a prebuilt binary and runs
+      # `cargo deny --all-features check`.
+      - uses: kryptic-sh/actions/cargo-deny@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
 
   # Miri: the undefined-behaviour interpreter, over the one part of this tree it
   # can actually reach.
@@ -63,7 +60,7 @@ jobs:
   # ## Why only `pool::` and `hostpager::`
   #
   # `infr-cpu` holds most of the workspace's unsafe, but the bulk of it is x86
-  # SIMD in `kernels.rs`, which miri cannot execute. The FFI crates are outside
+  # SIMD in `kernels/`, which miri cannot execute. The FFI crates are outside
   # its reach entirely and always will be: `infr-vulkan` dlopens `libvulkan`,
   # `infr-metal` talks to the Apple GPU, `infr-gguf` maps a file, `infr-hub`
   # takes an `flock`.
@@ -72,9 +69,9 @@ jobs:
   # `&mut [u8]` into one allocation from raw pointers, on several threads at
   # once, and its soundness rests on a locking argument no test can observe
   # directly — a reader of an evicted slot returns plausible bytes. The whole
-  # module's tests run under miri in seconds (the crate-wide probe recorded in
-  # backlog B31a, which did not finish in 10 minutes, was every test in
-  # `infr-core`, not this filter).
+  # module's tests run under miri in seconds (the crate-wide probe recorded
+  # below, which did not finish in 10 minutes, was every test in `infr-core`,
+  # not this filter).
   #
   # What is left is the part miri is uniquely good at and nothing else in the
   # tree checks: `SpinPool`'s raw base pointer crossed between threads, its
@@ -110,28 +107,24 @@ jobs:
     # quietly burning a six-hour runner.
     timeout-minutes: 45
     env:
-      MIRIFLAGS:
-        -Zmiri-disable-isolation -Zmiri-tree-borrows -Zmiri-ignore-leaks
+      # The miri action has no `rustflags` input and its setup step exports no
+      # `RUSTFLAGS` of its own, so the job sets it.
+      RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # No glslc step, unlike every job in ci.yml: `infr-cpu`'s graph does not
       # include `infr-vulkan`, so nothing here compiles a shader.
       #
-      # No `RUSTUP_TOOLCHAIN: nightly` either, which hjkl and crcbl both set on
-      # their miri jobs — they carry a `rust-toolchain.toml` that claims authority
-      # over rustup and would otherwise refuse the channel. This repo has no such
-      # file. Add the override here if one ever lands.
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      # The action installs nightly with `miri`, builds miri's sysroot and runs
+      # each line of `tests` as `cargo +nightly miri test <line>`; `+nightly`
+      # outranks the repo's `rust-toolchain.toml`, which names `stable`.
+      # `cache-key` keeps this job's rust-cache entry apart from ci.yml's stable
+      # ones. The action builds miri's sysroot with `CARGO_BUILD_WARNINGS=warn`
+      # and runs the tests under its default, `deny`.
+      - uses: kryptic-sh/actions/miri@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
-          toolchain: nightly
-          components: miri
-          cache: false
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # Its own cache: a miri sysroot build shares nothing with the stable
-          # artifacts ci.yml caches.
-          shared-key: miri
-      - run: cargo miri setup
-      # Quoted: a plain YAML scalar ending in `:` parses as a mapping key.
-      - run: 'cargo miri test -p infr-cpu pool::'
-      - run: 'cargo miri test -p infr-core hostpager::'
+          miriflags: -Zmiri-disable-isolation -Zmiri-tree-borrows -Zmiri-ignore-leaks
+          cache-key: miri
+          tests: |
+            -p infr-cpu pool::
+            -p infr-core hostpager::

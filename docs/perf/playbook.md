@@ -1,4 +1,4 @@
-# perf.md — the performance optimization playbook
+# The performance optimization playbook
 
 How to make infr faster, written for an agent (or human) picking up the perf
 campaign. The reference target is llama.cpp on the same GPU: every number we
@@ -25,9 +25,9 @@ Why it is non-negotiable:
   "regression" measured next to other device work is an artifact, not a finding.
 - **The GPU can wedge.** On UMA/integrated parts two big models running at once
   exhaust GTT and wedge the device; a job killed mid-submit leaves an unkillable
-  D-state task holding the GPU until reboot (see `docs/igpu.md`). Serial,
-  patient device use is also a stability requirement, not only a measurement
-  one.
+  D-state task holding the GPU until reboot (see `docs/backends/igpu.md`).
+  Serial, patient device use is also a stability requirement, not only a
+  measurement one.
 
 The rules that follow from it:
 
@@ -38,12 +38,13 @@ The rules that follow from it:
 2. **Perf/bench slices are strictly serial — never two at once.** Including the
    A and B of an A/B variant comparison. (This is the loop's "do not do two
    slices at once", made explicit.)
-3. **Coding/edit agents may parallelize (max 2); device work may not.** You may
-   fan out subagents that only read or edit source. But the moment a task
-   compiles, tests, benches, profiles, or runs a model it must be the ONLY one
-   doing so. Delegated **perf agents run ONE at a time**; delegated coding
-   agents **at most two**, and neither may bench/run a model concurrently with
-   the other.
+3. **At most one write-capable sub-agent and one read-only sub-agent per repo at
+   a time; device work is strictly serial.** Writers share the working tree and
+   race if two run concurrently, so never run two coding/edit agents at once. A
+   read-only sub-agent (research or review) may run alongside one writer,
+   provided neither races on a device: the moment a task compiles, tests,
+   benches, profiles, or runs a model it must be the ONLY one doing so.
+   Delegated **perf/GPU work runs strictly ONE at a time**.
 4. **Never background a device job.** No background `cargo test` / `cargo bench`
    / `infr run` — run it in the foreground with a generous `timeout` so it
    cannot outlive its turn or overlap the next task. (Backgrounding non-device
@@ -51,17 +52,18 @@ The rules that follow from it:
 5. **Never `timeout`/SIGTERM a GPU job mid-submit.** On some devices (integrated
    AMD especially) a kill during a submit leaves an unkillable D-state task in
    `dma_fence_wait` holding the GPU, dropped from enumeration until reboot
-   (`docs/igpu.md`). Give device runs a generous `timeout` and never wrap them
-   in a tool call that can time out first.
+   (`docs/backends/igpu.md`). Give device runs a generous `timeout` and never
+   wrap them in a tool call that can time out first.
 6. **Cool down between manual bench runs.** 60s+ between back-to-back
    `infr bench` A/B runs so the GPU returns to idle temperature — a hot GPU
    depresses the next run 2-8%, enough to reverse a winning variant.
    (`infr compare --sweep` serializes internally, but a multi-model sweep still
    heats the chip; re-probe a flagged row SOLO on an idle device before calling
    a regression — see "Archiving sweeps".)
-7. **Validate correctness first, then bench** — parity + goldens before any
-   timing (also step 5 of the loop). A correctness run is device work too:
-   serialize it like everything else.
+7. **Validate correctness first, then bench** — tolerance / bit-identity checks
+   (and CPU exact-token goldens for CPU changes) before any timing (also step 5
+   of the loop). A correctness run is device work too: serialize it like
+   everything else.
 
 ## The loop
 
@@ -82,7 +84,8 @@ slices at once.
    times.
 4. **Fix one lever** — the smallest change that addresses the measured
    bottleneck.
-5. **Validate correctness FIRST** — parity suites + goldens (below). Only then
+5. **Validate correctness FIRST** — tolerance / bit-identity checks and parity
+   suites (plus CPU exact-token goldens for CPU changes; see below). Only then
    benchmark.
 6. **Benchmark serially** — one GPU job at a time, the changed config _and_ the
    configs that share the touched code path (a gate change for one model can
@@ -116,8 +119,8 @@ single directory to keep the repeated sweep list short.
 
 ## Benchmarking & comparing
 
-The README "Benchmarking & profiling" section has the full command reference.
-The short version:
+[`benchmarking.md`](benchmarking.md) has the full command reference. The short
+version:
 
 ```bash
 # infr and llama-bench take the same -p/-n/-d/-r flags:
@@ -127,6 +130,9 @@ llama-bench -m model.gguf -p 512 -n 0 -fa 1 -r 3
 
 # The whole matrix, ranked worst-gap-first:
 infr compare --sweep <models...> --sweep-depth 4096
+
+# The standard set (docs/plan/40-benchmark-standard.md), ABBA, as a markdown table:
+infr compare --standard <models...>
 ```
 
 Rules that exist because we got burned:
@@ -153,7 +159,7 @@ Rules that exist because we got burned:
 - **DiffusionGemma sweeps differently.** `arch=diffusion-gemma` has no upstream
   `llama-bench` support, so its sweep row comes from the reference fork's
   `llama-diffusion-cli` instead (see the README's Compare section and
-  `docs/diffusion-gemma.md`) and prints `dg-step`/`dg-e2e` instead of
+  `docs/models/diffusion-gemma.md`) and prints `dg-step`/`dg-e2e` instead of
   pp512/tg128/tg64@d/mtp128. Only `dg-step` (in-step-parallel throughput) feeds
   the ranked "BIGGEST GAPS" summary — `dg-e2e` is informational because the two
   implementations' entropy-bound samplers run different step counts for the same
@@ -161,7 +167,7 @@ Rules that exist because we got burned:
 
 ## Archiving sweeps
 
-`scripts/perf-sweep.sh <models...>` (with `INFR_METAL=1` on macOS) runs the
+`scripts/perf-sweep.sh <models...>` (with `--metal` first on macOS) runs the
 sweep and archives the matrix under `target/perf/<utc>-<sha>.txt` — keep the
 model list fixed so every commit's ratios are a diff away, and paste the matrix
 into the PR when a slice lands.
@@ -181,6 +187,17 @@ Vulkan, Metal and the CPU backend alike:
 INFR_PROF_OPS=1    infr bench "$M" -p 512 -n 0 -r 1  # per-op device time, any --dev
 INFR_PROF_STAGES=1 infr bench ...                    # host-side stage timing
 ```
+
+Decode on Vulkan replays a recording that carries no timestamps, so profile it
+with `INFR_SEAM_REPLAY=0`:
+
+```bash
+INFR_PROF_OPS=1 INFR_SEAM_REPLAY=0 infr bench "$M" -p 0 -n 64 -r 1
+```
+
+An empty exit report means no dispatch was timed, not that profiling broke. A
+run that replayed decode logs one line saying so when the first replay runs, and
+the exit report says how many replayed forwards it is missing.
 
 Every `prof.*` knob is settable three ways — `INFR_PROF_*` in the environment,
 `--set prof.<name>=<value>` on any command, or a `[prof]` section in
@@ -215,7 +232,7 @@ Every backend prints the same table, tagged with its name, sorted by total time:
 
 and every backend also folds its rows into ONE process-exit aggregate over the
 whole run (`== per-op device report: …`), which is the same report the
-`INFR_PROFILE=1` host function table prints into and the same one
+`--features profile` host function table prints into and the same one
 `INFR_PROF_OUT` writes as JSON. So the host section tells you _that_ the GPU
 path waits in `replay_n`; the device section tells you which ops it waited on —
 on any backend, now, rather than only on Vulkan.
@@ -257,45 +274,51 @@ accident.
   the percentages and per-op relative times; the absolute µs totals can
   overflow.** Decode's record-once replay tape cannot carry per-replay
   timestamps (queries are baked at record time), so the replayed decode path
-  reports nothing — set `INFR_SEAM_NO_REPLAY=1` to force the re-recorded path
-  when profiling decode.
+  reports nothing: set `INFR_SEAM_REPLAY=0` to force the re-recorded path when
+  profiling decode. A run that replays says so: one log line at the first
+  replay, and a line in the exit report counting the replayed forwards it is
+  missing (`== per-op device report: empty. …` when nothing else was timed).
 - **Metal** needs a second knob for DEVICE time, because batching means it is
   never free there: `--set prof.metal_device_time=counters` samples
   stage-boundary timestamps — **the only honest per-op device mode** — and
   disables the replay tape for the run. `=flush` flushes after each op instead,
   which costs the batching and, because the tape re-executes decode tokens
-  without walking ops, silently attributes a sample of one token. Left `off`
-  (the default), `INFR_PROF_OPS` still gives you host encode time. Sweep with
-  `--dev MTL0` (llama-bench rejects `Vulkan0` on a Metal box).
+  without walking ops, attributes a sample of one token (the run logs a replay
+  notice, written blind, not yet checked on a Mac). Left `off` (the default),
+  `INFR_PROF_OPS` still gives you host encode time. Sweep with `--dev MTL0`
+  (llama-bench rejects `Vulkan0` on a Metal box).
 - **CPU** measures host wall per op, which for a host backend _is_ execution
   time, so its rows are `Unit::Device` and compare directly against a GPU's.
 
 - `infr bench` excludes its untimed warmup + depth-warm turns from the profile
-  on **every** backend (they run suppressed and the exit aggregate is reset
-  after warmup), so the report covers exactly the timed reps. A profile whose
-  `Linear` rows include an `m=1` or `m=8` shape you did not ask for is warmup
-  leaking in.
+  on **every** backend (they run suppressed; on Vulkan the exit aggregate is
+  also reset after the discarded warm rep), so the report covers only timed
+  reps. One invocation times one test: the `--pg` turn when set, else decode
+  when `-n` is above 0 (`-p` is then ignored), else prefill of `-p` tokens. A
+  profile whose `Linear` rows include an `m=1` or `m=8` shape you did not ask
+  for is warmup leaking in.
 - Sum GEMM-ish labels vs elementwise labels vs attention. Then look at **op
   counts**: 50k dispatches per chunk is a finding in itself, regardless of what
   any one op costs.
 - Micro-probes: `crates/infr-vulkan/tests/` (`gemm_bench`, `decode_gemv_bw`,
-  `small_m_bench`, `bandwidth_probe`), `crates/infr-metal/tests/` (`gemv_bw`,
-  `dispatch_overhead`, `moe_bw`). Chained-dispatch numbers there are thermally
-  unstable across back-to-back runs; trust e2e benches for accept / revert
-  calls.
+  `small_m_bench`, `bandwidth_probe`; a new one times its reps through
+  `infr_vulkan::bench::run`, see `benchmarking.md`, "GPU micro-benches"),
+  `crates/infr-metal/tests/` (`gemv_bw`, `dispatch_overhead`, `moe_bw`).
+  Chained-dispatch numbers there are thermally unstable across back-to-back
+  runs; trust e2e benches for accept / revert calls.
 - For a suspect GEMM shape, add it to the per-shape micro-bench
   (`crates/infr-vulkan/tests/gemm_bench.rs`) and print µs + TFLOPS. Compare
   against the kernel's known ceiling — a shape far below ceiling is a shape
   problem (grid/occupancy), the ceiling itself being too low is a kernel
   micro-arch problem.
 
-### Build-time auto-instrumentation (`INFR_PROFILE=1`)
+### Build-time auto-instrumentation (`--features profile`)
 
 Whole-workspace CPU-side function timing with **zero code in default builds**
 and **zero manual timer edits**:
 
 ```bash
-INFR_PROFILE=1 cargo build --release -p infr-cli   # instrumented binary
+cargo build --release -p infr-cli --features profile   # instrumented binary
 ./target/release/infr bench "$M" -p 0 -n 128 -r 3  # report prints at exit
 INFR_PROF_OUT=prof.json ./target/release/infr ... # + full table as JSON
 ```
@@ -303,9 +326,9 @@ INFR_PROF_OUT=prof.json ./target/release/infr ... # + full table as JSON
 At process exit the run prints a merged, self-time-sorted table:
 
 ```
-== INFR_PROFILE report: 200 sites, 1 threads, wall 1.96s (...), accounted self 1.92s ==
+== profile report: 200 sites, 1 threads, wall 1.96s (...), accounted self 1.92s ==
         self   self%        total        calls  avg(self)  function
-     624.2ms  31.91%      624.2ms           49     12.7ms  infr_vulkan::recorder::RecordedCmd::replay_n
+     624.2ms  31.91%      624.2ms           49     12.7ms  infr_vulkan::recorder::recorded::RecordedCmd::replay_n
      581.0ms  29.70%      670.0ms            1    581.0ms  infr_gguf::dequant::dequant_unified
        7.7ms   0.39%      728.3ms            4      1.9ms  infr_llama::seam::runner::generate_dense_backend
 ```
@@ -315,26 +338,28 @@ recursion counts inclusive time once at the outermost frame). Accumulation is
 thread-local (no shared state on the hot path); per-thread tables merge at
 report time, so rayon/spin-pool threads are covered.
 
-**How it works.** Each hot crate's `build.rs` turns `INFR_PROFILE=1` into
-`cfg(infr_profile)`; every top-level `fn` and `impl` block in infr-core,
-infr-cpu, infr-vulkan, infr-gguf and infr-llama carries
-`#[cfg_attr(infr_profile, infr_prof::instrument)]`. Without the env the
-attribute is compiled away entirely — the default binary contains no profiling
-code, no runtime branch, nothing. With it, the `infr-prof` proc macro rewrites
-every function in the item to open an RAII span (`infr-prof-rt`) that survives
-`?`, `return` and panics.
+**How it works.** Each hot crate has a `profile` cargo feature (it enables the
+crate's optional `infr-prof` dependency and the `profile` feature of the
+workspace crates it builds on; `infr-cli`'s turns them all on); every top-level
+`fn` and `impl` block in infr-core, infr-cpu, infr-vulkan, infr-gguf and
+infr-llama carries `#[cfg_attr(feature = "profile", infr_prof::instrument)]`.
+Without the feature the attribute is compiled away entirely — the default binary
+contains no profiling code, no runtime branch, nothing. With it, the `infr-prof`
+proc macro rewrites every function in the item to open an RAII span
+(`infr-prof-rt`) that survives `?`, `return` and panics.
 
 **Coverage rules — what a new function needs:**
 
 - new method in an already-annotated `impl` block: **nothing**, covered
   automatically.
 - new top-level `fn` or new `impl` block: one line —
-  `#[cfg_attr(infr_profile, infr_prof::instrument)]`.
+  `#[cfg_attr(feature = "profile", infr_prof::instrument)]`.
 - `#[inline]` / `#[inline(always)]` fns are **auto-skipped**: declaring a fn
   inline already asserts it is smaller than the ~50ns probe pair. Non-inline
-  sub-100ns leaves opt out with `#[cfg_attr(infr_profile, infr_prof::skip)]`
-  (see `infr_gguf::dequant::k4` — at 1.7e9 calls/run, probing such leaves made
-  CPU decode 12x slower and drowned the report).
+  sub-100ns leaves opt out with
+  `#[cfg_attr(feature = "profile", infr_prof::skip)]` (see
+  `infr_gguf::dequant::k4` — at 1.7e9 calls/run, probing such leaves made CPU
+  decode 12x slower and drowned the report).
 - `const fn`, `async fn`, `#[naked]`, `#[test]` fns and closures are skipped
   automatically; generics share one site across instantiations; trait impls
   report as `<Ty as Trait>::fn`.
@@ -357,19 +382,19 @@ the "no source markers at all" niche. (A proc-macro attribute on non-inline
 
 **Deprecation rule:** do not add new one-off `Instant::now()` accumulators or
 config-gated eprintln timers (`prof.prof_dec` / `INFR_PROF_STAGES`-style) —
-build with `INFR_PROFILE=1` instead. The existing `prof.*` knobs stay until this
-system has proven itself in a few campaigns, then get removed. (`INFR_PROFILE`
-itself is a BUILD-time input read by `build.rs`, which is why it is one of the
-few `INFR_*` keys that is deliberately not a `Config` field.) Device-side timing
-is the same idea at each backend's dispatch chokepoint: `INFR_PROF_OPS` per-op
+build with `--features profile` instead. The existing `prof.*` knobs stay until
+this system has proven itself in a few campaigns, then get removed. (The feature
+is a BUILD-time choice, so it is not a `Config` field.) Device-side timing is
+the same idea at each backend's dispatch chokepoint: `INFR_PROF_OPS` per-op
 timing is auto-labeled (no manual stamp calls — see the Profiling section
 above), but stays **runtime**-gated, not build-gated: the instrumentation costs
 nothing when off, and toggling profiling without a rebuild is worth keeping. The
-two compose: run an `INFR_PROFILE=1` build with `INFR_PROF_OPS=1` and the exit
-report prints the host function table AND the per-op device aggregate in one
-output (`INFR_PROF_OUT` JSON carries both as `"sites"` + `"gpu"`) — the host
-section tells you _that_ the GPU path waits in `replay_n`; the device section
-tells you which ops it spent that time on.
+two compose: run a `--features profile` build with `INFR_PROF_OPS=1` and the
+exit report prints the host function table AND the per-op device aggregate in
+one output (`INFR_PROF_OUT` JSON carries both as `"sites"` + `"gpu"`, beside
+`"untimed_replays"`, the replayed forwards the device section is missing) — the
+host section tells you _that_ the GPU path waits in `replay_n`; the device
+section tells you which ops it spent that time on.
 
 **And do not add another per-op profiler.** A new backend gets the whole thing —
 knob, label grammar, table, exit aggregate, warmup suppression — by calling
@@ -486,19 +511,24 @@ Work the classes in that order: they're roughly sorted by effort-per-percent.
 
 ## Correctness is non-negotiable
 
-Perf work is only real if the output is unchanged.
+Perf work is only real if the output stays within its accuracy bounds.
 
-- **Parity first, bench second.** The CPU backend is the oracle:
-  `cargo test -p infr-llama --release --test cpu_backend` (goldens for every
-  model family) plus the infr-vulkan op-parity suites (`-- --ignored` for the
-  GPU-gated ones).
-- **Never re-bless a golden without proof.** If a hash changes, first capture a
-  real generation (`infr run …`) before and after and verify the text; only then
-  re-bless, and say so in the commit. Prefer designs that are bit-identical by
-  construction: fixed-order reductions instead of atomics, same rounding points,
-  same accumulation order. Almost every slice in this campaign (QKV fusion,
-  split-K, A_GLOBAL, batched MoE) was engineered to be bit-identical — the
-  goldens never moved.
+- **Accuracy first, bench second.** The CPU backend is the oracle:
+  `cargo test -p infr-llama --release --test cpu_backend` (exact-token goldens
+  for bit-identical CPU parity), the `infr-vulkan` op-parity suites
+  (`-- --ignored` for the GPU-gated ones), and the GPU tolerance gate
+  (`docs/testing/gpu-tolerance.md`).
+- **GPU tests use tolerance testing or same-device bit identity, never hash
+  goldens.** Do not add a GPU test that pins a stored hash, digest, or
+  byte-exact golden value, and never add or re-bless a GPU golden file — GPUs
+  and drivers legitimately differ in the last bits. Output that reads well in
+  `infr run` is not evidence: hold GPU changes either to same-device bit
+  identity (comparing old and new kernels on the same device and input) or to
+  the CPU reference within the tolerance harness's rows, without ever widening a
+  bound to fit. Prefer designs that are bit-identical by construction:
+  fixed-order reductions instead of atomics, same rounding points, same
+  accumulation order. CPU exact-token goldens remain for bit-identical CPU
+  parity (`docs/internals/math.md`).
 - **Determinism.** Any parallel reduction you introduce must have a fixed
   summation order. Atomics that affect _values_ (not just placement) are out.
 - **Zero-init discipline.** `Backend::alloc` is calloc-style; `alloc_uninit`
@@ -516,14 +546,17 @@ Perf work is only real if the output is unchanged.
 
 - Full-workspace clippy
   (`cargo clippy --workspace --all-targets --locked -- -D warnings`) and
-  `cargo fmt --all` before every commit — per-crate clippy has missed CI
-  failures.
-- infr-metal is macOS-gated: Linux builds pass silently when you change a shared
-  type (`Op` fields, trait signatures). Patch its sources _and tests_ blind, and
-  let macOS CI verify.
-- Deleting a shader: delete its build.rs entry, its `_spv` accessor, and its
-  recorder method together, then make sure a _clean_ build passes (stale `.spv`
-  files in the target dir can mask a missing entry locally).
+  `cargo fmt --all -- --check` in the full gate before every push — per-crate
+  clippy has missed CI failures (write sub-agents format only the files they
+  touched rather than running `cargo fmt --all` repo-wide).
+- `infr-metal` is macOS-gated: Linux native builds pass silently when you change
+  a shared type (`Op` fields, trait signatures). Patch its sources _and tests_,
+  and cross-clippy the pure-Rust crates (including `infr-metal`) from Linux via
+  `--target aarch64-apple-darwin` (matching `.github/workflows/ci.yml`'s
+  `metal-check` job) before pushing rather than relying solely on macOS CI.
+- Deleting a shader: delete its build/shaders/ entry, its build/accessors.rs
+  line, and its recorder method together, then make sure a _clean_ build passes
+  (stale `.spv` files in the target dir can mask a missing entry locally).
 - New kernel variants via compile-time defines on one `.comp` source beat
   copy-pasted shaders. Recorder binding arrays are hazard-ordered: **inputs
   first, outputs last** — a variant that adds a readonly input must renumber
@@ -557,19 +590,20 @@ ceiling vs llama's ~45-50 on wide shapes (class-6, dense pp tails); and Metal
 parity for everything above (most fast paths are Vulkan-only; Metal states its
 own capabilities, so it degrades gracefully but slowly).
 
-## Coopmat operand tiers (fp8 / int8 / bf16) — a measured dead end vs f16
+## Coopmat operand tiers (fp8 / int8 / bf16) — measured, none clearly beats the default
 
 The Vulkan backend enumerates which cooperative-matrix component types the
 device accepts and reports them in the startup banner
 (`f16cm / bf16cm / f8cm / i8cm`). On RDNA4 (RX 9060 XT / Navi 44, Mesa 26.1.4)
 all four are present; on RDNA3 (7900 XTX) only f16 + int8. It's tempting to
 route quantized-weight GEMMs through the "faster" 8-bit units. **We built and
-measured all of them on real hardware — none beat the f16 coopmat GEMM. Do not
-re-open without a native-low-bit model.**
+measured all of them on real hardware — none clearly beat the default path. Do
+not re-open without a native-low-bit model.** The closest is the int8 tier on
+RDNA4, whose +0.65% (below) is within a clock difference.
 
 - **fp8 (E4M3) coopmat GEMM** — full path built + validated on RDNA4 (per-row
   activation range-scaling into E4M3's ±448, warp-tiled to match
-  `native_gemm_warp`, per-row descale). Gated opt-in `INFR_F8_COOPMAT=1` (+
+  `native_gemm_warp`, per-row descale). Gated opt-in `gemm_f8cm.enabled=true` (+
   `INFR_F8_PREPACK=1` for the Q8_0→E4M3 prepack path), default-off. Result:
   - fp8-with-in-shader-dequant = **0.73×** f16 (pays the SAME Q8_0 dequant f16
     pays, then adds an activation-scale pass + a descale epilogue).
@@ -579,12 +613,18 @@ re-open without a native-low-bit model.**
     fp8 gives **no speedup** — these GEMMs measure ~17.6 TF/s
     (latency/occupancy- bound, well under peak), so a faster MAC can't help, and
     the identical wide- shape time argues fp8 WMMA ≈ f16 rate here anyway.
-- **int8 coopmat GEMM** — also built (`INFR_I8_COOPMAT=1`, default-off):
+- **int8 coopmat GEMM** — also built (`gemm.i8_coopmat_q8`, default-off):
   4.8-5.6× slower raw, amortized to ~0.73× after a store-to-shared per-block
   rescale epilogue, still loses. Coopmat v1 has no in-flight per-element scale,
   so block-quant integer matmul pays a rescale tax f16-dequant doesn't. **The
   principled integer path is dp4a `mmq`** (each thread owns its accumulator →
-  scale-after for free), which is what infr's Q4_K mmq + llama.cpp both use.
+  scale-after for free), which is what infr's Q4_K mmq + llama.cpp both use. The
+  kernels since read their accumulator elements in-fragment, through the layout
+  the init-time probe finds (`caps::I8cmLayout`): RDNA4 lays the fragment out
+  differently from RDNA3 and runs the `_gfx12` builds. Timed on the RX 9060 XT
+  under Mesa RADV 25.3.5 (Qwen3-1.7B Q4_K_M, pp2048 `-r 10`, A B B A A B B A),
+  the tier forced on read +0.65% over the default, which is within the 2–3%
+  higher sclk its runs ended at, so it stays off (`docs/kernel-tuning.md`).
 - **coopmat2 (`VK_NV_cooperative_matrix2`) per-element — tested, doesn't rescue
   int8.** Coopmat2's `coopMatPerElementNV` gives (row,col)-indexed in-fragment
   element access → apply the per-block rank-1 descale with NO store-to-shared
@@ -602,14 +642,14 @@ re-open without a native-low-bit model.**
   experimental/driconf-gated). Run:
   `radv_cooperative_matrix2_nv=true cargo run --release -p infr-vulkan --example coopmat2_test`.
 - **bf16 coopmat GEMM** — `native_gemm_warp.comp` `-DBF16CM` variant
-  (`INFR_BF16_COOPMAT=1`, default-off): the PRODUCTION warptile with
+  (`gemm_bf16cm.enabled=true`, default-off): the PRODUCTION warptile with
   `bfloat16_t` operands instead of `float16_t` (a `CMTYPE` macro; default build
-  byte-identical, verified via .spv md5), reading bf16 weights exactly (no f16
-  clamp). Its value is **precision faithfulness** — preserves bf16's exponent
-  range instead of clamping to f16 (max 65504). **But it is ~12-27% SLOWER than
-  the f16-clamp path, and that gap is the bf16 WMMA itself, not a missing
-  optimization.** Per-op profiling (RDNA4 Qwen3-0.6B-BF16, pp512, SAME shape +
-  SAME non-A_GLOBAL variant): `native_gemm_warp_bf16` (f16) 769.9µs vs
+  byte-identical, verified via .spv md5), reading bf16 weights exactly (never
+  narrowed to f16). Its value is **precision faithfulness** — preserves bf16's
+  exponent range instead of narrowing to f16 (max 65504). **But it is ~12-27%
+  SLOWER than the f16-operand path, and that gap is the bf16 WMMA itself, not a
+  missing optimization.** Per-op profiling (RDNA4 Qwen3-0.6B-BF16, pp512, SAME
+  shape + SAME non-A_GLOBAL variant): `native_gemm_warp_bf16` (f16) 769.9µs vs
   `native_gemm_warp_bf16cm` (bf16) 865.1µs @ 1024×6144 (+12%; +27% on narrow).
   Identical kernel/staging/ tiling — only the coopmat operand type differs →
   **RDNA4's `bfloat16_t` coopMatMulAdd runs slower than `float16_t`'s** (likely
@@ -634,3 +674,212 @@ re-open without a native-low-bit model.**
   config). fp8/int8 coopmat stay as gated-off measurement paths; the win, if a
   low-bit-float model ever needs it, is a native weight format, not an
   operand-type swap on a dequant-bound GEMM.
+
+## Measurements moved from the backlog
+
+Each entry names the design, the shape it was measured on, the raw number, and
+the date and device the source gave.
+
+### Attention at decode depth
+
+Measured 2026-08-02 on Qwen3-30B-A3B Q4_K_M, RX 7900 XTX; driver not stated in
+the source.
+
+- **GQA head-grouping**, one workgroup per (KV-head, chunk) covering all
+  `g = nh/nkv` query heads: 329 µs against 177 µs, 1.87× slower. At matched
+  parallelism 359 µs, with `attn_combine` 24.5 → 146 µs on the 8× larger `pacc`;
+  chunk 256 on the ungrouped kernel took 314 µs.
+- **The LDS-staged K-tile**: 382 µs against the shipped 184 µs at d32768, 2.7×
+  slower. Time is monotone in LDS budget: 34 KB → 687 µs, 17 KB → 494 µs, 9 KB →
+  382 µs.
+- **`INFR_ATTN_HD_SPEC=0`** is a diagnostic, not a bitwise A/B: −4.2% at d4096
+  and −11.7% at d32768. It deletes the specialized arm for the general
+  runtime-`hd4` loop — a different summation order — and on Qwen3.5-9B the
+  output stays coherent and correct while splitting from the shipped text at
+  generated byte 302 of 396, where shipped and `INFR_NO_ATTN_DECODE` are
+  byte-equal. Verified BY KERNEL NAME that both the static and replay gates
+  honour it.
+
+Recorded 2026-08-02, with the timings above: why both designs were declined, and
+what llama.cpp's decode attention does instead.
+
+**Two designs are DECLINED — do not re-try either as written.** Both reached
+agreement with the reference (GQA bit-identically, the k-tile to 9.6e-7), so
+they were correct, just slower:
+
+- **GQA head-grouping**, one workgroup per (KV-head, chunk) covering all
+  `g = nh/nkv` query heads: cuts K/V traffic 8× (537 → 67 MB per layer-token)
+  and measures 1.87× slower (the timings are above). Grouping serializes 8
+  cross-lane reductions into one wave that previously ran on 8 CUs; the re-read
+  it eliminates was nearly free out of Infinity Cache. Not starvation either:
+  the matched-parallelism re-run and the smaller-chunk comparison are above,
+  with `attn_combine` going 24.5 → 146 µs on the 8× larger `pacc`. So neither
+  traffic nor occupancy is the lever. Reverted; the tree is unchanged. **That
+  verdict holds only while a layer's K/V fits the last-level cache** (67 MB a
+  layer there, against 96 MB of Infinity Cache). Past it the repeated loads
+  reach memory: Qwen3-8B (134 MB a layer at d32768) gained 24% from grouping on
+  the same card, with each head's arithmetic kept so the output is
+  bit-identical; it is the tuning parameter `attn_split.decode_gqa_heads`
+  ([`decode-gqa-left`](../backlog/decode-gqa-left.md),
+  `perf/vulkan-long-context.md`).
+- **The LDS-staged K-tile** — the design the recorder's `attn_kv_split_impl`
+  comment names ("per-thread full dots, no cross-lane reductions, which is how
+  llama.cpp wins that cell"). Best of four configs is slower than the shipped
+  kernel; the timings and the LDS-budget ladder are above. Not an implementation
+  miss: the ISA shows **0 cross-lane ops** against `attn_partial_bda`'s 54, so
+  the reduction really is gone — the LDS transpose that buys its removal costs
+  more than the reduction saved, because the K tile has ZERO data reuse (every
+  byte written once, read once) and time is monotone in LDS budget. Survives
+  unwired as `tests/attn_ktile_probe.rs` + `shaders/attn_ktile.comp` because it
+  is the measurement rig for the next attempt.
+
+**What the oracle actually does**, read rather than guessed (`ggml-vulkan.cpp`,
+`get_fa_tuning_params_scalar`, our shape on RDNA3): `path = FA_SCALAR` — coopmat
+is **deliberately avoided at decode** ("scalar is faster than coopmat when
+N==1"), which kills the matrix-core / `gqa_ratio` idea the backlog's
+[`decode-at-depth-workgroup-width`](../backlog/decode-at-depth-workgroup-width.md)
+once proposed; `shmem_staging = 0` on AMD, independently corroborating the
+k-tile negative; `block_rows = 1`, `block_cols = 64`, `workgroup_size = 128`;
+and **`d_split = 8`** — the width of the group that cooperates on one key's dot,
+the one parameter none of the experiments varied.
+
+Measured 2026-08-02 on the RX 7900 XTX under RADV (the source cites
+`RADV_DEBUG=shaderstats`):
+
+**The `d_split` sweep** (`shaders/attn_partial_dsplit.comp`,
+`tests/attn_dsplit_probe.rs`) produced two SEPARABLE findings, and the `w=32`
+control is what separates them:
+
+1. **Specialization is free 6–9% at every depth with no algorithmic change** —
+   `w=32` reproduces the shipped mapping exactly yet beats it, because a
+   decode-only copy allocates **96 VGPRs against 120** with zero spills either
+   way, so more waves fit per SIMD. This is what slices 3a/3b shipped.
+2. **Narrow width wins only where workgroup parallelism is short**, monotone in
+   workgroup COUNT rather than depth: 512 wg → best 2.01×, 1024 wg → 1.46×, 2048
+   wg → every width loses. At depth the kernel is already at ~3.0 TB/s
+   (Infinity-Cache rate) and splitting a wave's contiguous 512-byte K read into
+   `32/w` segments costs more than the shallower reduction saves. So llama.cpp's
+   `d_split = 8` is right for ITS configuration, not universally, and **the
+   original
+   [`decode-at-depth-workgroup-width`](../backlog/decode-at-depth-workgroup-width.md)
+   target (d32768) remains a negative**.
+
+Why the `attn_decode` gains differ by model is in
+[`vulkan-long-context.md`](vulkan-long-context.md), "Why the `attn_decode` gains
+are model-shaped".
+
+### The held-K MLA variant
+
+Entry dated 2026-08-11, re-measured 2026-08-12. DeepSeek-V2-Lite-Chat Q4_K_M on
+the RX 7900 XTX under RADV; holding the fetched K across the barrier at
+`MLA_SG_KB` = 8, against the shipped re-reading form:
+
+| Metric    | Held-K | Change against shipped |
+| --------- | ------ | ---------------------- |
+| pp512     | 857.2  | −18%                   |
+| pp2048    | 955.3  | +12%                   |
+| tg64      | 130.9  | —                      |
+| tg64@2048 | 13.8   | +17%                   |
+
+The shipped form regresses nothing; the trade was not taken.
+
+### The activation-route ladder
+
+See `models/deepseek.md`, "Activation precision: int8 is not a DeepSeek defect".
+Entry dated 2026-08-11, closed 2026-08-12. DeepSeek-V2-Lite-Chat Q4_K_M on
+Vulkan under RADV (driver version not stated in the source), whole-vocab
+CPU-vs-Vulkan logits cosine on llama.cpp's 56-token sky-scattering ids:
+
+| activation route                                                                                     | cos(cpu, vk) | pp512     | tg64  |
+| ---------------------------------------------------------------------------------------------------- | -----------: | --------- | ----- |
+| int8 `quant_q8` + dp4a mmq (shipping default)                                                        |       0.9385 | 977.6 t/s | 111.5 |
+| f16 (`INFR_NO_MMQ=1` → coopmat GEMM, f16 A staging; since removed, today `INFR_TUNE=gemm.mmq=false`) |       0.9503 | 968.0 t/s | 111.6 |
+| f32 (`INFR_NO_COOPMAT=1 INFR_NO_MMQ_FALLBACK=1 INFR_MOE_SMALL_M=64`)                                 |       0.9625 | 708.6 t/s | 111.2 |
+
+f16 costs 1.0% of pp512 and f32 costs 27.5%; all three still degenerated end to
+end.
+
+### The dp4a K-quant GEMM tile sweep
+
+Entry dated 2026-11-15. RDNA2 iGPU, AMD Windows driver; Qwen3-1.7B pp512, one
+rep each, before the attention change; per-call gate/up and Q6_K `ffn_down`:
+
+| Tile                         | t/s   | gate/up, down (ms) |
+| ---------------------------- | ----- | ------------------ |
+| 64 tokens × 128 rows, 8×8    | 183.1 | 8.0 / 4.9          |
+| 128 × 64, 8×8 (shipped)      | 187.4 | 8.0 / 4.1          |
+| 128 × 128, 8×8, 256 threads  | 184.7 | —                  |
+| 128 × 128, 16×8              | 94.9  | 17.7 / —           |
+| 128 × 64, 8×4, 256 threads   | 155.6 | —                  |
+| 128 × 64, 16×4               | 183.2 | —                  |
+| 64 × 64, four k blocks       | 104.3 | —                  |
+| 128 × 64, one k block        | 173.2 | —                  |
+| required subgroup size of 32 | 187.6 | —                  |
+
+A required subgroup size of 32 measured identical to the shipped tile: the
+driver already picks wave32.
+
+### LFM3 on Vulkan: levers considered
+
+Entry dated 2026-11-14 (profiled 2026-11-15). LFM3-1.7B Q4_K_M; Vulkan0 is the
+RX 7900 XTX, the integrated GPU the RDNA2 iGPU.
+
+- **Plain `dotPacked4x8EXT` plus an add instead of the saturating accumulate**
+  (`dotPacked4x8AccSatEXT`) in the `native_gemm_mmq_*` kernels. Declined on
+  2026-11-15: the gate/up call went from 13.6 to 14.5 ms on the integrated GPU,
+  where the saturating form maps to the native instruction on the AMD Windows
+  driver. Reversed by `07732677` on 2026-12-05, which moved every dp4a shader to
+  the non-saturating form with bit-identical output, measured on the MX550 only
+  (Qwen3-0.6B pp16/pp32/pp64 +19.2% / +36.7% / +38.9%). Re-measured on the
+  Raphael iGPU under RADV (`Vulkan1`, Mesa 26.3.2, Qwen3-1.7B Q4_K_M,
+  2026-12-20, main `1d5d396a` against the same tree with the saturating form
+  restored, A B B A, `-r 3`, under `gatr perf`; 1-minute load 5.6 at the start,
+  decaying from the builds, 1.2 at the end): pp512 242.37 plain against 242.65
+  saturating t/s, pp64 224.32 against 228.36 (saturating 1.8% faster), tg128
+  34.08 against 34.06; the dp4a GEMM kernels' device time differs by 0.5% or
+  less. The Windows driver was not re-measured.
+- **A larger ubatch on the integrated GPU** (pp512 is compute-bound there):
+  126.5 t/s at 256 and 126.6 at 512 against 126.2 at the default 128, measured
+  before the 2026-11-15 `native_gemm_dp4a_kq` and `attn_nc_fa` changes.
+- **Fused QKV for LFM3 on Vulkan.** `fuse_qkv_decision` refuses it because the
+  short-convolution layers have no `attn_q` and because 5 of the 11 attention
+  layers carry a Q6_K `attn_v`. On Vulkan0 the separate q, k and v GEMMs cost
+  152.8, 47.5 and 47.5-50.5 us plus their split-K reduces; fusing can save at
+  most part of the k and v share, and a per-layer rule would fuse 6 layers. Not
+  built or measured.
+- **`Op::ShortConv` on Vulkan** recomputes `B ⊙ X` per tap and runs as two
+  dispatches, and is already ahead of llama.cpp: `shortconv_par` 19.7 us and
+  `shortconv_shift` 1.9 us per layer on Vulkan0 against `SSM_CONV` 20.483 us
+  plus a `CONCAT` and two `MUL`s; 278.9 us against `SSM_CONV` 1023.68 us on the
+  integrated GPU. No change.
+
+### The per-read file check (2026-11-25)
+
+Linux, warm page cache (each read is a memcpy, so the check's share is at its
+largest), Qwen3-0.6B-Q4_K_M cut into equal blocks, 40 passes with the check on
+and off interleaved in one process, three runs at load average 1.2–1.6:
+
+- `FileStamp::of` alone: 96 ns.
+- 64 KiB blocks: +4.6% to +4.9% (about 100 ns on 2.1–2.2 µs).
+- 256 KiB blocks: +0.65% to +1.24% (about 60–110 ns on 8.6–8.7 µs).
+- 1 MiB blocks: +0.02% to +0.50%.
+
+### Reverted `Q2_0`/`PQ2_0` decode and small-m prefill experiments (2026-12-18)
+
+Measured on `5d113811` under `gatr perf` (ABBA, `-r 3`, `Ternary-Bonsai-1.7B`
+`Q2_0_g64`) on NVIDIA MX550 (`Vulkan1`) and Intel Xe1 (`Vulkan0`, Mesa ANV
+26.3.1-arch1.3) and reverted:
+
+- **`native_mmv_q2_warp.comp` conditional BDA load (`(!odd && sub_off != 0u)`)
+  and `-DNO_SHARED`:** flat on MX550 (`tg128` `127.80 -> 127.30` `-0.4%`,
+  `tg64@2k` `95.82 -> 96.09` `+0.3%`, `tg256@2k` `93.71 -> 93.81` `+0.1%`) and
+  regressed Intel Xe1 (`tg128` `39.51 -> 38.53` `-2.5%`, `tg64@4k`
+  `21.64 -> 21.27` `-1.7%`).
+- **`mmv_mrow.q2_warp_max_m` (routing ordinary `m = 2..16` `Q2_0`/`PQ2_0`
+  prefills to `native_mmv_q2_warp_mrow`):** lost on every MX550 cell (`pp2@d0`
+  `242.36 -> 198.34` `-18.2%`, `pp4@d0` `334.25 -> 262.23` `-21.5%`, `pp8@d0`
+  `370.11 -> 283.00` `-23.5%`, `pp16@d0` `314.08 -> 298.49` `-5.0%`,
+  `pp4/8/16@d2048` `-16.1% / -16.2% / -3.8%`) and on Xe1 for `m >= 4` (`pp4@d0`
+  `66.03 -> 65.62` `-0.6%`, `pp8@d0` `100.09 -> 94.08` `-6.0%`, `pp16@d0`
+  `181.42 -> 100.31` `-44.7%`, `pp4@d4096` `43.01 -> 42.50` `-1.2%`, `pp8@d8192`
+  `43.82 -> 42.84` `-2.2%`; only `pp2@d0` `54.14 -> 55.38` `+2.3%`).

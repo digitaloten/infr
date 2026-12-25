@@ -1,5 +1,5 @@
 #version 460
-// RoPE over x laid out [t, n_heads, hd]. One thread per (t, head).
+// RoPE over x laid out [t, n_heads, hd]. One 64-lane workgroup per (t, head).
 // Variants: -DOUT_F16 writes f16 (the llama q/KV-cache write: `out_base` shifts the output row —
 // 0 for the Q scratch, `pos` for the fused K cache write); -DUSE_PARAMS additionally reads the
 // per-token pos from the params SSBO so the record-once decode can replay (`pc.pos_offset` is
@@ -12,6 +12,8 @@
 // this kernel with `sin_sign = -1` (see `Op::Rope::backward`); deepseek4 de-ropes its attention
 // OUTPUT before the grouped output projection. Same static-f32-only rule as NEOX (`rope_back`,
 // `rope_ff_back`).
+// -DFREQ_FACTORS composes with every build here: the f16-out and record-once forms carry the
+// llama3 long-context factors (`rope_freqs.weight`) on the llama/llama4 q/k write.
 #ifdef OUT_F16
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -19,6 +21,7 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PC {
+    // `theta` is unused here: the frequencies come from the bound `rf` table.
     uint t; uint nheads; uint hd; uint rope_dim; float theta; uint pos_offset; uint out_base;
 #ifdef KV_BDA
     // -DKV_BDA (#74 slice 3, OUT_F16 only): write the f16 K cache by device address (kv_addr.glsl
@@ -28,30 +31,50 @@ layout(push_constant) uniform PC {
 #endif
 } pc;
 layout(binding = 0) readonly buffer XB { float x[]; };
-#ifdef FREQ_FACTORS
-// YaRN per-pair frequency divisors (`rope_dim/2` floats): the rotation angle is DIVIDED by
-// ff[pair] (deepseek2 k_pe — see `rope_ff` build in build.rs). Binds at 1; y shifts to 2 —
-// the hazard tracker treats the TRAILING binding as the write, and the recorder binds
-// [x, ff, y], so the output must come last for the store→read barrier. (FREQ_FACTORS is only
-// built WITHOUT OUT_F16/USE_PARAMS — the adapter rejects ff on the f16/dyn paths.)
-layout(binding = 1) readonly buffer FB { float ff[]; };
-#endif
+// The per-pair frequencies (`rope_dim/2` floats): the CPU reference's `rope_freqs` table for this
+// op's theta and rope_dim, built on the host (`VulkanBackend::rope_freq_table`), so the angle
+// `pos * rf[pair]` is the CPU's. Then the optional per-pair frequency divisors (`rope_dim/2`
+// floats): the rotation angle is DIVIDED by ff[pair] (deepseek2's YaRN k_pe ramp, the llama3
+// `rope_freqs.weight`). Both bind right after the inputs (x, then params under USE_PARAMS) and
+// shift y later — the hazard tracker treats the TRAILING binding as the write, and the recorder
+// binds [x, (params,) rf, (ff,) y], so the output must come last for the store→read barrier.
+// Under KV_BDA y is never declared, but the recorder still binds the cache inert in that last
+// slot.
 #ifdef USE_PARAMS
 layout(binding = 1) readonly buffer PB { uint p_pos; uint p_kvlen; };
+layout(binding = 2) readonly buffer RF { float rf[]; };
+#ifdef FREQ_FACTORS
+layout(binding = 3) readonly buffer FB { float ff[]; };
 #ifndef KV_BDA
+layout(binding = 4) buffer YB { float16_t y[]; };
+#endif
+#else
+#ifndef KV_BDA
+layout(binding = 3) buffer YB { float16_t y[]; };
+#endif
+#endif
+#else
+layout(binding = 1) readonly buffer RF { float rf[]; };
+#ifdef FREQ_FACTORS
+layout(binding = 2) readonly buffer FB { float ff[]; };
+#endif
+#ifdef OUT_F16
+#ifndef KV_BDA
+#ifdef FREQ_FACTORS
+layout(binding = 3) buffer YB { float16_t y[]; };
+#else
 layout(binding = 2) buffer YB { float16_t y[]; };
 #endif
-#elif defined(OUT_F16)
-#ifndef KV_BDA
-layout(binding = 1) buffer YB { float16_t y[]; };
 #endif
 #else
 #ifdef FREQ_FACTORS
-layout(binding = 2) buffer YB { float y[]; };
+layout(binding = 3) buffer YB { float y[]; };
 #else
-layout(binding = 1) buffer YB { float y[]; };
+layout(binding = 2) buffer YB { float y[]; };
 #endif
 #endif
+#endif
+#include "rope_angle.glsl"
 #if defined(OUT_F16) && defined(KV_BDA)
 #include "kv_addr.glsl"
 #define KVWH(idx, val) kv_store_half(k_addr, (idx), (val))
@@ -63,7 +86,10 @@ void main() {
 #if defined(OUT_F16) && defined(KV_BDA)
     k_addr = kv_base(pc.d_lo, pc.d_hi);
 #endif
-    uint idx = gl_GlobalInvocationID.x;
+    uint t = gl_LocalInvocationID.x;
+    // Flat workgroup index across `Recorder::dispatch_wide`'s 2-D split of a grid wider than
+    // `maxComputeWorkGroupCount[0]`; equal to `gl_WorkGroupID.x` when unsplit.
+    uint idx = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     if (idx >= pc.t * pc.nheads) { return; }
 #ifdef USE_PARAMS
     uint pos = p_pos + idx / pc.nheads;
@@ -78,23 +104,23 @@ void main() {
     // [0, rope_dim), so copying it here too just doubled the store traffic (into the KV cache
     // under KV_BDA). Final bytes are identical (as in qk_norm_rope.comp's partial-RoPE tail).
 #ifdef OUT_F16
-    for (uint i = pc.rope_dim; i < pc.hd; i++) { KVWH(obase + i, x[base + i]); }
+    for (uint i = pc.rope_dim + t; i < pc.hd; i += 64u) { KVWH(obase + i, x[base + i]); }
 #else
-    for (uint i = pc.rope_dim; i < pc.hd; i++) { y[obase + i] = x[base + i]; }
+    for (uint i = pc.rope_dim + t; i < pc.hd; i += 64u) { y[obase + i] = x[base + i]; }
 #endif
     uint hf = pc.rope_dim / 2u;
-    for (uint i = 0u; i < hf; i++) {
-        float freq = pow(pc.theta, -2.0 * float(i) / float(pc.rope_dim));
-        float ang = float(pos) * freq;
+    for (uint i = t; i < hf; i += 64u) {
+        precise float ang = float(pos) * rf[i];
 #ifdef FREQ_FACTORS
-        ang /= ff[i];
+        ang = exact_div(ang, ff[i]);
 #endif
+        vec2 sc = rope_sincos(ang);
 #ifdef BACKWARD
-        float s = -sin(ang);
+        float s = -sc.x;
 #else
-        float s = sin(ang);
+        float s = sc.x;
 #endif
-        float co = cos(ang);
+        float co = sc.y;
 #ifdef NEOX
         uint i0 = i, i1 = i + hf;
 #else

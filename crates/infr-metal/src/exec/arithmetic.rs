@@ -1,0 +1,262 @@
+//! `run_op`'s arms for the ops that compute their output from their inputs by arithmetic.
+
+use super::*;
+
+impl MetalBackend {
+    pub(super) fn add(&self, cx: RunCtx<'_, '_>, op: &Op) -> Result<()> {
+        let RunCtx { r, .. } = cx;
+        let Op::Add { a, b, dst, n } = *op else {
+            unreachable!("`run_op` sends only `Op::Add` here");
+        };
+        let n = n as usize;
+        let ba = self.ensure_device(r, a)?;
+        let bb = self.ensure_device(r, b)?;
+        let bd = self.dev_dst(r, dst, n)?;
+        let pso = self.pipelines.get("add_f32")?;
+        self.encode_w(
+            r,
+            &pso,
+            &[ba.as_ref(), bb.as_ref(), bd.as_ref()],
+            1 << 2,
+            &(n as u32).to_ne_bytes(),
+            n,
+        );
+        r.loc[dst.0 as usize] = Loc::Device;
+        Ok(())
+    }
+
+    // Broadcast bias add (Qwen2 q/k/v `Wx + b`): `dst[i] = x[i] + bias[i % n]` over rows*n
+    // elements. `bias` is a bound weight (f32); dst-write-mask 1<<2 for the replay barriers.
+    pub(super) fn add_bias(&self, cx: RunCtx<'_, '_>, op: &Op) -> Result<()> {
+        let RunCtx { g, bindings, r, .. } = cx;
+        let Op::AddBias {
+            x,
+            bias,
+            dst,
+            rows,
+            n,
+        } = *op
+        else {
+            unreachable!("`run_op` sends only `Op::AddBias` here");
+        };
+        let (rows, n) = (rows as usize, n as usize);
+        let total = rows * n;
+        let bx = self.ensure_device(r, x)?;
+        let bb = self.weight_buf(bias, CacheUse::NonLinear, g, bindings)?;
+        let bd = self.dev_dst(r, dst, total)?;
+        let pso = self.pipelines.get("add_bias_f32")?;
+        let mut p = (n as u32).to_ne_bytes().to_vec();
+        p.extend_from_slice(&(total as u32).to_ne_bytes());
+        self.encode_w(
+            r,
+            &pso,
+            &[bx.as_ref(), bb.as_ref(), bd.as_ref()],
+            1 << 2,
+            &p,
+            total,
+        );
+        r.loc[dst.0 as usize] = Loc::Device;
+        Ok(())
+    }
+
+    pub(super) fn scale(&self, cx: RunCtx<'_, '_>, op: &Op) -> Result<()> {
+        let RunCtx { r, .. } = cx;
+        let Op::Scale { x, dst, s, n } = *op else {
+            unreachable!("`run_op` sends only `Op::Scale` here");
+        };
+        let n = n as usize;
+        let bx = self.ensure_device(r, x)?;
+        let bd = self.dev_dst(r, dst, n)?;
+        let pso = self.pipelines.get("scale_f32")?;
+        let mut p = s.to_ne_bytes().to_vec();
+        p.extend_from_slice(&(n as u32).to_ne_bytes());
+        self.encode_w(r, &pso, &[bx.as_ref(), bd.as_ref()], 1 << 1, &p, n);
+        r.loc[dst.0 as usize] = Loc::Device;
+        Ok(())
+    }
+
+    // Broadcast multiply: the length-`n` `vec` scales every one of `rows` rows
+    // (diffusion-gemma's router input scale — the multiplicative twin of `AddBias`).
+    pub(super) fn mul_vec(&self, cx: RunCtx<'_, '_>, op: &Op) -> Result<()> {
+        let RunCtx { g, bindings, r, .. } = cx;
+        let Op::MulVec {
+            x,
+            vec,
+            dst,
+            rows,
+            n,
+        } = *op
+        else {
+            unreachable!("`run_op` sends only `Op::MulVec` here");
+        };
+        let (rows, n) = (rows as usize, n as usize);
+        let total = rows * n;
+        let bx = self.ensure_device(r, x)?;
+        let bv = self.weight_buf(vec, CacheUse::NonLinear, g, bindings)?;
+        let bd = self.dev_dst(r, dst, total)?;
+        let pso = self.pipelines.get("mul_vec_f32")?;
+        let mut p = (n as u32).to_ne_bytes().to_vec();
+        p.extend_from_slice(&(total as u32).to_ne_bytes());
+        self.encode_w(
+            r,
+            &pso,
+            &[bx.as_ref(), bv.as_ref(), bd.as_ref()],
+            1 << 2,
+            &p,
+            total,
+        );
+        r.loc[dst.0 as usize] = Loc::Device;
+        Ok(())
+    }
+
+    // Prism's block Walsh-Hadamard transform: one 256-thread threadgroup per block (see
+    // `hadamard_f32`); `dst` may be `x`, the kernel reading each block before writing it.
+    pub(super) fn hadamard(&self, cx: RunCtx<'_, '_>, op: &Op) -> Result<()> {
+        let RunCtx { g, bindings, r, .. } = cx;
+        let Op::Hadamard {
+            x,
+            signs,
+            dst,
+            rows,
+            n,
+            block,
+            inverse,
+        } = *op
+        else {
+            unreachable!("`run_op` sends only `Op::Hadamard` here");
+        };
+        infr_core::graph::check_hadamard(g, op)
+            .map_err(|e| Error::Unsupported(format!("metal {e}")))?;
+        let (rows, n, block) = (rows as usize, n as usize, block as usize);
+        let blocks = rows * n / block;
+        let blocks_u32 = u32::try_from(blocks).map_err(|_| {
+            Error::Unsupported(format!(
+                "metal Op::Hadamard: {blocks} blocks exceed hadamard_f32's u32 index"
+            ))
+        })?;
+        let bx = self.ensure_device(r, x)?;
+        let bs = self.weight_buf(signs, CacheUse::NonLinear, g, bindings)?;
+        let bd = self.dev_dst(r, dst, rows * n)?;
+        const TG: usize = 256;
+        let pso = self.pipelines.get("hadamard_f32")?;
+        // The kernel assumes its full threadgroup; a pipeline capped lower would skip
+        // elements silently, and there is no narrower tier to degrade to.
+        if (pso.max_total_threads_per_threadgroup() as usize) < TG {
+            return Err(Error::Unsupported(format!(
+                "metal Op::Hadamard: hadamard_f32 allows {} threads per threadgroup, \
+                 the kernel needs {TG}",
+                pso.max_total_threads_per_threadgroup()
+            )));
+        }
+        let mut p = Vec::with_capacity(16);
+        for w in [n as u32, block as u32, u32::from(inverse), blocks_u32] {
+            p.extend_from_slice(&w.to_ne_bytes());
+        }
+        self.encode_tg_w(
+            r,
+            &pso,
+            &[bx.as_ref(), bs.as_ref(), bd.as_ref()],
+            1 << 2,
+            &p,
+            blocks * TG,
+            TG,
+        );
+        r.loc[dst.0 as usize] = Loc::Device;
+        Ok(())
+    }
+
+    pub(super) fn softcap(&self, cx: RunCtx<'_, '_>, op: &Op) -> Result<()> {
+        let RunCtx { r, .. } = cx;
+        let Op::Softcap { x, dst, cap, n } = *op else {
+            unreachable!("`run_op` sends only `Op::Softcap` here");
+        };
+        let n = n as usize;
+        let bx = self.ensure_device(r, x)?;
+        let bd = self.dev_dst(r, dst, n)?;
+        let pso = self.pipelines.get("softcap_f32")?;
+        let mut p = cap.to_ne_bytes().to_vec();
+        p.extend_from_slice(&(n as u32).to_ne_bytes());
+        self.encode(r, &pso, &[bx.as_ref(), bd.as_ref()], &p, n);
+        r.loc[dst.0 as usize] = Loc::Device;
+        Ok(())
+    }
+
+    pub(super) fn gated_act(&self, cx: RunCtx<'_, '_>, op: &Op) -> Result<()> {
+        let RunCtx { r, .. } = cx;
+        let Op::GatedAct {
+            gate,
+            up,
+            dst,
+            rows,
+            nff,
+            act,
+            up_off,
+            up_stride,
+            gate_stride,
+            gate_block_width,
+            swiglu_clamp,
+        } = *op
+        else {
+            unreachable!("`run_op` sends only `Op::GatedAct` here");
+        };
+        policy::check_gated_clamp("GatedAct", act, swiglu_clamp).map_err(Error::Unsupported)?;
+        let (rows, nff) = (rows as usize, nff as usize);
+        let bg = self.ensure_device(r, gate)?;
+        let bu = self.ensure_device(r, up)?;
+        let bd = self.dev_dst(r, dst, rows * nff)?;
+        let pso = self.pipelines.get("gatedact_f32")?;
+        let act_code = policy::gated_act_code(act);
+        let mut p = (rows as u32).to_ne_bytes().to_vec();
+        p.extend_from_slice(&(nff as u32).to_ne_bytes());
+        p.extend_from_slice(&act_code.to_ne_bytes());
+        p.extend_from_slice(&up_off.to_ne_bytes());
+        p.extend_from_slice(&up_stride.to_ne_bytes());
+        p.extend_from_slice(&gate_stride.to_ne_bytes());
+        p.extend_from_slice(&gate_block_width.to_ne_bytes());
+        p.extend_from_slice(&u32::from(swiglu_clamp.is_some()).to_ne_bytes());
+        p.extend_from_slice(&swiglu_clamp.unwrap_or(0.0).to_ne_bytes());
+        self.encode_w(
+            r,
+            &pso,
+            &[bg.as_ref(), bu.as_ref(), bd.as_ref()],
+            1 << 2,
+            &p,
+            rows * nff,
+        );
+        r.loc[dst.0 as usize] = Loc::Device;
+        Ok(())
+    }
+
+    // `GatedAct` over one [rows, 2*nff] input holding gate then up: what the runner emits for
+    // the fused weight upload (`Capabilities::combined_gu`).
+    pub(super) fn gated_act_fused(&self, cx: RunCtx<'_, '_>, op: &Op) -> Result<()> {
+        let RunCtx { r, .. } = cx;
+        let Op::GatedActFused {
+            gu,
+            dst,
+            rows,
+            nff,
+            act,
+            swiglu_clamp,
+        } = *op
+        else {
+            unreachable!("`run_op` sends only `Op::GatedActFused` here");
+        };
+        policy::check_gated_clamp("GatedActFused", act, swiglu_clamp)
+            .map_err(Error::Unsupported)?;
+        let (rows, nff) = (rows as usize, nff as usize);
+        let bg = self.ensure_device(r, gu)?;
+        let bd = self.dev_dst(r, dst, rows * nff)?;
+        let pso = self.pipelines.get("gatedactfused_f32")?;
+        let act_code = policy::gated_act_code(act);
+        let mut p = (rows as u32).to_ne_bytes().to_vec();
+        p.extend_from_slice(&(nff as u32).to_ne_bytes());
+        p.extend_from_slice(&act_code.to_ne_bytes());
+        p.extend_from_slice(&0u32.to_ne_bytes()); // up_off: unused by the fused form
+        p.extend_from_slice(&u32::from(swiglu_clamp.is_some()).to_ne_bytes());
+        p.extend_from_slice(&swiglu_clamp.unwrap_or(0.0).to_ne_bytes());
+        self.encode_w(r, &pso, &[bg.as_ref(), bd.as_ref()], 1 << 1, &p, rows * nff);
+        r.loc[dst.0 as usize] = Loc::Device;
+        Ok(())
+    }
+}

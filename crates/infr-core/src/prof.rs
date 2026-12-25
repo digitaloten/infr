@@ -2,28 +2,21 @@
 //!
 //! ## Why this exists
 //!
-//! Per-op profiling was re-invented once per backend. Every backend could answer "where did the
-//! forward go", and every backend answered it in its own dialect: vulkan stamped timestamp queries
-//! and printed `[prof2]`, metal accumulated host
-//! encode wall and printed `── infr-metal profile`, cpu summed `Instant`s and printed `[prof-ops]`.
-//! Three knobs (`INFR_PROF2`, `INFR_METAL_PROFILE`, `INFR_PROF_OPS`), three
-//! label grammars, three sort orders, three notions of what the total is a percentage OF. All three
-//! are now [`ProfCfg::ops`](crate::config::ProfCfg::ops) — one knob, `INFR_PROF_OPS`.
+//! Every backend answers "where did the forward go" through this module, behind one knob,
+//! [`ProfCfg::ops`](crate::config::ProfCfg::ops) (`INFR_PROF_OPS`). A collector per backend would
+//! mean a label grammar, a sort order and a notion of what the total is a percentage OF per
+//! backend, and more than untidiness:
 //!
-//! That is worse than untidy. It cost real work:
-//!
-//! * Metal's table counted the **untimed warmup forward**. Only vulkan honored the
-//!   suppression flag, so on the others the published share was diluted by work the bench
-//!   itself excluded.
-//! * Only vulkan fed [`infr_prof_rt`], so only vulkan appeared in the exit aggregate and in the
-//!   `INFR_PROF_OUT` JSON. Correlating a host function table against device op time was a
-//!   vulkan-only capability by accident, not by design.
+//! * A backend that does not honour the suppression flag counts the **untimed warmup forward**,
+//!   which dilutes the published share with work the bench itself excluded.
+//! * A backend that does not feed [`infr_prof_rt`] is missing from the exit aggregate and the
+//!   `INFR_PROF_OUT` JSON, so its host function table cannot be set against device op time.
 //!
 //! ## What is shared and what deliberately is not
 //!
-//! Shared here: the ACCOUNTING and the OUTPUT — [`OpProf`] (label → count + µs, folded into the
-//! process aggregate and printed in one format), [`op_label`] (what two dispatches must agree on to
-//! share a row), and [`enabled`] (the one predicate that decides whether to profile at all,
+//! Shared here: the ACCOUNTING and the OUTPUT — `OpProf` (label → count + µs, folded into the
+//! process aggregate and printed in one format), `op_label` (what two dispatches must agree on to
+//! share a row), and `enabled` (the one predicate that decides whether to profile at all,
 //! including the warmup-suppression AND).
 //!
 //! NOT shared, on purpose: **how a backend obtains a duration.** Those differ for hardware reasons,
@@ -37,7 +30,7 @@
 //!   measures host ENCODE time, which is a different quantity and is labeled as such.
 //! * cpu measures host wall directly, which for a host backend IS the device time.
 //!
-//! So each backend keeps its own timing acquisition and calls [`OpProf::add`] with the result. The
+//! So each backend keeps its own timing acquisition and calls `OpProf::add` with the result. The
 //! unit is microseconds everywhere — the conversion belongs at the acquisition site, where the
 //! clock's native unit is known (vulkan ticks × `timestamp_period`,
 //! host `Duration`s).
@@ -48,7 +41,7 @@ use std::collections::BTreeMap;
 
 /// Should this backend profile per-op right now?
 ///
-/// The AND with [`infr_prof_rt::profiling_suppressed`] is the part that used to be vulkan-only. Benches
+/// The AND with [`infr_prof_rt::profiling_suppressed`] matters on every backend. Benches
 /// and warmup paths set that flag around untimed work (see `infr_llama::with_profiling_suppressed`), so
 /// a backend that skips this predicate reports a table covering forwards the bench deliberately did
 /// not time.
@@ -58,6 +51,28 @@ use std::collections::BTreeMap;
 #[inline]
 pub fn enabled(cfg: &ProfCfg) -> bool {
     cfg.ops && !suppressed()
+}
+
+/// Account for `replays` forwards replayed from a recorded decode tape (decode steps, MTP
+/// draft-head forwards), which carries no per-op timestamps, while profiling is [`enabled`]. Logs
+/// one notice per process naming the knob that times them, and counts the forwards for the exit
+/// report's note. A no-op with profiling off or suppressed, so warmup replays neither log nor
+/// count.
+#[inline]
+pub fn note_untimed_replay(cfg: &ProfCfg, replays: u64) {
+    note_untimed_replay_into(cfg, replays, infr_prof_rt::note_untimed_replay);
+}
+
+/// [`note_untimed_replay`] with the runtime's counter passed in, so the gate in front of it is
+/// testable without arming the process's exit report.
+#[inline]
+fn note_untimed_replay_into(cfg: &ProfCfg, replays: u64, count: impl FnOnce(u64) -> bool) {
+    if enabled(cfg) && count(replays) {
+        tracing::warn!(
+            "INFR_PROF_OPS: decode runs from the replay tape, which carries no timestamps, so its \
+             dispatches are not timed; set INFR_SEAM_REPLAY=0 to time them"
+        );
+    }
 }
 
 /// Is per-op profiling currently suppressed by a warmup / untimed-work scope?
@@ -100,15 +115,15 @@ pub enum Unit {
 impl Unit {
     fn label(self) -> &'static str {
         match self {
-            Unit::Device => "device",
-            Unit::HostEncode => "host-encode",
+            Self::Device => "device",
+            Self::HostEncode => "host-encode",
         }
     }
 }
 
 impl OpProf {
     pub fn new(backend: &'static str, unit: Unit) -> Self {
-        OpProf {
+        Self {
             backend,
             unit,
             rows: BTreeMap::new(),
@@ -146,9 +161,8 @@ impl OpProf {
             .iter()
             .map(|(l, (n, us))| (l.as_str(), *n, *us))
             .collect();
-        // Descending by total, then by label so equal-time rows have a stable order across runs
-        // (BTreeMap iteration is already label-ordered, so this only matters for the ties).
-        rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        // Descending by total, then by label so equal-time rows have a stable order across runs.
+        rows.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(b.0)));
         rows
     }
 
@@ -257,8 +271,13 @@ mod tests {
     use crate::graph::{Graph, Op};
     use crate::tensor::{DType, TensorDesc};
 
+    /// Serializes the tests that toggle the process-wide suppression flag, which a plain
+    /// `cargo test` runs on parallel threads of one process.
+    static SUPPRESSION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn enabled_requires_the_knob_and_clears_under_suppression() {
+        let _lock = SUPPRESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = Config::default();
         assert!(!enabled(&cfg.prof), "off by default");
         cfg.prof.ops = true;
@@ -273,6 +292,30 @@ mod tests {
         assert!(enabled(&cfg.prof), "and restore must un-suppress");
     }
 
+    /// Replayed forwards count against the profile only while it is on: never with the knob
+    /// off, and never under a warmup's suppression, so the exit note covers the timed reps alone.
+    #[test]
+    fn untimed_replays_count_only_while_profiling() {
+        let _lock = SUPPRESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let counted = std::cell::Cell::new(0u64);
+        let note = |cfg: &Config| {
+            note_untimed_replay_into(&cfg.prof, 3, |n| {
+                counted.set(counted.get() + n);
+                false
+            })
+        };
+        let mut cfg = Config::default();
+        note(&cfg);
+        assert_eq!(counted.get(), 0, "knob off");
+        cfg.prof.ops = true;
+        let prev = infr_prof_rt::set_profiling_suppressed(true);
+        note(&cfg);
+        infr_prof_rt::set_profiling_suppressed(prev);
+        assert_eq!(counted.get(), 0, "suppressed");
+        note(&cfg);
+        assert_eq!(counted.get(), 3, "profiling on");
+    }
+
     #[test]
     fn ranked_is_descending_by_total_not_by_count() {
         let mut p = OpProf::new("test", Unit::Device);
@@ -285,6 +328,31 @@ mod tests {
         assert_eq!(rows[0].0, "dear", "sorted by time, not by dispatch count");
         assert_eq!(rows[0].1, 1);
         assert_eq!(rows[1], ("cheap", 3, 30.0));
+    }
+
+    #[test]
+    fn ranked_sorts_nan_without_panicking_and_breaks_ties_by_label() {
+        let mut p = OpProf::new("test", Unit::Device);
+        // Enough entries (with multiple NaNs interleaved among finite values) to exercise the
+        // non-small-slice sort path where a non-total comparator panics in Rust 1.81+.
+        for i in 0..24 {
+            p.add(format!("op_{i:02}"), (i % 7) as f64 * 10.0);
+        }
+        p.add("op_nan_b", f64::NAN);
+        p.add("op_nan_a", f64::NAN);
+        p.add("tie_b", 50.0);
+        p.add("tie_a", 50.0);
+
+        let rows = p.ranked();
+        assert_eq!(rows.len(), 28);
+        // Under descending `total_cmp`, quiet positive NaN sorts ahead of finite values, and
+        // ties break lexicographically by label.
+        let tie_a = rows.iter().position(|r| r.0 == "tie_a").unwrap();
+        let tie_b = rows.iter().position(|r| r.0 == "tie_b").unwrap();
+        assert!(tie_a < tie_b, "equal times must break ties by label");
+        let nan_a = rows.iter().position(|r| r.0 == "op_nan_a").unwrap();
+        let nan_b = rows.iter().position(|r| r.0 == "op_nan_b").unwrap();
+        assert!(nan_a < nan_b, "NaN entries must break ties by label");
     }
 
     #[test]
@@ -327,6 +395,8 @@ mod tests {
                 mask: AttnMask::Causal,
                 pos: 0,
                 sinks: None,
+                key_bias: None,
+                comp: None,
             },
             Op::RmsNorm {
                 x,
@@ -356,10 +426,9 @@ mod tests {
     /// single place that folds into the process-wide aggregate, so it is also the single place that
     /// decides the label grammar, the sort order, the columns and the units.
     ///
-    /// Each backend previously called its own accounting and its own `eprintln!`, and the
-    /// cost was not aesthetic: all but vulkan silently profiled the bench's untimed warmup, and
-    /// all but vulkan never appeared in the exit report or the `INFR_PROF_OUT` JSON at all. This
-    /// fails the moment a new one reaches past the seam.
+    /// A backend with its own accounting and its own `eprintln!` silently profiles the bench's
+    /// untimed warmup and is missing from the exit report and the `INFR_PROF_OUT` JSON. This fails
+    /// the moment one reaches past the seam.
     #[test]
     fn no_backend_feeds_the_aggregate_behind_the_shared_reporter() {
         let Some(crates) = repo_crates_dir() else {

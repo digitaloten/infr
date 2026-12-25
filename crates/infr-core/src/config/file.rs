@@ -1,8 +1,7 @@
 //! The config-file layer: TOML → [`PartialConfig`], plus the file lookup.
 //!
-//! **Format (§4).** Section path == struct path, and the file speaks the POSITIVE field names —
-//! `gemm_warp = false`, never `no_gemm_warp`. The `INFR_NO_*` spellings exist only in the
-//! environment layer.
+//! **Format.** Section path == struct path, and the file speaks the POSITIVE field names —
+//! `gemm_warp = false` — and so does the environment (`INFR_GEMM_WARP=0`).
 //!
 //! ```toml
 //! [device]
@@ -12,19 +11,18 @@
 //! type_k = "q8_0"
 //!
 //! [kernels.vulkan]
-//! flash_splits = 2
 //! gemm_warp = false
 //! ```
 //!
-//! **Lookup (§4, first EXISTING file wins, no merging across files):**
+//! **Lookup (first EXISTING file wins, no merging across files):**
 //! 1. `--config <PATH>` — an error if the path does not exist,
 //! 2. `./infr.toml`,
 //! 3. `$XDG_CONFIG_HOME/infr/config.toml`, else `~/.config/infr/config.toml`.
 //!
 //! An absent file is a no-op, never an error. A MALFORMED file is an error.
 //!
-//! **Unknown keys warn and are ignored (§11 [DECIDE-5]).** That is what lets an older binary read
-//! a file written for a newer one, and makes deleting a knob a non-breaking change. Typo
+//! **Unknown keys warn and are ignored.** That is what lets an older binary read
+//! a file written for a newer one, and keeps a file that names a deleted knob loading. Typo
 //! protection comes from the warning line, not from a hard failure. `--set` is the opposite: an
 //! unknown path there is a hard error, because it was typed for this run. A value of the wrong
 //! TYPE for a KNOWN key stays a hard error either way.
@@ -57,7 +55,7 @@ pub fn load(explicit: Option<&Path>) -> Result<(PartialConfig, Option<PathBuf>),
     Ok((partial, Some(path)))
 }
 
-/// The 3-step lookup. `Ok(None)` = nothing found (not an error).
+/// The lookup (module docs). `Ok(None)` = nothing found (not an error).
 pub fn discover(explicit: Option<&Path>) -> Result<Option<PathBuf>, ConfigError> {
     if let Some(p) = explicit {
         // An EXPLICIT path that is not there is a user error — unlike the default locations.
@@ -72,11 +70,10 @@ pub fn discover(explicit: Option<&Path>) -> Result<Option<PathBuf>, ConfigError>
         return Ok(Some(cwd));
     }
     // Not `INFR_*` and not engine configuration — the standard XDG location of the file itself,
-    // which by definition cannot come from the file (§5.3).
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-    let global = base.map(|b| b.join("infr").join("config.toml"));
+    // which by definition cannot come from the file. Resolved through `infr-plat` because a
+    // `$HOME` spelling finds nothing on Windows, where that variable is not normally set, and
+    // the global step would be skipped there silently.
+    let global = infr_plat::paths::config_dir().map(|b| b.join("config.toml"));
     Ok(global.filter(|p| p.exists()))
 }
 
@@ -93,6 +90,24 @@ pub fn parse_str(text: &str, label: &Path) -> Result<(PartialConfig, Vec<String>
     let mut partial = PartialConfig::default();
     let mut warnings = Vec::new();
     walk(&doc, "", &known, &mut partial, &mut warnings)?;
+    // A relative tuning-file path inside a config file names a file beside THAT file, the usual
+    // convention for a path in a config file; `INFR_TUNE_FILE` and `--set` stay relative to the
+    // working directory.
+    if let Some(Some(tf)) = &mut partial.kernels.vulkan.tuning.file
+        && tf.is_relative()
+        && let Some(dir) = label.parent().filter(|d| !d.as_os_str().is_empty())
+    {
+        *tf = dir.join(&*tf);
+    }
+    // Same convention for `chat.template_file` inside a config file; `INFR_CHAT_TEMPLATE_FILE`,
+    // `--chat-template-file` and `--set` stay relative to the working directory.
+    if let Some(Some(tf)) = &mut partial.chat.template_file
+        && tf.is_relative()
+        && let Some(dir) = label.parent().filter(|d| !d.as_os_str().is_empty())
+    {
+        *tf = dir.join(&*tf);
+    }
+    super::tune::stamp_layer(&mut partial, super::TuneLevel::Config);
     Ok((partial, warnings))
 }
 
@@ -107,24 +122,27 @@ fn walk(
     for (key, value) in table {
         let path = format!("{prefix}{key}");
         if let toml::Value::Table(sub) = value {
-            // A table is only a SECTION if some known path lives under it; otherwise the whole
-            // subtree is unknown and warning once beats warning per leaf.
+            // A table is only a SECTION if some known path lives under it, or if it IS a known
+            // leaf (an open map such as `kernels.vulkan.tune`, whose keys the schema does not fix
+            // and whose leaf type checks them); otherwise the whole subtree is unknown and
+            // warning once beats warning per leaf.
             let section_prefix = format!("{path}.");
-            if known.iter().any(|k| k.starts_with(&section_prefix)) {
+            if known
+                .iter()
+                .any(|k| k.starts_with(&section_prefix) || *k == path)
+                || is_below_open_map(&path, known)
+            {
                 walk(sub, &section_prefix, known, out, warnings)?;
             } else {
                 warnings.push(unknown_line(&path));
             }
             continue;
         }
-        let raw = match scalar(value) {
-            Some(s) => s,
-            None => {
-                return Err(ConfigError::Value {
-                    path,
-                    message: "expected a string, number, boolean or array".to_string(),
-                })
-            }
+        let Some(raw) = scalar(value) else {
+            return Err(ConfigError::Value {
+                path,
+                message: "expected a string, number, boolean or array".to_string(),
+            });
         };
         match out.set_path(&path, &raw) {
             Ok(()) => {}
@@ -133,6 +151,15 @@ fn walk(
         }
     }
     Ok(())
+}
+
+/// Whether `path` lies strictly below a known leaf — a nested table inside an open map
+/// (`[kernels.vulkan.tune.gemv_sg]`).
+fn is_below_open_map(path: &str, known: &[String]) -> bool {
+    known.iter().any(|k| {
+        path.strip_prefix(k.as_str())
+            .is_some_and(|r| r.starts_with('.'))
+    })
 }
 
 /// The one line an unknown key prints. Shaped so a typo is obvious at a glance.

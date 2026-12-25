@@ -33,6 +33,71 @@ kernel void mul_vec_f32(device const float* x    [[buffer(0)]],
     if (gid < p.total) dst[gid] = x[gid] * vec_[gid % p.n];
 }
 
+// Prism's block Walsh-Hadamard transform (Op::Hadamard): one 256-thread threadgroup per
+// `block`-wide block, held whole in threadgroup memory. Forward: dst = H±·(signs ⊙ x); inverse:
+// dst = signs ⊙ H±·x. The butterfly runs the stages and pairs in the order the op's doc fixes
+// (the CPU backend's bits). The block is read before any of it is written, so dst may be x.
+// HADAMARD_MAX_BLOCK is infr_core::graph::HADAMARD_MAX_BLOCK; the host refuses a wider block.
+#define HADAMARD_MAX_BLOCK 4096
+struct HadamardParams { uint n; uint block; uint inverse; uint blocks; };
+kernel void hadamard_f32(device const float* x     [[buffer(0)]],
+                         device const float* signs [[buffer(1)]],
+                         device float*       dst   [[buffer(2)]],
+                         constant HadamardParams& p [[buffer(3)]],
+                         uint tid [[thread_position_in_threadgroup]],
+                         uint blk [[threadgroup_position_in_grid]]) {
+    threadgroup float s[HADAMARD_MAX_BLOCK];
+    if (blk >= p.blocks) return;
+    uint base = blk * p.block;
+    uint col = (blk % (p.n / p.block)) * p.block;
+    for (uint i = tid; i < p.block; i += 256u) {
+        float v = x[base + i];
+        s[i] = p.inverse != 0u ? v : v * signs[col + i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint half_block = p.block / 2u;
+    for (uint len = 1u; len < p.block; len *= 2u) {
+        for (uint t = tid; t < half_block; t += 256u) {
+            uint i = (t / len) * 2u * len + t % len;
+            float a = s[i];
+            float b = s[i + len];
+            s[i] = a + b;
+            s[i + len] = a - b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = tid; i < p.block; i += 256u) {
+        float v = s[i];
+        dst[base + i] = p.inverse != 0u ? v * signs[col + i] : v;
+    }
+}
+
+// Position-dependent attention temperature (Op::AttnTemp, llama.cpp's llm_graph_input_attn_temp):
+// dst[r, c] = x[r, c] * (ln(floor((pos + r + offset) / floor_scale) + 1) * scale + 1) over
+// `total = rows*n` elements. The quotient is an integer division (see the op's doc); a quotient
+// of 0 is the factor 1 exactly, written out rather than left to `log(1.0f)` being exactly 0.
+struct AttnTempParams { uint n; uint total; uint pos; uint floor_scale; float scale; uint offset; };
+kernel void attn_temp_f32(device const float* x   [[buffer(0)]],
+                          device float*       dst [[buffer(1)]],
+                          constant AttnTempParams& p [[buffer(2)]],
+                          uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.total) return;
+    uint k = (p.pos + gid / p.n + p.offset) / p.floor_scale;
+    float t = k == 0u ? 1.0f : log(float(k) + 1.0f) * p.scale + 1.0f;
+    dst[gid] = x[gid] * t;
+}
+
+// LFM3 attention output gate (Op::HeadGate): one sigmoid per (row, head), `g` holding one logit
+// per head, broadcast over the head's `head_dim` lanes.
+struct HeadGateParams { uint n; uint head_dim; };
+kernel void head_gate_f32(device const float* x   [[buffer(0)]],
+                          device const float* g   [[buffer(1)]],
+                          device float*       dst [[buffer(2)]],
+                          constant HeadGateParams& p [[buffer(3)]],
+                          uint gid [[thread_position_in_grid]]) {
+    if (gid < p.n) dst[gid] = x[gid] / (1.0f + exp(-g[gid / p.head_dim]));
+}
+
 struct ScaleParams { float s; uint n; };
 kernel void scale_f32(device const float* x   [[buffer(0)]],
                       device float*       dst [[buffer(1)]],
@@ -47,6 +112,58 @@ kernel void softcap_f32(device const float* x   [[buffer(0)]],
                         constant SoftcapParams& p [[buffer(2)]],
                         uint gid [[thread_position_in_grid]]) {
     if (gid < p.n) dst[gid] = p.cap * tanh(x[gid] / p.cap);
+}
+
+// Per-token 8-bit absmax activation rounding (`Op::ActQuant`, BitNet b1.58):
+//   amax  = max(max_i |x[r, i]|, 1e-5f)
+//   scale = 127.0f / amax
+//   dst[r, i] = clamp(rint(x[r, i] * scale), -128.0f, 127.0f) / scale
+// Safe in-place (`dst == x`): `simd_max` / `threadgroup_barrier` completes all Pass 1 reads
+// before Pass 2 writes, and each lane reads and writes its own strided indices.
+struct ActQuantParams { uint rows; uint dim; };
+kernel void act_quant_f32(device const float* x   [[buffer(0)]],
+                          device float*       dst [[buffer(1)]],
+                          constant ActQuantParams& p [[buffer(2)]],
+                          uint gid  [[thread_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    uint row = gid / 32u;
+    if (row >= p.rows) return;
+    uint base = row * p.dim;
+    float mx = 0.0f;
+    for (uint i = lane; i < p.dim; i += 32u) { mx = max(mx, abs(x[base + i])); }
+    float amax = max(simd_max(mx), 1e-5f);
+    float scale = 127.0f / amax;
+    for (uint i = lane; i < p.dim; i += 32u) {
+        float q = clamp(rint(x[base + i] * scale), -128.0f, 127.0f);
+        dst[base + i] = q / scale;
+    }
+}
+
+kernel void act_quant_wide_f32(device const float* x   [[buffer(0)]],
+                               device float*       dst [[buffer(1)]],
+                               constant ActQuantParams& p [[buffer(2)]],
+                               uint tid  [[thread_position_in_threadgroup]],
+                               uint row  [[threadgroup_position_in_grid]],
+                               uint sg   [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8];
+    if (row >= p.rows) return;
+    uint base = row * p.dim;
+    float mx = 0.0f;
+    for (uint i = tid; i < p.dim; i += 256u) { mx = max(mx, abs(x[base + i])); }
+    mx = simd_max(mx);
+    if (lane == 0u) red[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float amax = max(
+        max(max(red[0], red[1]), max(red[2], red[3])),
+        max(max(red[4], red[5]), max(red[6], red[7]))
+    );
+    amax = max(amax, 1e-5f);
+    float scale = 127.0f / amax;
+    for (uint i = tid; i < p.dim; i += 256u) {
+        float q = clamp(rint(x[base + i] * scale), -128.0f, 127.0f);
+        dst[base + i] = q / scale;
+    }
 }
 
 // ---- norms: one SIMD group (32 lanes) per normalized group. Lanes stride the group, `simd_sum`
@@ -154,7 +271,7 @@ kernel void layernorm_f32(device const float* x   [[buffer(0)]],
 }
 
 // Row-wise softmax: dst[r,:] = softmax(x[r,:] * scale), one threadgroup (8 simdgroups) per row —
-// diffusion-gemma's in-graph self-conditioning (see docs/diffusion-gemma.md's Phase-B and the
+// diffusion-gemma's in-graph self-conditioning (see docs/models/diffusion-gemma.md and the
 // reference's `dg_canvas_embed`). Same wide-launch shape as `rmsnorm_wide_f32` since the row width
 // (vocab) is large. NOTE: unlike the rest of this backend, this kernel is UNVERIFIED on real
 // Metal hardware (added blind, following the CPU/Vulkan implementations — see infr-vulkan's
@@ -265,9 +382,11 @@ kernel void gated_rmsnorm_f32(device const float* x    [[buffer(0)]],
 }
 
 // Greedy argmax over `n` logits → token id (one 256-thread threadgroup, strided scan +
-// threadgroup tree-reduce). Strict > keeps the lowest index on ties, matching the host argmax
-// (same contract as the Vulkan argmax.comp). The id is written as a u32 bit-pattern into the
-// f32 output slot — greedy decode reads back 4 bytes instead of the [vocab] logits.
+// threadgroup tree-reduce). Strict > keeps each lane's lowest index on ties and the reduce
+// prefers the lower index on equal values, so the result is the lowest tied index, matching the
+// host argmax, the split stages below and the Vulkan argmax.comp. The id is written as a u32
+// bit-pattern into the f32 output slot — greedy decode reads back 4 bytes instead of the [vocab]
+// logits.
 struct ArgmaxParams { uint n; };
 kernel void argmax_f32(device const float* logits [[buffer(0)]],
                        device uint*        out_id [[buffer(1)]],
@@ -284,9 +403,13 @@ kernel void argmax_f32(device const float* logits [[buffer(0)]],
     sidx[t] = bi;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = 128u; s > 0u; s /= 2u) {
-        if (t < s && sval[t + s] > sval[t]) {
-            sval[t] = sval[t + s];
-            sidx[t] = sidx[t + s];
+        if (t < s) {
+            float v = sval[t + s];
+            uint i = sidx[t + s];
+            if (v > sval[t] || (v == sval[t] && i < sidx[t])) {
+                sval[t] = v;
+                sidx[t] = i;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -359,9 +482,11 @@ kernel void argmax_f32_stage2(device const float* values [[buffer(0)]],
 }
 
 // GPU stochastic sampling over VOCAB-scale logits (Op::Sample): temperature + top-k + top-p,
-// IDENTICAL order of operations to the host `sample_logits` (infr-cpu's Op::Sample arm) given the
-// same uniform draw `u`, so the same `u` picks the same token (modulo exact-tie order — ties are
-// legitimately unspecified, same caveat as the Vulkan sample_topk.comp reference).
+// the same order of operations as the host `sample_logits` (infr-cpu's Op::Sample arm), and the
+// same ranking: descending by logit, exact ties to the lower token index. A sampled request
+// draws from the same distribution as the host, but the shader's `exp` is not the host's
+// `math::exp`, so a `u` near a CDF boundary can land on a neighbouring token: a seed need not
+// reproduce the host's tokens.
 //
 // Correctness-first single-threadgroup version (this is the reference backend): `top_k` (bounded
 // 2..=64 by the caller) selection is done via `top_k` sequential parallel-max reductions (each an
@@ -369,9 +494,10 @@ kernel void argmax_f32_stage2(device const float* values [[buffer(0)]],
 // earlier rounds — descending order falls out for free since round `j` finds the (j+1)-th largest.
 // This re-scans the `n` logits `top_k` times instead of Vulkan's one-pass radix select; fine for a
 // per-token decode op where correctness, not throughput, is the bar. Phase 2 (single lane) mirrors
-// the host: softmax(temp) over the selected set, nucleus (top-p) cutoff, inverse-CDF walk with `u`.
+// the host: raw-prob nucleus (top-p) cutoff over the selected set, softmax(temp) over the kept
+// prefix, inverse-CDF walk with `u`.
 #define SAMPLE_KMAX 64u
-struct SampleParams { uint n; uint top_k; float temp; float top_p; };
+struct SampleParams { uint n; uint top_k; float temp; float top_p; float min_p; };
 inline void sample_f32_finish(float uniform,
                               device uint* out_id,
                               constant SampleParams& p,
@@ -379,21 +505,30 @@ inline void sample_f32_finish(float uniform,
                               threadgroup float* gval,
                               threadgroup uint* gidx) {
     float maxl = gval[0];
-    float sum = 0.0f;
-    for (uint j = 0u; j < k; j++) {
-        float pr = exp((gval[j] - maxl) / p.temp);
-        gval[j] = pr;
-        sum += pr;
-    }
-    for (uint j = 0u; j < k; j++) { gval[j] /= sum; }
-    float cum = 0.0f;
     uint cutoff = k;
-    for (uint j = 0u; j < k; j++) {
-        cum += gval[j];
-        if (cum >= p.top_p) { cutoff = j + 1u; break; }
+    if (p.top_p < 1.0f) {
+        float sum_raw = 0.0f;
+        for (uint j = 0u; j < k; j++) {
+            sum_raw += exp(gval[j] - maxl);
+        }
+        float cum = 0.0f;
+        for (uint j = 0u; j < k; j++) {
+            cum += exp(gval[j] - maxl) / sum_raw;
+            if (cum >= p.top_p) { cutoff = j + 1u; break; }
+        }
+    }
+    if (p.min_p > 0.0f) {
+        float min_logit = min(maxl + log(p.min_p), maxl);
+        for (uint j = 1u; j < cutoff; j++) {
+            if (gval[j] < min_logit) { cutoff = j; break; }
+        }
     }
     float total = 0.0f;
-    for (uint j = 0u; j < cutoff; j++) { total += gval[j]; }
+    for (uint j = 0u; j < cutoff; j++) {
+        float pr = exp((gval[j] - maxl) / p.temp);
+        gval[j] = pr;
+        total += pr;
+    }
     float r = uniform * total;
     uint tok = gidx[cutoff - 1u];
     float acc = 0.0f;
@@ -431,9 +566,13 @@ inline void sample_f32_impl(device const float* logits,
         sidx[t] = bi;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint s = 128u; s > 0u; s /= 2u) {
-            if (t < s && sval[t + s] > sval[t]) {
-                sval[t] = sval[t + s];
-                sidx[t] = sidx[t + s];
+            if (t < s) {
+                float v = sval[t + s];
+                uint i = sidx[t + s];
+                if (v > sval[t] || (v == sval[t] && i < sidx[t])) {
+                    sval[t] = v;
+                    sidx[t] = i;
+                }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -443,7 +582,7 @@ inline void sample_f32_impl(device const float* logits,
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    // Phase 2 (single lane): softmax(temp), nucleus cutoff, inverse-CDF sample.
+    // Phase 2 (single lane): raw-prob nucleus cutoff, softmax(temp), inverse-CDF sample.
     if (t == 0u) {
         sample_f32_finish(uniform, out_id, p, k, gval, gidx);
     }
@@ -769,4 +908,70 @@ kernel void hyper_post_f32(device const float* x    [[buffer(0)]],
         acc = fma(res[(t*p.hc + src)*p.n_embd + e], comb[t*p.hc*p.hc + d + p.hc*src], acc);
     }
     dst[i] = acc;
+}
+
+// `Op::GatherRows` (DeepSeek V4 compressor source assembly): f32 rows by i32 index, a column
+// window of each, into the grouped destination `compress_pool_f32` reads. For entry r:
+//
+//   i = idx[idx_off + r]
+//   d = (r / group) * dst_group_stride + dst_row_off + r % group
+//   dst[d*n + c] = i < 0 ? fill : src[i*src_stride + src_col + c]
+//
+// An index at or past `n_src` writes `fill` as well, so no read leaves the source (the host
+// checks the geometry, not the index values). One thread per output element (`rows * n`).
+struct GatherRowsParams {
+    uint rows; uint idx_off; uint src_stride; uint src_col; uint n;
+    uint group; uint dst_group_stride; uint dst_row_off; uint n_src; float fill;
+};
+
+kernel void gather_rows_f32(device const float* src [[buffer(0)]],
+                            device const int*   idx [[buffer(1)]],
+                            device float*       dst [[buffer(2)]],
+                            constant GatherRowsParams& p [[buffer(3)]],
+                            uint t [[thread_position_in_grid]]) {
+    if (t >= p.rows * p.n) return;
+    uint r = t / p.n;
+    uint c = t - r * p.n;
+    uint d = (r / p.group) * p.dst_group_stride + p.dst_row_off + r % p.group;
+    int i = idx[p.idx_off + r];
+    dst[d * p.n + c] = (i < 0 || uint(i) >= p.n_src)
+        ? p.fill
+        : src[uint(i) * p.src_stride + p.src_col + c];
+}
+
+// `Op::CompressPool` (DeepSeek V4 compressor pooling): per channel, softmax `scores` over the
+// WINDOW axis — not over n_embd — then average `values` under those weights.
+//
+//   m        = max_w scores[b, w, c]
+//   dst[b,c] = (sum_w values[b, w, c]*exp(scores[b, w, c] - m)) / (sum_w exp(scores[b, w, c] - m))
+//
+// The max-subtract is what makes the `-inf` sentinel rows weigh exactly zero; a window that is
+// ENTIRELY `-inf` writes 0.0 (a deliberate deviation from ggml's NaN — see `Op::CompressPool`).
+// One thread per output element, each walking its own window.
+struct CompressPoolParams { uint window; uint n_embd; uint total; };
+
+kernel void compress_pool_f32(device const float* values [[buffer(0)]],
+                              device const float* scores [[buffer(1)]],
+                              device float*       dst    [[buffer(2)]],
+                              constant CompressPoolParams& p [[buffer(3)]],
+                              uint i [[thread_position_in_grid]]) {
+    if (i >= p.total) return;
+    uint b = i / p.n_embd;
+    uint c = i - b*p.n_embd;
+    uint base = b*p.window*p.n_embd + c;
+
+    float m = -INFINITY;
+    for (uint w = 0u; w < p.window; ++w) {
+        m = max(m, scores[base + w*p.n_embd]);
+    }
+    if (isinf(m) && m < 0.0f) { dst[i] = 0.0f; return; }
+
+    float acc = 0.0f;
+    float den = 0.0f;
+    for (uint w = 0u; w < p.window; ++w) {
+        float e = exp(scores[base + w*p.n_embd] - m);
+        den += e;
+        acc = fma(values[base + w*p.n_embd], e, acc);
+    }
+    dst[i] = acc / den;
 }

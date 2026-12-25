@@ -6,7 +6,7 @@
 //! # Data path — host-LESS P2P dma-buf
 //!
 //! Each rank `p` publishes its partial into an EXPORTED device-local buffer `E_p`
-//! ([`VulkanBackend::p2p_export`]); every other rank imports `E_p` ([`p2p_import`]) so it can read
+//! ([`VulkanBackend::p2p_export`]); every other rank imports `E_p` ([`VulkanBackend::p2p_import`]) so it can read
 //! `p`'s VRAM directly over PCIe (no host bounce — the campaign measured 12.9-27.2 GB/s vs 3.82
 //! host-bounce). A rank then copies each peer's published partial into a local scratch and sums
 //! `own + Σ peers` with an on-device `Op::Add` chain. The reduction is a FIXED rank-order sum, so it
@@ -38,7 +38,7 @@ use infr_core::error::Result;
 use infr_core::graph::{Graph, Op};
 use infr_core::tensor::{DType, TensorDesc, TensorId};
 
-use crate::{be, P2pExport, P2pHandleType, TpExportSemaphore, TpImportSemaphore, VulkanBackend};
+use crate::{P2pExport, P2pHandleType, TpExportSemaphore, TpImportSemaphore, VulkanBackend, be};
 
 /// How the all-reduce moves + orders data across the device pair (for the report).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +106,25 @@ pub(crate) fn uniform_boundary_bytes(sizes: &[usize]) -> Result<usize> {
     Ok(first)
 }
 
+/// Require every boundary tensor to share the SAME dtype and return it (deterministic, unlike a
+/// last-write-wins overwrite across a `HashSet`). Rejects mixed-dtype boundaries cleanly rather
+/// than silently handing one dtype to an all-reduce configured for another.
+pub(crate) fn uniform_boundary_dtype(dtypes: &[DType]) -> Result<DType> {
+    let mut it = dtypes.iter().copied();
+    let Some(first) = it.next() else {
+        return Ok(DType::F32);
+    };
+    for dt in it {
+        if dt != first {
+            return Err(be(format!(
+                "tp all-reduce: boundary tensors differ in dtype ({first:?} vs {dt:?}) — the \
+                 single reduce transport requires all boundaries to share one dtype"
+            )));
+        }
+    }
+    Ok(first)
+}
+
 /// The per-rank all-reduce transport for ONE boundary size, set up once and reused every layer.
 pub struct AllReduce {
     mode: AllReduceMode,
@@ -140,10 +159,6 @@ pub struct AllReduce {
     host_bufs: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 
-// The P2P exports/imports are Send/Sync under the same whole-backend discipline as the buffers.
-unsafe impl Send for AllReduce {}
-unsafe impl Sync for AllReduce {}
-
 impl AllReduce {
     /// The transport mode chosen for the report.
     pub fn mode(&self) -> AllReduceMode {
@@ -153,7 +168,7 @@ impl AllReduce {
     /// Build the all-reduce transport over `ranks` for a boundary of `bytes` bytes in `dtype`. Sets
     /// up the P2P export/import ring (when every rank supports dma-buf and `use_p2p`) + per-rank
     /// scratches + the per-rank Add-chain reduce plan. `dtype` MUST be f32 (the reduce Add is f32);
-    /// any other boundary is rejected up front by [`allreduce_elems`].
+    /// any other boundary is rejected up front by `allreduce_elems`.
     pub fn new(ranks: &[VulkanBackend], bytes: usize, dtype: DType, use_p2p: bool) -> Result<Self> {
         let w = ranks.len();
         let elems = allreduce_elems(bytes, dtype)?;
@@ -187,7 +202,7 @@ impl AllReduce {
                         if p == r {
                             continue;
                         }
-                        let export = exports[p].as_ref().expect("export set");
+                        let export = exports[p].as_ref().expect("the exports were made above");
                         match ranks[r].p2p_import(export) {
                             Ok(buf) => imported[r][p] = Some(buf),
                             Err(e) => {
@@ -236,7 +251,9 @@ impl AllReduce {
                     if p == r {
                         continue;
                     }
-                    let exp = export_sems[p].as_ref().expect("export sem set");
+                    let exp = export_sems[p]
+                        .as_ref()
+                        .expect("the semaphores were exported above");
                     match ranks[r].tp_import_timeline(exp) {
                         Ok(imp) => import_sems[r][p] = Some(imp),
                         Err(e) => {
@@ -277,7 +294,10 @@ impl AllReduce {
 
         // ── per-rank scratches (hold each peer's partial before the sum) ───────────────────────
         let mut scratch: Vec<Vec<Option<Box<dyn Buffer>>>> = Vec::with_capacity(w);
-        #[allow(clippy::needless_range_loop)] // r indexes ranks AND builds the r-th scratch row
+        #[expect(
+            clippy::needless_range_loop,
+            reason = "r indexes ranks and names the row"
+        )]
         for r in 0..w {
             let mut row = Vec::with_capacity(w);
             for p in 0..w {
@@ -369,8 +389,12 @@ impl AllReduce {
             //    its timeline semaphore = v when the copy completes (+ releases the export to
             //    QUEUE_FAMILY_EXTERNAL for the cross-device read). ──────────────────────────────────
             for p in 0..w {
-                let ex = self.exports[p].as_ref().expect("p2p export");
-                let sem = self.export_sems[p].as_ref().expect("export sem");
+                let ex = self.exports[p]
+                    .as_ref()
+                    .expect("P2P mode exports every producer");
+                let sem = self.export_sems[p]
+                    .as_ref()
+                    .expect("semaphore mode exports every producer");
                 let cmd = ranks[p].tp_submit_copy_signal(
                     bufs[p].as_ref(),
                     ex.buffer(),
@@ -384,8 +408,6 @@ impl AllReduce {
             // ── GATHER (no host wait): each rank acquires + copies every peer's export → its scratch,
             //    its submit WAITING GPU-side on the peer's semaphore ≥ v (so it can't read a partial
             //    before it is published). ─────────────────────────────────────────────────────────
-            #[allow(clippy::needless_range_loop)]
-            // r indexes ranks, imported[r]/scratch[r]/import_sems[r]
             for r in 0..w {
                 let mut copies: Vec<(&dyn Buffer, &dyn Buffer, usize)> = Vec::with_capacity(w - 1);
                 let mut waits: Vec<(&TpImportSemaphore, u64)> = Vec::with_capacity(w - 1);
@@ -393,10 +415,19 @@ impl AllReduce {
                     if p == r {
                         continue;
                     }
-                    let imp = self.imported[r][p].as_ref().expect("p2p import");
-                    let sc = self.scratch[r][p].as_ref().expect("scratch");
+                    let imp = self.imported[r][p]
+                        .as_ref()
+                        .expect("P2P mode imports every peer");
+                    let sc = self.scratch[r][p]
+                        .as_ref()
+                        .expect("every rank and peer has a scratch buffer");
                     copies.push((imp.as_ref(), sc.as_ref(), self.bytes));
-                    waits.push((self.import_sems[r][p].as_ref().expect("import sem"), v));
+                    waits.push((
+                        self.import_sems[r][p]
+                            .as_ref()
+                            .expect("semaphore mode imports every peer"),
+                        v,
+                    ));
                 }
                 let cmd = ranks[r].tp_submit_copies_wait(&copies, &waits)?;
                 gat_cmds.push((r, cmd));
@@ -410,16 +441,22 @@ impl AllReduce {
         //    cross-device ordering already happened GPU-side above. Run this on EVERY outcome so an
         //    error mid-submit still drains + frees what was already submitted. ─────────────────────
         let mut wait_err: Option<infr_core::error::Error> = None;
-        for rank in ranks {
-            if let Err(e) = rank.tp_queue_wait_idle() {
-                wait_err.get_or_insert(e);
+        let mut idle = vec![false; w];
+        for (rank, idle) in ranks.iter().zip(&mut idle) {
+            match rank.tp_queue_wait_idle() {
+                Ok(()) => *idle = true,
+                Err(e) => {
+                    wait_err.get_or_insert(e);
+                }
             }
         }
-        for (p, cmd) in pub_cmds {
-            ranks[p].tp_free_cmds(&[cmd]);
-        }
-        for (r, cmd) in gat_cmds {
-            ranks[r].tp_free_cmds(&[cmd]);
+        // A rank whose wait failed leaks its buffers: its queue may still be running them.
+        for (r, cmd) in pub_cmds.into_iter().chain(gat_cmds) {
+            if idle[r] {
+                // SAFETY: rank `r` recorded and submitted `cmd`, frees it only here, and has
+                // waited its queue idle.
+                unsafe { ranks[r].tp_free_cmds(&[cmd]) };
+            }
         }
         outcome?;
         if let Some(e) = wait_err {
@@ -442,20 +479,24 @@ impl AllReduce {
         // ── publish: each rank copies its partial into its exported buffer, then RELEASES that
         //    buffer's queue-family ownership to QUEUE_FAMILY_EXTERNAL (the cross-device read). ─────
         for p in 0..w {
-            let ex = self.exports[p].as_ref().expect("p2p export");
+            let ex = self.exports[p]
+                .as_ref()
+                .expect("P2P mode exports every producer");
             ranks[p].p2p_publish_copy(bufs[p].as_ref(), ex.buffer(), self.bytes)?;
         }
         // ── gather: each rank ACQUIRES every peer's exported buffer from QUEUE_FAMILY_EXTERNAL then
         //    reads it into a local scratch. (Reads only — race-free after publish.) ───────────────
-        #[allow(clippy::needless_range_loop)]
-        // r indexes ranks, imported[r] and scratch[r] together
         for r in 0..w {
             for p in 0..w {
                 if p == r {
                     continue;
                 }
-                let imp = self.imported[r][p].as_ref().expect("p2p import");
-                let sc = self.scratch[r][p].as_ref().expect("scratch");
+                let imp = self.imported[r][p]
+                    .as_ref()
+                    .expect("P2P mode imports every peer");
+                let sc = self.scratch[r][p]
+                    .as_ref()
+                    .expect("every rank and peer has a scratch buffer");
                 ranks[r].p2p_gather_copy(imp.as_ref(), sc.as_ref(), self.bytes)?;
             }
         }
@@ -474,13 +515,14 @@ impl AllReduce {
             ranks[p].download(bufs[p].as_ref(), &mut host[p])?;
         }
         // ── fan each producer's bytes out to every other rank's scratch ────────────────────────
-        #[allow(clippy::needless_range_loop)] // r indexes ranks AND scratch[r] together
         for r in 0..w {
             for p in 0..w {
                 if p == r {
                     continue;
                 }
-                let sc = self.scratch[r][p].as_ref().expect("scratch");
+                let sc = self.scratch[r][p]
+                    .as_ref()
+                    .expect("every rank and peer has a scratch buffer");
                 ranks[r].upload(sc.as_ref(), &host[p])?;
             }
         }
@@ -501,7 +543,9 @@ impl AllReduce {
                 if p == r {
                     continue;
                 }
-                let sc = self.scratch[r][p].as_ref().expect("scratch");
+                let sc = self.scratch[r][p]
+                    .as_ref()
+                    .expect("every rank and peer has a scratch buffer");
                 b.bind(self.scratch_tids[k], sc.as_ref());
                 k += 1;
             }

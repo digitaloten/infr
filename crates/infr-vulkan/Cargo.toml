@@ -1,11 +1,22 @@
 [package]
 name = "infr-vulkan"
+description = "Vulkan compute backend for the infr LLM inference engine"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+authors.workspace = true
+homepage.workspace = true
+build = "build/main.rs"
+
+[lints]
+workspace = true
 
 [features]
+# Host instrumentation: turns every `#[cfg_attr(feature = "profile", infr_prof::instrument)]` live
+# (`docs/perf/playbook.md`). Off by default: a normal build has no profiling code.
+profile = ["dep:infr-prof", "infr-core/profile", "infr-gguf/profile"]
 # Compiles the parity-only `_at`/`_streamed` recorder entry points that have NO production caller
 # and exist solely for the `weight_addr_parity` integration test to exercise a `_streamed` SPV
 # directly. Off by default so those stay out of the crate's public API and a normal build; the
@@ -17,25 +28,33 @@ parity = []
 infr-core.workspace = true
 
 [dependencies]
-infr-prof.workspace = true
+infr-prof = { workspace = true, optional = true }
 infr-prof-rt.workspace = true
 infr-core.workspace = true
 ash.workspace = true
-gpu-allocator.workspace = true
-thiserror.workspace = true
 half.workspace = true
 bytemuck.workspace = true
 tracing.workspace = true
 indicatif.workspace = true
 rayon.workspace = true
 libc.workspace = true
-# GGUF block layout (`block_layout`) — recorder.rs's resident-BDA streamed dispatch converts
+# GGUF block layout (`block_layout`) — the recorder's resident-BDA streamed dispatch converts
 # element-space expert strides to the per-expert BYTE stride the STREAMED shaders' pointer
 # arithmetic needs; single source of truth with the GGUF loader instead of a second hand-kept table.
 infr-gguf.workspace = true
+toml.workspace = true
+heapr-vulkan.workspace = true
+heapr.workspace = true
 
 [dev-dependencies]
 memmap2.workspace = true
 # The shared backend decode-parity harness (`tests/shared_decode_parity.rs`, plus the converted
-# `*_matches_host` unit tests in `adapter.rs`).
+# `*_matches_host` unit tests in `adapter/adapter_tests/`).
 infr-testkit.workspace = true
+infr-plat.workspace = true
+rngr.workspace = true
+
+[package.metadata.cargo-machete]
+# `infr_prof::instrument` (the `profile` feature) expands to `::infr_prof_rt::...`
+# paths, which cargo-machete cannot see in the source.
+ignored = ["infr-prof-rt"]

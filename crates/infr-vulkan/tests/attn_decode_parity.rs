@@ -1,15 +1,15 @@
-//! B7 slices 3a/3b — BITWISE parity of the decode-only split-K pass 1 family (`attn_decode.comp`)
+//! BITWISE parity of the decode-only split-K pass 1 family (`attn_decode.comp`)
 //! with the general `attn_partial` builds it specializes.
 //!
 //! Every member of the family is `attn_partial_bda`'s matching arm with the other arms deleted:
-//! `attn_decode` is the hd=128 f16 causal arm (slice 3a, 120 → 96 VGPRs and 5120 → 3072 B LDS), and
-//! slice 3b adds `-DSWA -DRING` (sliding-window layers and the ring cache they allocate) and
+//! `attn_decode` is the hd=128 f16 causal arm (120 → 96 VGPRs and 5120 → 3072 B LDS), and
+//! the family adds `-DSWA -DRING` (sliding-window layers and the ring cache they allocate) and
 //! `-DDHD4=64/128` (hd 256 / 512) as further build-time specializations — all twelve measured at
 //! the same 96 VGPRs / 3072 B LDS, zero spills.
 //!
 //! Nothing about the arithmetic changes — same key→lane mapping, same software pipeline, same PLAIN
 //! `subgroupAdd` — so the output must be identical to the LAST BIT, and this file asserts exactly
-//! that: `f32::to_bits()`, no tolerance. Bit-identity is what makes the slices safe to ship without
+//! that: `f32::to_bits()`, no tolerance. Bit-identity is what makes them safe to ship without
 //! re-blessing a single golden.
 //!
 //! The failure mode being guarded is SILENT: a wrong ring row, a dropped key or a mis-derived
@@ -18,42 +18,40 @@
 //! smaller than / larger than / unaligned to the chunk, ragged last chunks and single-key chunks.
 //!
 //! Both production call paths are covered, because they select the kernel independently:
-//!  * `attention_kv_split_at` — the STATIC push-constant path (`INFR_SEAM_NO_REPLAY=1`, and
+//!  * `attn_kv_split_at` — the STATIC push-constant path (`INFR_SEAM_REPLAY=0`, and
 //!    small-m callers at rows==1).
-//!  * `attn_live_prologue` + `attention_kv_split_dynac_at` — the record-once REPLAY path, which is
+//!  * `attn_live_prologue` + `attn_kv_split_dynac_at` — the record-once REPLAY path, which is
 //!    what real decode runs. A variant wired only into the static path is a measured no-op.
 //!
-//! The two legs are run on two backends differing ONLY in `kernels.vulkan.attn_decode`
-//! (`INFR_NO_ATTN_DECODE`), i.e. through the real production selector rather than a test-only
+//! The two legs are run on two backends differing ONLY in the tuning parameter
+//! `attn_decode.enabled`, i.e. through the real production selector rather than a test-only
 //! entry point. Afterwards `built_kernel_names()` is asserted BOTH ways: the fast leg must have
 //! built every expected family member and NO `attn_partial*` kernel at all (one shape quietly
 //! falling back would otherwise hide behind another shape that took the fast path), and the
 //! reference leg must be the exact mirror.
 //!
+//! The `attn_split.decode_gqa_heads` builds (`-DGQA_G=2|4`, one workgroup per GQA_G query heads
+//! of a kv head) are held to the same standard against the one-head build:
+//! [`attn_decode_gqa_heads_are_bit_identical`] runs every hd-128 causal shape with 2 and 4 heads
+//! per workgroup and asserts on raw bits, through both call paths, that each grouped build ran.
+//!
 //! Run: `cargo test --release -p infr-vulkan --test attn_decode_parity`
 use infr_core::backend::{Backend, Buffer, BufferUsage};
-use infr_core::config::Config;
 use infr_vulkan::VulkanBackend;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-struct Rng(u64);
-impl Rng {
-    fn next_f32(&mut self) -> f32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        ((self.0 >> 40) as f32 / 16_777_216.0) * 2.0 - 1.0
-    }
-}
-
 /// `n` f16 elements drawn from [-1, 1). SIGNED: a non-negative K/Q makes every score large and
 /// positive, which lets one key dominate the softmax and hides disagreement in the rest.
 fn f16_data(n: usize, seed: u64) -> Vec<u8> {
-    let mut r = Rng(seed | 1);
+    let mut r = rngr::XorShift64::new(seed | 1);
     let mut out = Vec::with_capacity(n * 2);
     for _ in 0..n {
-        out.extend_from_slice(&half::f16::from_f32(r.next_f32()).to_bits().to_le_bytes());
+        out.extend_from_slice(
+            &half::f16::from_f32(r.next_f32() * 2.0 - 1.0)
+                .to_bits()
+                .to_le_bytes(),
+        );
     }
     out
 }
@@ -85,8 +83,8 @@ struct Shape {
 }
 
 const SHAPES: &[Shape] = &[
-    // ── hd 128, full causal (slice 3a's table, unchanged) ────────────────────────────────────
-    // The B7 decode shape, scaled down: GQA g=8, four full chunks.
+    // ── hd 128, full causal ────────────────────────────────────
+    // The decode shape, scaled down: GQA g=8, four full chunks.
     Shape {
         kv_len: 2048,
         nh: 32,
@@ -125,6 +123,20 @@ const SHAPES: &[Shape] = &[
         ring_rows: 0,
         cap_elems: false,
         label: "hd128 gqa8 kv513 c512 single-key chunk",
+    },
+    // Two query heads per kv head (Qwen3-1.7B's 16 over 8): `attn_split.decode_gqa_heads = 4`
+    // narrows to 2 here. Ragged (3000 = 11*256 + 184).
+    Shape {
+        kv_len: 3000,
+        nh: 16,
+        nkv: 8,
+        hd: 128,
+        chunk: 256,
+        scale: 0.0,
+        window: 0,
+        ring_rows: 0,
+        cap_elems: false,
+        label: "hd128 gqa2 kv3000 c256 ragged",
     },
     // MHA (g == 1, nh == nkv) — the other end of the workgroup → (head, chunk) decomposition.
     Shape {
@@ -206,7 +218,37 @@ const SHAPES: &[Shape] = &[
         cap_elems: false,
         label: "hd128 gqa8 kv32768 c512 (benched)",
     },
-    // ── hd 128, sliding window (slice 3b, `-DSWA -DRING`) ────────────────────────────────────
+    // Qwen3-8B's decode shape at depth: four query heads per kv head, so `decode_gqa_heads` = 4
+    // takes `attn_decode_g4` here, the build a `2@0;4@4` ladder reaches at 32k.
+    Shape {
+        kv_len: 32768,
+        nh: 32,
+        nkv: 8,
+        hd: 128,
+        chunk: 512,
+        scale: 0.0,
+        window: 0,
+        ring_rows: 0,
+        cap_elems: false,
+        label: "hd128 gqa4 kv32768 c512 (Qwen3-8B at depth)",
+    },
+    // Past the 16k (16384 + 32 = 16416) SELF_CHUNK boundary with GQA_G=2: guards against
+    // `attn_decode.comp`'s `sc[GQA_G * 512]` OOB write when `span / 32 = 513 > SC_MAX`.
+    // `chunk = 64` keeps `n_chunks = 257 <= ATTN_MAX_CHUNKS` on the static path while replay's
+    // `SELF_CHUNK` clamps `16416 / 32 = 513` to `512`.
+    Shape {
+        kv_len: 16416,
+        nh: 4,
+        nkv: 2,
+        hd: 128,
+        chunk: 64,
+        scale: 0.0,
+        window: 0,
+        ring_rows: 0,
+        cap_elems: false,
+        label: "hd128 gqa2 kv16416 c64 past-16k",
+    },
+    // ── hd 128, sliding window (`-DSWA -DRING`) ────────────────────────────────────
     // THE ring case: a 1024-row ring four wraps deep. Every attended position j in
     // [kv_len-512, kv_len) maps to row j % 1024, and three quarters of the cache's rows hold data
     // that must NOT be read. Getting this wrong is silent garbage, so it is the shape the
@@ -327,6 +369,20 @@ const SHAPES: &[Shape] = &[
         cap_elems: false,
         label: "hd256 swa513 kv1500 ring1024 single-key chunk",
     },
+    // Exact `gemma-3-1b-it` shape at the exact 16k (16384 + 32 = 16416) OOB boundary:
+    // `span / 32 = 513` must clamp to `SC_MAX = 512` in replay.
+    Shape {
+        kv_len: 16416,
+        nh: 4,
+        nkv: 1,
+        hd: 256,
+        chunk: 64,
+        scale: 0.0,
+        window: 0,
+        ring_rows: 0,
+        cap_elems: false,
+        label: "hd256 gqa4 kv16416 c64 past-16k",
+    },
     // ── hd 512 (`-DDHD4=128`) — gemma4 / qwen3.5 layers ──────────────────────────────────────
     Shape {
         kv_len: 1024,
@@ -445,10 +501,10 @@ fn run_shape(be: &VulkanBackend, s: &Shape) -> Legs {
     let va = vb.device_addr().expect("KvCache V device address");
 
     // Chunk grid: a sliding-window layer chunks only the union span `[lo, kv_len)`, exactly as
-    // `adapter.rs`'s `swa_base`/`span` do — the shader derives the same base from pos/window, so a
-    // grid over the full cache would launch chunks the kernel never maps. The replay path derives
-    // its own (never smaller) chunk from the live kv_len, so its live count is <= this one and the
-    // shared pm/pl/pacc stride is safe for both.
+    // `adapter/lower/attention/route.rs`'s `swa_base`/`span` do — the shader derives the same base
+    // from pos/window, so a grid over the full cache would launch chunks the kernel never maps. The
+    // replay path derives its own (never smaller) chunk from the live kv_len, so its live count is
+    // <= this one and the shared pm/pl/pacc stride is safe for both.
     let n_chunks = (kv_len - lo).div_ceil(chunk);
     let pm = be
         .alloc(nh * n_chunks * 4, BufferUsage::Activations)
@@ -469,7 +525,7 @@ fn run_shape(be: &VulkanBackend, s: &Shape) -> Legs {
     // ── static path ──────────────────────────────────────────────────────────────────────────
     let o_stat = be.alloc(o_bytes, BufferUsage::Activations).unwrap();
     let rec = be.recorder().unwrap();
-    rec.attention_kv_split_at(
+    rec.attn_kv_split_at(
         qb.as_ref(),
         kb.as_ref(),
         vb.as_ref(),
@@ -509,45 +565,98 @@ fn run_shape(be: &VulkanBackend, s: &Shape) -> Legs {
     let args = be.alloc(16, BufferUsage::Activations).unwrap();
     let o_rep = be.alloc(o_bytes, BufferUsage::Activations).unwrap();
     let rec = be.recorder().unwrap();
-    rec.attn_live_prologue(params.as_ref(), args.as_ref(), nh, chunk, s.window);
-    rec.attention_kv_split_dynac_at(
-        qb.as_ref(),
-        kb.as_ref(),
-        vb.as_ref(),
-        ka,
-        va,
-        o_rep.as_ref(),
-        pm.as_ref(),
-        pl.as_ref(),
-        pacc.as_ref(),
-        params.as_ref(),
-        args.as_ref(),
-        nh,
-        nkv,
-        hd,
-        chunk,
-        n_chunks,
-        s.scale,
-        s.window,
-        false, // q8
-        cap,
-    );
+    // The prologue's grid is one workgroup per chunk and per GQA_G query heads, as the adapter
+    // records it.
+    let gqa = rec.attn_split_replay_gqa_heads(kv_len, nh, nkv, hd, chunk, s.window, false, true);
+    rec.attn_live_prologue(params.as_ref(), args.as_ref(), nh / gqa, chunk, s.window);
+    // SAFETY: the prologue above wrote `args` for this call, the attended span is within
+    // `n_chunks * chunk`, and `finish` waits while the buffers are held.
+    unsafe {
+        rec.attn_kv_split_dynac_at(
+            qb.as_ref(),
+            kb.as_ref(),
+            vb.as_ref(),
+            ka,
+            va,
+            o_rep.as_ref(),
+            pm.as_ref(),
+            pl.as_ref(),
+            pacc.as_ref(),
+            params.as_ref(),
+            args.as_ref(),
+            kv_len,
+            nh,
+            nkv,
+            hd,
+            chunk,
+            n_chunks,
+            s.scale,
+            s.window,
+            false, // q8
+            cap,
+        )
+    };
     rec.finish().unwrap();
     let replay = bits(o_rep.as_ref());
     Legs { stat, replay }
 }
 
 /// A backend whose config differs from the default in nothing but the fast-path knob, so the two
-/// legs go through the production selector rather than a test-only entry point.
+/// legs go through the production selector rather than a test-only entry point. The device is
+/// still the one `INFR_DEV` names. One head per workgroup is pinned, so the fast leg runs the
+/// one-head family on a device whose table row groups heads; the grouped builds have their own
+/// test against it.
 fn backend(attn_decode: bool) -> Option<VulkanBackend> {
-    let mut cfg = Config::default();
-    cfg.kernels.vulkan.attn_decode = attn_decode;
-    VulkanBackend::new_with(Arc::new(cfg)).ok()
+    let mut cfg = infr_testkit::env_device_config();
+    cfg.kernels.vulkan.tune.pin(
+        "attn_decode.enabled",
+        if attn_decode { "true" } else { "false" },
+    );
+    cfg.kernels
+        .vulkan
+        .tune
+        .pin("attn_split.decode_gqa_heads", "1");
+    infr_testkit::gpu_or_skip(VulkanBackend::new_with(Arc::new(cfg)))
 }
 
 fn run_all(attn_decode: bool) -> Option<(Vec<Legs>, Vec<&'static str>)> {
     let be = backend(attn_decode)?;
     let out = SHAPES.iter().map(|s| run_shape(&be, s)).collect();
+    Some((out, be.built_kernel_names()))
+}
+
+/// The shapes the `-DGQA_G` builds serve: hd 128, no window, at least two query heads per kv head.
+fn gqa_shapes() -> Vec<&'static Shape> {
+    SHAPES
+        .iter()
+        .filter(|s| s.hd == 128 && s.window == 0 && (s.nh / s.nkv).is_multiple_of(2))
+        .collect()
+}
+
+/// The heads per workgroup a shape takes when `attn_split.decode_gqa_heads` asks for `want`: the
+/// largest of 4, 2 and 1 at most `want` dividing the heads per kv head.
+fn narrowed(want: usize, s: &Shape) -> usize {
+    [4, 2]
+        .into_iter()
+        .find(|&g| g <= want && (s.nh / s.nkv).is_multiple_of(g))
+        .unwrap_or(1)
+}
+
+/// [`gqa_shapes`] on the default `attn_decode` path with `attn_split.decode_gqa_heads` = `want`.
+fn run_gqa(want: usize) -> Option<(Vec<Legs>, Vec<&'static str>)> {
+    run_gqa_on(want, gqa_shapes())
+}
+
+/// [`run_gqa`] over `shapes` alone, so the kernels the backend built are the ones those shapes
+/// dispatched.
+fn run_gqa_on(want: usize, shapes: Vec<&'static Shape>) -> Option<(Vec<Legs>, Vec<&'static str>)> {
+    let mut cfg = infr_testkit::env_device_config();
+    cfg.kernels
+        .vulkan
+        .tune
+        .pin("attn_split.decode_gqa_heads", &want.to_string());
+    let be = infr_testkit::gpu_or_skip(VulkanBackend::new_with(Arc::new(cfg)))?;
+    let out = shapes.into_iter().map(|s| run_shape(&be, s)).collect();
     Some((out, be.built_kernel_names()))
 }
 
@@ -567,6 +676,10 @@ fn assert_real_signal(bits: &[u32], what: &str) {
 }
 
 fn compare(want: &[u32], got: &[u32], hd: usize, what: &str) {
+    compare_kernels(want, got, hd, what, "attn_partial", "attn_decode");
+}
+
+fn compare_kernels(want: &[u32], got: &[u32], hd: usize, what: &str, wname: &str, gname: &str) {
     assert_eq!(want.len(), got.len(), "{what}: length mismatch");
     let mut ndiff = 0usize;
     let mut first = None;
@@ -578,8 +691,8 @@ fn compare(want: &[u32], got: &[u32], hd: usize, what: &str) {
     }
     if let Some((i, w, g)) = first {
         panic!(
-            "{what}: {ndiff}/{} outputs differ; first at head {} dim {} — attn_partial {:#010x} \
-             ({}) vs attn_decode {:#010x} ({}). This kernel family is required to be BIT-identical; \
+            "{what}: {ndiff}/{} outputs differ; first at head {} dim {} — {wname} {:#010x} \
+             ({}) vs {gname} {:#010x} ({}). This kernel family is required to be BIT-identical; \
              a tolerance is not the fix.",
             want.len(),
             i / hd,
@@ -592,8 +705,10 @@ fn compare(want: &[u32], got: &[u32], hd: usize, what: &str) {
     }
 }
 
+/// The host-only half of [`attn_decode_is_bit_identical_to_attn_partial`], split out so it runs
+/// on runners with no device.
 #[test]
-fn attn_decode_is_bit_identical_to_attn_partial() {
+fn attn_decode_shape_table_exercises_wrapped_rings() {
     // Shape-table sanity, so a typo cannot make a case silently weaker than it reads: every ring
     // shape must actually have WRAPPED, and its row count must cover the window (a ring shorter
     // than its window would be recycling live positions, which is a broken configuration rather
@@ -627,7 +742,11 @@ fn attn_decode_is_bit_identical_to_attn_partial() {
             "no wrapped-ring shape at hd {hd} — that build's row map would go unverified"
         );
     }
+}
 
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn attn_decode_is_bit_identical_to_attn_partial() {
     // Reference FIRST, then drop its backend: each leg allocates a 32768-row f16 KV cache, and
     // holding two devices' worth at once is pure waste when the outputs are plain host Vecs.
     let Some((want, ref_kernels)) = run_all(false) else {
@@ -664,7 +783,7 @@ fn attn_decode_is_bit_identical_to_attn_partial() {
     for k in &want_fast {
         assert!(
             !refs.contains(k.as_str()),
-            "INFR_NO_ATTN_DECODE did not disable the fast path: the reference leg built {k}"
+            "attn_decode.enabled = false did not disable the fast path: the reference leg built {k}"
         );
     }
     for k in ["attn_partial_bda", "attn_partial_dynac_bda"] {
@@ -695,5 +814,88 @@ fn attn_decode_is_bit_identical_to_attn_partial() {
          ({} kernels exercised)",
         SHAPES.len(),
         want_fast.len()
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn attn_decode_gqa_heads_are_bit_identical() {
+    let Some((want, one_kernels)) = run_gqa(1) else {
+        eprintln!("skip: no Vulkan device");
+        return;
+    };
+    let shapes = gqa_shapes();
+    assert!(
+        shapes.iter().any(|s| narrowed(4, s) == 4) && shapes.iter().any(|s| narrowed(4, s) == 2),
+        "the shape table must hold a shape each grouped build serves"
+    );
+    assert!(
+        one_kernels.contains(&"attn_decode") && one_kernels.contains(&"attn_decode_dynac"),
+        "the one-head reference never ran attn_decode (built: {one_kernels:?})"
+    );
+    for g in [2usize, 4] {
+        let (got, kernels) = run_gqa(g).expect("second backend");
+        // Every shape here has an even number of heads per kv head, so each takes a grouped build:
+        // a one-head name in this leg means some shape fell back and is compared with itself.
+        for k in ["attn_decode", "attn_decode_dynac"] {
+            assert!(
+                !kernels.contains(&k),
+                "decode_gqa_heads={g}: a shape fell back to {k} (built: {kernels:?})"
+            );
+        }
+        for s in &shapes {
+            let n = narrowed(g, s);
+            for k in [
+                format!("attn_decode_g{n}"),
+                format!("attn_decode_g{n}_dynac"),
+            ] {
+                assert!(
+                    kernels.contains(&k.as_str()),
+                    "decode_gqa_heads={g}: {} never dispatched {k} (built: {kernels:?})",
+                    s.label
+                );
+            }
+        }
+        for (i, s) in shapes.iter().enumerate() {
+            assert_real_signal(&want[i].stat, s.label);
+            assert_real_signal(&want[i].replay, s.label);
+            let gname = format!("attn_decode_g{}", narrowed(g, s));
+            compare_kernels(
+                &want[i].stat,
+                &got[i].stat,
+                s.hd,
+                &format!("{} [static, decode_gqa_heads={g}]", s.label),
+                "attn_decode",
+                &gname,
+            );
+            compare_kernels(
+                &want[i].replay,
+                &got[i].replay,
+                s.hd,
+                &format!("{} [replay, decode_gqa_heads={g}]", s.label),
+                "attn_decode",
+                &gname,
+            );
+        }
+    }
+    // The aggregate checks above cannot tell which shape built a kernel (the gqa8 shapes build
+    // `_g4` too), so Qwen3-8B's depth shape runs on a backend of its own.
+    let qwen8b: Vec<&'static Shape> = shapes
+        .iter()
+        .copied()
+        .filter(|s| s.kv_len == 32768 && s.nkv == 8)
+        .collect();
+    assert_eq!(qwen8b.len(), 1, "the Qwen3-8B depth shape");
+    let label = qwen8b[0].label;
+    let (_, kernels) = run_gqa_on(4, qwen8b).expect("third backend");
+    for k in ["attn_decode_g4", "attn_decode_g4_dynac"] {
+        assert!(
+            kernels.contains(&k),
+            "{label}: never dispatched {k} (built: {kernels:?})"
+        );
+    }
+    eprintln!(
+        "attn_decode_g2/_g4 == attn_decode bit-for-bit across {} shapes x 2 call paths",
+        shapes.len()
     );
 }

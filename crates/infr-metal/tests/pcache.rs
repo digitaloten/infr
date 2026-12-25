@@ -71,15 +71,11 @@ const WARM_PSO_CATASTROPHIC_FACTOR: f64 = 4.0;
 /// jitter.
 const WARM_PSO_FLOOR_MS: f64 = 25.0;
 
-/// Deterministic inputs (LCG — no rng dependency), so "the same result" is a byte-exact claim.
-fn rand_f32(n: usize, mut s: u64) -> Vec<f32> {
+/// Deterministic inputs (`rngr::Lcg64`), so "the same result" is a byte-exact claim.
+fn rand_f32(n: usize, s: u64) -> Vec<f32> {
+    let mut rng = rngr::Lcg64::new(s);
     (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
+        .map(|_| ((rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0)
         .collect()
 }
 
@@ -117,15 +113,15 @@ fn ms(d: Duration) -> f64 {
 
 /// Print the cold/warm breakdown, split into the two compilers Metal startup actually runs.
 ///
-/// This is half the point of the slice. Nobody on this project can run Metal, so the only durable
+/// This is half the point of the test. Nobody on this project can run Metal, so the only durable
 /// record of what the pipeline cache buys is what the macOS CI log says — which is why the job
-/// passes `--nocapture`. The split matters more than the totals: RM caches the BACK end (AIR → GPU
-/// ISA, one compile per PSO) and cannot cache the FRONT end (MSL → AIR over ~340 KB of source),
-/// because `MTLLibrary` has no serialize API. If the front end is what dominates a warm launch,
-/// then the next lever is a build-time `.metallib`, not anything about this cache — and the log
-/// should say so rather than leave the next person to re-derive it.
+/// passes `--nocapture`. The split matters more than the totals: the archive caches the BACK end
+/// (AIR → GPU ISA, one compile per PSO) and cannot cache the FRONT end (MSL → AIR over the whole
+/// source), because `MTLLibrary` has no serialize API. If the front end is what dominates a warm
+/// launch, then the next lever is a build-time `.metallib`, not anything about this cache — and
+/// the log should say so rather than leave the next person to re-derive it.
 fn report(blob: &std::path::Path, cold: &PipelineCacheStats, warm: &PipelineCacheStats) {
-    let blob_kib = std::fs::metadata(blob).map(|m| m.len()).unwrap_or(0) as f64 / 1024.0;
+    let blob_kib = std::fs::metadata(blob).map_or(0, |m| m.len()) as f64 / 1024.0;
     let row = |label: &str, c: String, w: String| eprintln!("│ {label:<30} {c:>14} {w:>14}");
     eprintln!("┌── metal pipeline cache ─────────────────────────────────────────");
     row("", "COLD".into(), "WARM".into());
@@ -285,21 +281,30 @@ fn pipelines_round_trip_through_the_persisted_binary_archive() {
     let dir = std::env::temp_dir().join(format!("infr-metal-pcache-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    // Safe here and ONLY here: this binary holds exactly one test. See the module doc.
-    std::env::set_var("XDG_CACHE_HOME", &dir);
+    // SAFETY: this test binary holds exactly one test and runs single-threaded before any
+    // Metal/cache threads start. See the module doc.
+    unsafe { std::env::set_var("XDG_CACHE_HOME", &dir) };
 
     // ── 1. COLD. Nothing on disk: every pipeline is compiled and added to a fresh archive.
     let (cold_out, cold) = run_once(Config::default());
     eprintln!("cold : {cold:?}");
-    let blob = match cold.blob.clone() {
-        Some(p) => p,
-        // A device with no binary-archive support is a legitimate configuration, not a failure —
-        // the backend just runs uncached. Nothing below is meaningful there.
-        None => {
-            eprintln!("no pipeline archive on this device — nothing to test");
-            std::env::remove_var("XDG_CACHE_HOME");
-            return;
-        }
+    // A device with no binary-archive support is a legitimate configuration, not a failure —
+    // the backend just runs uncached. The archive half below is meaningless there, so it is
+    // reported as skipped in the log; what still holds is that an uncached backend never
+    // claims a cache hit and computes the same answer every launch.
+    let Some(blob) = cold.blob.clone() else {
+        eprintln!("skip: no pipeline archive on this device — archive round trip not tested");
+        assert!(!cold.seeded, "an uncached run cannot be seeded");
+        assert_eq!(cold.hits, 0, "an uncached run cannot hit");
+        let (again_out, again) = run_once(Config::default());
+        assert!(
+            again.blob.is_none() && !again.seeded && again.hits == 0,
+            "a second uncached run must not find a cache: {again:?}"
+        );
+        assert_bit_identical("a second uncached run", &cold_out, &again_out);
+        // SAFETY: this test binary holds exactly one test; no other thread reads the environment.
+        unsafe { std::env::remove_var("XDG_CACHE_HOME") };
+        return;
     };
     assert!(
         blob.starts_with(&dir),
@@ -425,8 +430,9 @@ fn pipelines_round_trip_through_the_persisted_binary_archive() {
         &junk_out,
     );
 
-    // ── 5. TURNED OFF. No archive object, no file touched, identical results — the pre-RM path,
-    //      and therefore the REFERENCE every archive-backed pipeline is measured against.
+    // ── 5. TURNED OFF. No archive object, no file touched, identical results — plain pipeline
+    //      creation, and therefore the REFERENCE every archive-backed pipeline is measured
+    //      against.
     let before = std::fs::read(&blob).unwrap();
     let mut off = Config::default();
     off.kernels.metal.pipeline_cache = false;
@@ -507,6 +513,7 @@ fn pipelines_round_trip_through_the_persisted_binary_archive() {
         "a clean run must leave only the blob, found {leftovers:?}"
     );
 
-    std::env::remove_var("XDG_CACHE_HOME");
+    // SAFETY: this test binary holds exactly one test; no other thread reads the environment.
+    unsafe { std::env::remove_var("XDG_CACHE_HOME") };
     let _ = std::fs::remove_dir_all(&dir);
 }

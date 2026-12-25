@@ -1,5 +1,5 @@
 //! The DRAM tier of the weight pager: a fixed-size host arena of uniform slots, filled from a
-//! [`BlockIo`] on a miss and read IN PLACE while pinned (`docs/disk-streaming-plan.md` §3.3).
+//! [`BlockIo`] on a miss and read IN PLACE while pinned (`docs/internals/disk-streaming.md` §3.3).
 //!
 //! Unlike the VRAM pagers, whose callers copy a slot's bytes out and then forget it, this tier's
 //! callers dereference the slot itself — a CPU kernel reads a weight for a whole op, a staging copy
@@ -8,14 +8,15 @@
 //! must not serialize against each other or against a fill.
 //!
 //! # Soundness
-//! One `Mutex` guards ALL residency state (the [`Pager`], the per-block [`SlotState`]); the arena
+//! One `Mutex` guards ALL residency state (the [`Pager`], the per-block `SlotState`); the arena
 //! bytes are outside it, reached only through raw pointers under these rules:
 //!
-//! - **A slot is written only by the thread that put its block into [`SlotState::Loading`]**, which
+//! - **A slot is written only by the thread that put its block into `SlotState::Loading`**, which
 //!   happens under the lock, on a miss, for a block that thread has just pinned. A pinned block
 //!   cannot be evicted, so no other thread can be handed the same slot meanwhile.
 //! - **A slot is read only through a [`Pin`]**, which exists only for a block that is `Ready` and
-//!   pinned. Any thread asking for a `Loading` block waits instead of reading it.
+//!   pinned, **or under the lock** while its block is `Ready` ([`HostPager::read`]'s hit copy). Any
+//!   thread asking for a `Loading` block waits instead of reading it.
 //! - **The arena is never reallocated**, and no reference to the whole buffer is ever formed —
 //!   every access is a `from_raw_parts` over one slot's own range, so a reader of slot 3 and a
 //!   filler of slot 7 never hold overlapping references.
@@ -25,120 +26,15 @@
 use crate::blockio::{BlockDesc, BlockIo};
 use crate::error::{Error, Result};
 use crate::pager::{BlockId, Insert, Pager, PagerStats, Resolution};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-/// Split an arena budget across uniform size classes, in slots per class.
-///
-/// `classes` is `(slot_bytes, n_blocks)` per class. Each gets a share of the budget proportional to
-/// its share of the pageable bytes — byte share is access share, because a forward pass reads every
-/// block exactly once — floored at one slot and capped at its block count, since slots past that
-/// are unusable. Classes are seated largest-total-bytes first, so when the budget runs out it is
-/// the classes that matter least that go unseated (`0` slots; the caller keeps those on whatever
-/// path it had before). Returns one entry per input class, in the input's order.
-///
-/// Pure arithmetic, and shared by both consumers of the tier: the CPU backend sizes its pools per
-/// weight-size class, and the Vulkan dense session sizes one host pool under each VRAM pool. Two
-/// copies of this rule would be two budgets that drift.
-pub fn plan_slots(budget_bytes: usize, classes: &[(usize, usize)]) -> Vec<usize> {
-    let mut out = vec![0usize; classes.len()];
-    let total: usize = classes.iter().map(|&(size, n)| size * n).sum();
-    if total == 0 || budget_bytes == 0 {
-        return out;
-    }
-    let mut order: Vec<usize> = (0..classes.len()).collect();
-    // Largest total bytes first; size then index break ties, so the split is reproducible for a
-    // given model and budget rather than depending on how the caller happened to enumerate.
-    order.sort_unstable_by_key(|&i| {
-        let (size, n) = classes[i];
-        (std::cmp::Reverse(size * n), std::cmp::Reverse(size), i)
-    });
-    let mut left = budget_bytes;
-    for i in order {
-        let (slot_bytes, n_blocks) = classes[i];
-        if slot_bytes == 0 || n_blocks == 0 {
-            continue;
-        }
-        let share =
-            (budget_bytes as u128 * (slot_bytes * n_blocks) as u128 / total as u128) as usize;
-        let want = (share / slot_bytes).clamp(1, n_blocks);
-        let n_slots = want.min(left / slot_bytes);
-        if n_slots == 0 {
-            continue; // cannot seat even one block of this class
-        }
-        left -= n_slots * slot_bytes;
-        out[i] = n_slots;
-    }
-    out
-}
-
-/// Owned, never-resized slot storage, addressed through a raw pointer so that per-slot references
-/// never alias (see the module doc's soundness rules). Zero-initialized, matching the calloc
-/// contract every backend allocation in this workspace follows.
-struct Arena {
-    ptr: *mut u8,
-    total: usize,
-    slot_bytes: usize,
-}
-
-// SAFETY: `Arena` is a plain byte region. It carries no interior references and no thread-affine
-// state; every access goes through the `unsafe` accessors below, whose contracts (upheld by
-// `HostPager`'s locking) are what make concurrent use sound — not any property of the pointer
-// itself. Sharing it across threads is therefore as safe as the accessors' callers make it.
-unsafe impl Send for Arena {}
-unsafe impl Sync for Arena {}
-
-impl Arena {
-    fn new(n_slots: usize, slot_bytes: usize) -> Self {
-        let total = n_slots * slot_bytes;
-        let buf = vec![0u8; total].into_boxed_slice();
-        // Leak the box and keep only the pointer: holding both a `Box` and a raw pointer would
-        // mean every access aliases the box's own reference, which is exactly the aliasing this
-        // arena has to avoid. `Drop` reconstitutes it.
-        let ptr = Box::into_raw(buf) as *mut u8;
-        Self {
-            ptr,
-            total,
-            slot_bytes,
-        }
-    }
-
-    fn offset(&self, slot: u32) -> usize {
-        slot as usize * self.slot_bytes
-    }
-
-    /// Address of `slot`'s first byte. Safe on its own — a pointer proves nothing; the exclusivity
-    /// argument belongs at the site that forms a `&mut` from it, which is the one place that can
-    /// make it (see [`HostPager::pin`]'s fill).
-    fn slot_ptr(&self, slot: u32, len: usize) -> *mut u8 {
-        debug_assert!(len <= self.slot_bytes);
-        debug_assert!(self.offset(slot) + len <= self.total);
-        // SAFETY: the offset is within the single allocation this arena owns, per the asserts.
-        unsafe { self.ptr.add(self.offset(slot)) }
-    }
-
-    /// # Safety
-    /// The caller must hold a pin on the block resident in `slot`, and that block must be `Ready`,
-    /// so no writer can be active on this slot; `len <= slot_bytes`.
-    unsafe fn slot_ref(&self, slot: u32, len: usize) -> &[u8] {
-        debug_assert!(len <= self.slot_bytes);
-        debug_assert!(self.offset(slot) + len <= self.total);
-        std::slice::from_raw_parts(self.ptr.add(self.offset(slot)), len)
-    }
-}
-
-impl Drop for Arena {
-    fn drop(&mut self) {
-        // SAFETY: `ptr` came from `Box::into_raw` of a `[u8]` of exactly `total` bytes, and no
-        // `Pin` can outlive the `HostPager` that owns this arena (their lifetimes are tied).
-        unsafe {
-            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
-                self.ptr, self.total,
-            )));
-        }
-    }
-}
+mod slots;
+pub use slots::plan_slots;
+mod arena;
+use arena::Arena;
 
 /// Whether a resident slot's bytes are usable yet. A block becomes `Loading` under the lock and
 /// `Ready` once its fill returns; a failed fill removes it entirely, so a retry re-reads rather
@@ -166,6 +62,9 @@ struct Inner {
     /// the blocks that do keep coming back. Bounded by the pool's block count (one bit of interest
     /// per registered block), not by traffic.
     missed_once: HashSet<BlockId>,
+    /// Blocks [`HostPager::pin`] has read from the tier below at least once, so a later read of
+    /// one counts as a re-read ([`HostPagerStats::rereads`]).
+    read_once: HashSet<BlockId>,
 }
 
 /// What [`HostPager::fill`] did with one block.
@@ -192,6 +91,16 @@ pub struct HostPagerStats {
     /// Of those reads, how many went STRAIGHT to the caller because the arena was full
     /// ([`Fill::Streamed`]). `reads - streamed` is what the arena absorbed.
     pub streamed: u64,
+    /// Time spent inside those reads, summed over every reading thread, in nanoseconds. Reads that
+    /// overlap each count in full, so this over-states wall time; `bytes_read` over it is the rate
+    /// one read sees, not the device's.
+    pub read_ns: u64,
+    /// Of the reads [`HostPager::pin`] made, how many were of a block it had read before (evicted
+    /// since), and the time they took (part of `read_ns`). A file read the OS still caches costs a
+    /// copy, not a disk read, so the time per first read against the time per re-read says how
+    /// much of a run's re-reading the OS file cache absorbed.
+    pub rereads: u64,
+    pub reread_ns: u64,
 }
 
 /// A fixed-budget host cache of uniform `slot_bytes` blocks, read in place.
@@ -209,36 +118,70 @@ pub struct HostPager {
     reads: AtomicU64,
     bytes_read: AtomicU64,
     streamed: AtomicU64,
+    read_ns: AtomicU64,
+    rereads: AtomicU64,
+    reread_ns: AtomicU64,
 }
 
 impl HostPager {
+    /// The residency lock. Poisoned only by a panic while it was held, on another thread or one
+    /// this thread has caught, which is a broken pager invariant: nothing here can serve bytes
+    /// after that.
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .expect("no thread panicked holding the host pager's residency lock")
+    }
+
+    /// Release the lock until a fill finishes (or fails). The caller takes it again and re-reads
+    /// the state.
+    fn wait_for_fill(&self, inner: MutexGuard<'_, Inner>) {
+        drop(
+            self.ready
+                .wait(inner)
+                .expect("no thread panicked holding the host pager's residency lock"),
+        );
+    }
+
     /// `n_slots` slots of `slot_bytes` each — the tier's whole budget, allocated up front so a
     /// budget that does not fit fails here rather than part-way through a generation.
     ///
     /// `n_slots` must be at least the number of blocks one caller pins simultaneously, times the
-    /// number of concurrent callers (`infr serve`'s `--parallel`). Below that floor [`Self::pin`]
-    /// returns the exhaustion error rather than evicting a block someone is reading.
+    /// number of concurrent callers (`infr serve`'s `--parallel`) — a [`Self::fill`] in progress
+    /// counts as a caller pinning one block; a [`Self::read`] holds no pin and does not count.
+    /// Below that floor [`Self::pin`] returns the exhaustion error rather than evicting a block
+    /// someone is reading.
     pub fn new(n_slots: usize, slot_bytes: usize, io: Arc<dyn BlockIo>) -> Result<Self> {
         if n_slots == 0 || slot_bytes == 0 {
             return Err(Error::backend(format!(
                 "host pager: a {n_slots}-slot x {slot_bytes}-byte arena holds nothing"
             )));
         }
+        if u32::try_from(n_slots).is_err() {
+            return Err(Error::backend(format!(
+                "host pager: {n_slots} slots exceeds maximum u32 slot index"
+            )));
+        }
+        let arena = Arena::new(n_slots, slot_bytes)?;
         Ok(Self {
             inner: Mutex::new(Inner {
                 pager: Pager::new(n_slots),
                 state: HashMap::new(),
                 descs: HashMap::new(),
                 missed_once: HashSet::new(),
+                read_once: HashSet::new(),
             }),
             ready: Condvar::new(),
-            arena: Arena::new(n_slots, slot_bytes),
+            arena,
             io,
             slot_bytes,
             max_resident: n_slots,
             reads: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
             streamed: AtomicU64::new(0),
+            read_ns: AtomicU64::new(0),
+            rereads: AtomicU64::new(0),
+            reread_ns: AtomicU64::new(0),
         })
     }
 
@@ -275,15 +218,19 @@ impl HostPager {
                 state: HashMap::new(),
                 descs: HashMap::new(),
                 missed_once: HashSet::new(),
+                read_once: HashSet::new(),
             }),
             ready: Condvar::new(),
-            arena: Arena::new(0, slot_bytes),
+            arena: Arena::new(0, slot_bytes)?,
             io,
             slot_bytes,
             max_resident: 0,
             reads: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
             streamed: AtomicU64::new(0),
+            read_ns: AtomicU64::new(0),
+            rereads: AtomicU64::new(0),
+            reread_ns: AtomicU64::new(0),
         })
     }
 
@@ -293,7 +240,12 @@ impl HostPager {
     }
 
     /// Declare where one block's bytes live. Called once per block at load; a block must be
-    /// registered before it can be pinned.
+    /// registered before it can be pinned. Registering an id again with the same descriptor
+    /// changes nothing.
+    ///
+    /// # Errors
+    /// For a block larger than a slot, and for an id already registered with another descriptor:
+    /// a resident slot holds the bytes of the one it was filled from.
     pub fn register(&self, desc: BlockDesc) -> Result<()> {
         let n = desc.nbytes();
         if n > self.slot_bytes {
@@ -302,38 +254,82 @@ impl HostPager {
                 desc.id, self.slot_bytes
             )));
         }
-        self.inner.lock().unwrap().descs.insert(desc.id, desc);
+        match self.lock().descs.entry(desc.id) {
+            Entry::Vacant(v) => {
+                v.insert(desc);
+            }
+            Entry::Occupied(o) if *o.get() == desc => {}
+            Entry::Occupied(_) => {
+                return Err(Error::backend(format!(
+                    "host pager: block {} is already registered with other extents",
+                    desc.id
+                )));
+            }
+        }
         Ok(())
     }
 
     /// How many bytes `id` occupies, or `None` if it was never registered. A tier above sizes its
     /// own slot against this rather than re-deriving the group's byte total from the model.
     pub fn block_bytes(&self, id: BlockId) -> Option<usize> {
-        self.inner
-            .lock()
-            .unwrap()
-            .descs
-            .get(&id)
-            .map(|d| d.nbytes())
+        self.lock().descs.get(&id).map(|d| d.nbytes())
+    }
+
+    /// Record this tier's residency calls into `file` (`paging.trace`; see
+    /// [`crate::pager::trace`]), labelled `label` with `n_blocks` blocks. Call it before the first
+    /// pin or fill. An arena-less ([`Self::stream_only`]) tier records nothing: its pager is never
+    /// called.
+    pub fn trace_to(
+        &self,
+        file: &Arc<crate::pager::trace::TraceFile>,
+        label: String,
+        n_blocks: usize,
+    ) -> Result<()> {
+        if !self.caches() {
+            return Ok(());
+        }
+        let info = crate::pager::trace::PoolInfo {
+            tier: crate::pager::trace::Tier::Dram,
+            label,
+            n_blocks,
+        };
+        Ok(self.lock().pager.trace_to(file, info)?)
+    }
+
+    /// Flush this tier's trace, if it has one (see [`Pager::flush_trace`]).
+    pub fn flush_trace(&self) -> Result<()> {
+        Ok(self.lock().pager.flush_trace()?)
     }
 
     /// Open a new touch batch — same meaning as [`Pager::begin_batch`].
     pub fn begin_batch(&self) {
-        self.inner.lock().unwrap().pager.begin_batch();
+        self.lock().pager.begin_batch();
     }
 
     pub fn stats(&self) -> HostPagerStats {
         HostPagerStats {
-            pager: self.inner.lock().unwrap().pager.stats(),
+            pager: self.lock().pager.stats(),
             reads: self.reads.load(Ordering::Relaxed),
             bytes_read: self.bytes_read.load(Ordering::Relaxed),
             streamed: self.streamed.load(Ordering::Relaxed),
+            read_ns: self.read_ns.load(Ordering::Relaxed),
+            rereads: self.rereads.load(Ordering::Relaxed),
+            reread_ns: self.reread_ns.load(Ordering::Relaxed),
         }
+    }
+
+    /// Read `desc` from the tier below into `dst`, timing it into `read_ns`. Returns the time.
+    fn read_below(&self, desc: &BlockDesc, dst: &mut [u8]) -> Result<u64> {
+        let t = std::time::Instant::now();
+        let r = self.io.read_block(desc, dst);
+        let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.read_ns.fetch_add(ns, Ordering::Relaxed);
+        r.map(|()| ns)
     }
 
     /// Bytes this tier's arena occupies.
     pub fn arena_bytes(&self) -> usize {
-        self.arena.total
+        self.arena.total()
     }
 
     /// One slot's byte stride — every block in this pager is at most this large.
@@ -363,24 +359,26 @@ impl HostPager {
             )));
         }
         let (slot, desc) = loop {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock();
             if !inner.descs.contains_key(&id) {
                 return Err(Error::backend(format!(
                     "host pager: block {id} was never registered"
                 )));
             }
-            // Resident and readable? Take the pin and go.
-            if inner.state.get(&id) == Some(&SlotState::Ready) {
-                if let Some(slot) = inner.pager.pin_if_resident(id) {
-                    return Ok(self.pinned(id, slot, &inner));
-                }
-            }
             // Being filled by someone else: wait for them rather than read a half-written slot.
             if inner.state.get(&id) == Some(&SlotState::Loading) {
-                let _unused = self.ready.wait(inner).unwrap();
+                self.wait_for_fill(inner);
                 continue;
             }
+            // A hit goes through `resolve_and_pin` too, not the hit-only probe: it is what applies
+            // `insert` to a hit, and without it the LRU order is admission order.
             match inner.pager.resolve_and_pin(id, insert) {
+                // Resident and readable: take the pin and go.
+                Some(Resolution::Hit { slot })
+                    if inner.state.get(&id) == Some(&SlotState::Ready) =>
+                {
+                    return Ok(self.pinned(id, slot, &inner));
+                }
                 Some(Resolution::Hit { slot }) => {
                     // Resident with no state entry cannot happen: state and residency are set
                     // together under this lock. Treat it as a fill to re-establish the invariant
@@ -402,11 +400,14 @@ impl HostPager {
                          cannot be admitted. Raise the host paging budget (paging.dram) — it must \
                          hold at least one working set per concurrent request.",
                         inner.pager.n_slots()
-                    )))
+                    )));
                 }
             }
         };
 
+        // Taken first, so nothing between here and `Ready` — the slot arithmetic included — can
+        // unwind past a `Loading` block.
+        let claim = Claim { pager: self, id };
         // Fill outside the lock: this is disk I/O, and holding the residency lock across it would
         // stall every other block's hit. The claim on `slot` is exclusive per the module doc (the
         // block is `Loading` and pinned by this thread), which is what makes the write sound.
@@ -415,37 +416,28 @@ impl HostPager {
         // `slot` and pinned it. A pinned block is never an eviction victim, so no other thread can
         // be handed this slot; a thread wanting this same block sees `Loading` and waits instead of
         // reading. That makes this `&mut` the only reference to these bytes for its whole life,
-        // which ends before the state flips to `Ready` below. `len <= slot_bytes` per `register`.
+        // which ends before the state flips to `Ready` below. The pager hands out only slots of
+        // the arena's count, and `len <= slot_bytes` per `register`.
         let dst = unsafe { std::slice::from_raw_parts_mut(self.arena.slot_ptr(slot, len), len) };
-        let read = self.io.read_block(&desc, dst);
-        let mut inner = self.inner.lock().unwrap();
-        match read {
-            Ok(()) => {
-                inner.state.insert(id, SlotState::Ready);
-                self.reads.fetch_add(1, Ordering::Relaxed);
-                self.bytes_read.fetch_add(len as u64, Ordering::Relaxed);
-                let pin = self.pinned(id, slot, &inner);
-                drop(inner);
-                self.ready.notify_all();
-                Ok(pin)
-            }
-            Err(e) => {
-                // Drop the failed block entirely: leaving it resident would serve a partly-written
-                // slot to the next caller, and leaving it `Loading` would park every waiter for
-                // good. The pin taken by `resolve_and_pin` goes with it.
-                inner.state.remove(&id);
-                inner.pager.unpin(id);
-                inner.pager.evict(id);
-                drop(inner);
-                self.ready.notify_all();
-                Err(e)
-            }
+        let ns = self.read_below(&desc, dst)?;
+        std::mem::forget(claim);
+        let mut inner = self.lock();
+        inner.state.insert(id, SlotState::Ready);
+        if !inner.read_once.insert(id) {
+            self.rereads.fetch_add(1, Ordering::Relaxed);
+            self.reread_ns.fetch_add(ns, Ordering::Relaxed);
         }
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.bytes_read.fetch_add(len as u64, Ordering::Relaxed);
+        let pin = self.pinned(id, slot, &inner);
+        drop(inner);
+        self.ready.notify_all();
+        Ok(pin)
     }
 
     /// Deliver `id`'s bytes into `dst`, admitting the block only while the arena has room.
     ///
-    /// The PARTITION shape of the tier (`docs/disk-streaming-plan.md` §3.6), for a caller that
+    /// The PARTITION shape of the tier (`docs/internals/disk-streaming.md` §3.6), for a caller that
     /// copies the bytes straight out — a GPU staging ring — rather than reading the slot in place:
     ///
     /// - resident: copied out of the arena, nothing read;
@@ -453,7 +445,7 @@ impl HostPager {
     ///   copied out. The arena fills once;
     /// - otherwise: read STRAIGHT into `dst`, residency untouched.
     ///
-    /// The "has missed before" condition is the admission doorkeeper ([`Inner::missed_once`]) and it
+    /// The "has missed before" condition is the admission doorkeeper (`Inner::missed_once`) and it
     /// is what keeps the arena from filling with the tier above's permanently-resident prefix.
     ///
     /// That last case is why this exists. Admitting by eviction would spend the copy AND evict a
@@ -467,27 +459,38 @@ impl HostPager {
     ///
     /// There is no insertion-policy argument because nothing would read it: the LRU order exists to
     /// choose a victim, and this never has one. A caller that mixed this with [`Self::pin`] on one
-    /// pager would make the order matter again — nothing does, and the cold-end insert below is the
-    /// conservative choice if one ever did.
+    /// pager would make the order matter again — nothing does (a background reader beside pinning
+    /// callers uses [`Self::read`] instead), and the cold-end insert below is the conservative
+    /// choice if one ever did.
+    ///
+    /// While it copies a hit out, or reads an admitted block, this call holds a pin on the block,
+    /// so it counts towards the floor [`Self::new`] states as one more concurrent caller.
     pub fn fill(&self, id: BlockId, dst: &mut [u8]) -> Result<Fill> {
         // `(admitted slot, descriptor)` — the slot is `None` when this call will stream.
         let (slot, desc) = loop {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock();
             let Some(desc) = inner.descs.get(&id).cloned() else {
                 return Err(Error::backend(format!(
                     "host pager: block {id} was never registered"
                 )));
             };
-            if inner.state.get(&id) == Some(&SlotState::Ready) {
-                if let Some(slot) = inner.pager.pin_if_resident(id) {
-                    let pin = self.pinned(id, slot, &inner);
-                    drop(inner); // copy out of the arena without holding every other block's lock
-                    dst[..pin.len()].copy_from_slice(&pin);
-                    return Ok(Fill::Hit);
-                }
+            let n = desc.nbytes();
+            if dst.len() < n {
+                return Err(Error::backend(format!(
+                    "host pager: block {id} is {n} bytes, its destination {}",
+                    dst.len()
+                )));
+            }
+            if inner.state.get(&id) == Some(&SlotState::Ready)
+                && let Some(slot) = inner.pager.pin_if_resident(id)
+            {
+                let pin = self.pinned(id, slot, &inner);
+                drop(inner); // copy out of the arena without holding every other block's lock
+                dst[..pin.len()].copy_from_slice(&pin);
+                return Ok(Fill::Hit);
             }
             if inner.state.get(&id) == Some(&SlotState::Loading) {
-                let _unused = self.ready.wait(inner).unwrap();
+                self.wait_for_fill(inner);
                 continue;
             }
             // Room to admit, and has this block earned admission? Only a FREE slot counts —
@@ -514,43 +517,94 @@ impl HostPager {
         let Some(slot) = slot else {
             // Streamed: no arena involvement at all, so no lock and no residency change.
             let n = desc.nbytes();
-            self.io.read_block(&desc, &mut dst[..n])?;
+            self.read_below(&desc, &mut dst[..n])?;
             self.reads.fetch_add(1, Ordering::Relaxed);
             self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
             self.streamed.fetch_add(1, Ordering::Relaxed);
             return Ok(Fill::Streamed);
         };
+        // See `pin`: claimed before anything that can unwind.
+        let claim = Claim { pager: self, id };
 
         // Admitting: fill the slot outside the lock, exactly as `pin` does and under the same
         // exclusivity argument (this thread set `Loading` and holds the pin).
         let n = desc.nbytes();
         // SAFETY: see `pin`'s fill — identical claim, identical proof.
         let arena = unsafe { std::slice::from_raw_parts_mut(self.arena.slot_ptr(slot, n), n) };
-        let read = self.io.read_block(&desc, arena);
-        let mut inner = self.inner.lock().unwrap();
-        match read {
-            Ok(()) => {
-                inner.state.insert(id, SlotState::Ready);
-                self.reads.fetch_add(1, Ordering::Relaxed);
-                self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
-                // The guard adopts the pin `resolve_and_pin` took and releases it on drop, so the
-                // copy below runs with the slot un-evictable and nothing is released twice.
-                let pin = self.pinned(id, slot, &inner);
-                drop(inner);
-                dst[..n].copy_from_slice(&pin);
-                drop(pin);
-                self.ready.notify_all();
-                Ok(Fill::Admitted)
+        self.read_below(&desc, arena)?;
+        std::mem::forget(claim);
+        let mut inner = self.lock();
+        inner.state.insert(id, SlotState::Ready);
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+        // The guard adopts the pin `resolve_and_pin` took and releases it on drop, so the copy
+        // below runs with the slot un-evictable and nothing is released twice.
+        let pin = self.pinned(id, slot, &inner);
+        drop(inner);
+        // Notify parked waiters as soon as the slot is `Ready` and the lock is released, before
+        // copying into `dst`, so an unwind during the copy can never deadlock waiters.
+        self.ready.notify_all();
+        dst[..n].copy_from_slice(&pin);
+        drop(pin);
+        Ok(Fill::Admitted)
+    }
+
+    /// Deliver `id`'s bytes into `dst` without taking a slot or a pin: a resident block is copied
+    /// out of the arena ([`Fill::Hit`], moving no counter), any other is read straight into `dst`
+    /// ([`Fill::Streamed`]) and stays unresident, whether or not it has missed before.
+    ///
+    /// For a caller running BESIDE this tier's pinning callers whose bytes are never asked for
+    /// here again — the VRAM pager's background fill reader, whose blocks the arena above keeps
+    /// for good. Because it holds no pin, it adds nothing to the floor [`Self::new`] states and
+    /// can never make a [`Self::pin`] find every slot pinned; because it admits nothing, it keeps
+    /// no copy here at all.
+    ///
+    /// The hit copy runs under the residency lock instead of under a pin, so a concurrent
+    /// [`Self::pin`] waits for it (one block's memcpy) rather than failing. `dst` must be at least
+    /// the block's length; only that prefix is written.
+    pub fn read(&self, id: BlockId, dst: &mut [u8]) -> Result<Fill> {
+        let desc = loop {
+            let inner = self.lock();
+            let Some(desc) = inner.descs.get(&id).cloned() else {
+                return Err(Error::backend(format!(
+                    "host pager: block {id} was never registered"
+                )));
+            };
+            let n = desc.nbytes();
+            if dst.len() < n {
+                return Err(Error::backend(format!(
+                    "host pager: block {id} is {n} bytes, its destination {}",
+                    dst.len()
+                )));
             }
-            Err(e) => {
-                inner.state.remove(&id);
-                inner.pager.unpin(id);
-                inner.pager.evict(id);
-                drop(inner);
-                self.ready.notify_all();
-                Err(e)
+            match inner.state.get(&id) {
+                Some(SlotState::Loading) => {
+                    self.wait_for_fill(inner);
+                    continue;
+                }
+                Some(SlotState::Ready) => {
+                    if let Some(slot) = inner.pager.slot_of(id) {
+                        // SAFETY: `id` is `Ready` in `slot`, and this thread holds the lock. A slot
+                        // is written only for a `Loading` block, and only after the lock assigned
+                        // it that slot — which needs `id` evicted first, an eviction that cannot
+                        // happen while the lock is held. So no writer is active on these bytes for
+                        // as long as this reference lives (it ends before the lock drops);
+                        // concurrent `Pin` readers only read. `n <= slot_bytes` per `register`.
+                        let src = unsafe { self.arena.slot_ref(slot, n) };
+                        dst[..n].copy_from_slice(src);
+                        return Ok(Fill::Hit);
+                    }
+                    break desc;
+                }
+                None => break desc,
             }
-        }
+        };
+        let n = desc.nbytes();
+        self.read_below(&desc, &mut dst[..n])?;
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+        self.streamed.fetch_add(1, Ordering::Relaxed);
+        Ok(Fill::Streamed)
     }
 
     /// Pin `id` only if it is already resident and readable — never reads from the tier below.
@@ -563,12 +617,22 @@ impl HostPager {
         if !self.caches() {
             return None; // nothing is ever resident on an arena-less tier
         }
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         if inner.state.get(&id) != Some(&SlotState::Ready) {
             return None;
         }
         let slot = inner.pager.repin(id)?;
         Some(self.pinned(id, slot, &inner))
+    }
+
+    /// Make `id`, if resident, the next block this tier evicts: its caller is done with it for a
+    /// long while ([`Pager::demote`]). Reads nothing and frees nothing; a pin held on it still
+    /// protects it, and a later pin finds it resident if nothing needed its slot first.
+    pub fn demote(&self, id: BlockId) {
+        if !self.caches() {
+            return; // nothing is ever resident on an arena-less tier
+        }
+        self.lock().pager.demote(id);
     }
 
     /// Build the `Pin` for an already-pinned, `Ready` block. Takes the guard by reference to make
@@ -586,7 +650,38 @@ impl HostPager {
     }
 
     fn unpin(&self, id: BlockId) {
-        self.inner.lock().unwrap().pager.unpin(id);
+        // Poison-tolerant: `Pin::drop` also runs while unwinding, where a second panic would abort.
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pager
+            .unpin(id);
+    }
+}
+
+/// A `Loading` claim on a slot whose fill has not completed. Forgotten once the read succeeds;
+/// dropped — on an `Err` from the read or a panic out of it alike — it drops the block entirely:
+/// leaving it resident would serve a partly-written slot to the next caller, and leaving it
+/// `Loading` would park every waiter on `ready` for good. The pin `resolve_and_pin` took goes with
+/// it.
+struct Claim<'a> {
+    pager: &'a HostPager,
+    id: BlockId,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        // Poison-tolerant: this also runs while unwinding, where a second panic would abort.
+        let mut inner = self
+            .pager
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        inner.state.remove(&self.id);
+        inner.pager.unpin(self.id);
+        inner.pager.evict(self.id);
+        drop(inner);
+        self.pager.ready.notify_all();
     }
 }
 
@@ -623,469 +718,5 @@ impl Drop for Pin<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::blockio::BlockExtent;
-    use std::sync::atomic::AtomicUsize;
-
-    /// `plan_slots` returns one entry per input class, POSITIONALLY. Both callers index the result
-    /// against their own class list — the Vulkan session pairs entry `i` with VRAM pool `i` — so a
-    /// result that were sorted, filtered or compacted would attach each pool to another pool's host
-    /// arena: the wrong slot stride, the wrong block set, and no error anywhere.
-    #[test]
-    fn plan_slots_answers_in_the_order_it_was_asked() {
-        // Deliberately not in seating order: the middle class dominates the bytes.
-        let classes = [(1 << 20, 2), (8 << 20, 16), (4 << 20, 1)];
-        let slots = plan_slots(256 << 20, &classes);
-        assert_eq!(slots.len(), classes.len());
-        for (i, (&n, &(slot_bytes, n_blocks))) in slots.iter().zip(&classes).enumerate() {
-            assert!(
-                n <= n_blocks,
-                "class {i} got {n} slots for {n_blocks} blocks of {slot_bytes}B"
-            );
-        }
-        // The dominant class is the one that got the slots, and it is still at index 1.
-        assert!(
-            slots[1] > slots[0] && slots[1] > slots[2],
-            "the dominant class did not get the largest share: {slots:?}"
-        );
-    }
-
-    /// Seating is decided by each class's total bytes, not by where the caller happened to list it:
-    /// permuting the input permutes the answer and changes nothing else. Without this, the split a
-    /// model gets would depend on tensor enumeration order.
-    #[test]
-    fn plan_slots_is_independent_of_the_input_order() {
-        let classes = [(1 << 20, 3), (8 << 20, 9), (2 << 20, 5)];
-        let base = plan_slots(48 << 20, &classes);
-        let permuted: Vec<(usize, usize)> = vec![classes[2], classes[0], classes[1]];
-        let got = plan_slots(48 << 20, &permuted);
-        assert_eq!(
-            got,
-            vec![base[2], base[0], base[1]],
-            "a reordered input changed the split: {base:?} vs {got:?}"
-        );
-    }
-
-    /// A budget that cannot seat one block of any class buys nothing — the caller keeps the path it
-    /// had, rather than being handed a pool it cannot use.
-    #[test]
-    fn plan_slots_seats_nothing_it_cannot_afford() {
-        assert_eq!(plan_slots(1 << 10, &[(1 << 20, 4)]), vec![0]);
-        assert_eq!(plan_slots(0, &[(1 << 20, 4)]), vec![0]);
-        assert!(plan_slots(1 << 30, &[]).is_empty());
-    }
-
-    /// A `BlockIo` with no file behind it: block `id` is `nbytes` copies of `id as u8`, so a slot
-    /// filled from the wrong descriptor, or read at the wrong offset, is a value mismatch.
-    struct FakeIo {
-        reads: AtomicUsize,
-        fail_on: Option<BlockId>,
-        delay: Option<std::time::Duration>,
-    }
-
-    impl FakeIo {
-        fn new() -> Self {
-            Self {
-                reads: AtomicUsize::new(0),
-                fail_on: None,
-                delay: None,
-            }
-        }
-    }
-
-    impl BlockIo for FakeIo {
-        fn read_block(&self, desc: &BlockDesc, dst: &mut [u8]) -> Result<()> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            if let Some(d) = self.delay {
-                std::thread::sleep(d);
-            }
-            if self.fail_on == Some(desc.id) {
-                return Err(Error::backend(format!("injected failure on {}", desc.id)));
-            }
-            let n = desc.nbytes();
-            dst[..n].fill(desc.id as u8);
-            Ok(())
-        }
-    }
-
-    fn desc(id: BlockId, len: usize) -> BlockDesc {
-        BlockDesc {
-            id,
-            extents: vec![BlockExtent {
-                offset: id as u64 * len as u64,
-                len,
-            }],
-        }
-    }
-
-    fn pager_with(n_slots: usize, len: usize, io: Arc<FakeIo>, ids: &[BlockId]) -> HostPager {
-        let p = HostPager::new(n_slots, len, io).expect("host pager");
-        for &id in ids {
-            p.register(desc(id, len)).expect("register");
-        }
-        p
-    }
-
-    /// The property every other test rests on: a pin's bytes are the block's OWN bytes, before and
-    /// after the slot has been recycled for something else.
-    #[test]
-    fn a_pin_reads_the_blocks_own_bytes_across_eviction() {
-        let io = Arc::new(FakeIo::new());
-        let p = pager_with(2, 64, io.clone(), &[1, 2, 3]);
-        for id in [1u32, 2, 3, 1, 2, 3] {
-            let pin = p.pin(id, Insert::Mru).expect("pin");
-            assert_eq!(
-                &pin[..],
-                &vec![id as u8; 64][..],
-                "block {id} read wrong bytes"
-            );
-        }
-        // 2 slots, 3 blocks, cyclic: every access after the first pass is a miss, and each one
-        // must have re-read rather than served the evicted block's stale slot.
-        assert!(io.reads.load(Ordering::SeqCst) >= 6);
-    }
-
-    /// A hit must not touch the tier below at all — the entire point of the tier.
-    #[test]
-    fn a_hit_does_not_read() {
-        let io = Arc::new(FakeIo::new());
-        let p = pager_with(4, 32, io.clone(), &[7]);
-        drop(p.pin(7, Insert::Mru).expect("pin"));
-        assert_eq!(io.reads.load(Ordering::SeqCst), 1);
-        drop(p.pin(7, Insert::Mru).expect("pin"));
-        drop(p.pin(7, Insert::Mru).expect("pin"));
-        assert_eq!(
-            io.reads.load(Ordering::SeqCst),
-            1,
-            "a hit re-read the block"
-        );
-        let s = p.stats();
-        assert_eq!((s.pager.hits, s.pager.misses), (2, 1));
-        assert_eq!((s.reads, s.bytes_read), (1, 32));
-    }
-
-    /// A held pin survives a sweep that would otherwise evict it, and still reads its own bytes
-    /// afterwards — the guarantee a CPU kernel holding a weight for a whole op depends on.
-    #[test]
-    fn a_held_pin_survives_a_sweep_over_the_whole_cache() {
-        let io = Arc::new(FakeIo::new());
-        let p = pager_with(3, 16, io, &[1, 2, 3, 4, 5, 6]);
-        let held = p.pin(1, Insert::Cold).expect("pin");
-        for id in [2u32, 3, 4, 5, 6] {
-            drop(p.pin(id, Insert::Cold).expect("pin"));
-        }
-        assert_eq!(&held[..], &[1u8; 16][..], "the pinned slot was overwritten");
-    }
-
-    /// Exhaustion is an error naming the knob, not an eviction of someone's live bytes.
-    #[test]
-    fn all_slots_pinned_is_a_named_error() {
-        let io = Arc::new(FakeIo::new());
-        let p = pager_with(2, 16, io, &[1, 2, 3]);
-        let _a = p.pin(1, Insert::Mru).expect("pin");
-        let _b = p.pin(2, Insert::Mru).expect("pin");
-        let err = p.pin(3, Insert::Mru).expect_err("must refuse");
-        assert!(err.to_string().contains("paging.dram"), "unexpected: {err}");
-        // Releasing one pin makes the same call succeed.
-        drop(_a);
-        assert_eq!(&p.pin(3, Insert::Mru).expect("pin")[..], &[3u8; 16][..]);
-    }
-
-    /// A failed read must propagate AND leave nothing behind: the next attempt re-reads instead of
-    /// serving the half-written slot, and the pin taken for the fill is released.
-    #[test]
-    fn a_failed_read_leaves_no_resident_block() {
-        let io = Arc::new(FakeIo {
-            reads: AtomicUsize::new(0),
-            fail_on: Some(2),
-            delay: None,
-        });
-        let p = pager_with(2, 16, io.clone(), &[1, 2]);
-        let err = p.pin(2, Insert::Mru).expect_err("injected failure");
-        assert!(err.to_string().contains("injected failure"));
-        assert_eq!(p.stats().pager.hits, 0);
-        // The slot is free again: a different block can take it, and retrying block 2 re-reads.
-        assert_eq!(&p.pin(1, Insert::Mru).expect("pin")[..], &[1u8; 16][..]);
-        let before = io.reads.load(Ordering::SeqCst);
-        assert!(p.pin(2, Insert::Mru).is_err());
-        assert_eq!(
-            io.reads.load(Ordering::SeqCst),
-            before + 1,
-            "a failed block must be re-read, not served from its slot"
-        );
-    }
-
-    /// `try_pin` never reads and never admits.
-    #[test]
-    fn try_pin_is_hit_only() {
-        let io = Arc::new(FakeIo::new());
-        let p = pager_with(2, 16, io.clone(), &[1]);
-        assert!(p.try_pin(1).is_none());
-        assert_eq!(io.reads.load(Ordering::SeqCst), 0, "try_pin read the block");
-        drop(p.pin(1, Insert::Mru).expect("pin"));
-        assert_eq!(&p.try_pin(1).expect("now resident")[..], &[1u8; 16][..]);
-    }
-
-    /// Concurrent readers of the SAME block: exactly one fill happens, the other threads wait for
-    /// it rather than reading a half-written slot, and every one of them sees complete bytes.
-    #[test]
-    fn concurrent_pins_of_one_block_fill_once() {
-        let io = Arc::new(FakeIo {
-            reads: AtomicUsize::new(0),
-            fail_on: None,
-            delay: Some(std::time::Duration::from_millis(20)),
-        });
-        let p = Arc::new(pager_with(4, 4096, io.clone(), &[5]));
-        std::thread::scope(|s| {
-            for _ in 0..8 {
-                let p = Arc::clone(&p);
-                s.spawn(move || {
-                    let pin = p.pin(5, Insert::Mru).expect("pin");
-                    assert_eq!(&pin[..], &vec![5u8; 4096][..], "torn or unfilled slot");
-                });
-            }
-        });
-        assert_eq!(
-            io.reads.load(Ordering::SeqCst),
-            1,
-            "the block was filled more than once"
-        );
-    }
-
-    /// Concurrent readers of DIFFERENT blocks must not serialize behind one another's I/O and must
-    /// each get their own bytes — the case the per-slot pointer access exists for.
-    #[test]
-    fn concurrent_pins_of_distinct_blocks_are_independent() {
-        let io = Arc::new(FakeIo {
-            reads: AtomicUsize::new(0),
-            fail_on: None,
-            delay: Some(std::time::Duration::from_millis(5)),
-        });
-        let ids: Vec<BlockId> = (0..8).collect();
-        let p = Arc::new(pager_with(8, 512, io, &ids));
-        std::thread::scope(|s| {
-            for id in ids {
-                let p = Arc::clone(&p);
-                s.spawn(move || {
-                    for _ in 0..4 {
-                        let pin = p.pin(id, Insert::Mru).expect("pin");
-                        assert_eq!(
-                            &pin[..],
-                            &vec![id as u8; 512][..],
-                            "block {id} got other bytes"
-                        );
-                    }
-                });
-            }
-        });
-    }
-
-    /// `try_pin` must not move the counters. The CPU read path calls it once per op on top of the
-    /// pin the op's pre-step already took, so counting it would add exactly one hit per access:
-    /// a cache thrashing at 0% would report ~50%, and a perfect one 100% — the number stops
-    /// distinguishing the two cases it exists to distinguish.
-    #[test]
-    fn try_pin_does_not_move_the_counters() {
-        let io = Arc::new(FakeIo::new());
-        let p = pager_with(2, 32, io, &[1]);
-        drop(p.pin(1, Insert::Mru).expect("pin")); // 1 miss
-        let before = p.stats().pager;
-        for _ in 0..10 {
-            drop(p.try_pin(1).expect("resident"));
-        }
-        assert!(p.try_pin(999).is_none());
-        let after = p.stats().pager;
-        assert_eq!(
-            (after.hits, after.misses),
-            (before.hits, before.misses),
-            "re-borrowing a pinned block is not a residency decision"
-        );
-    }
-
-    /// `fill`'s three outcomes, each forced and each identified — and the bytes are the block's own
-    /// in all three, which is what a caller staging them into a GPU ring depends on.
-    ///
-    /// Admission needs a SECOND miss, so the first pass over a block set streams entirely and the
-    /// arena fills on the second.
-    #[test]
-    fn fill_admits_on_the_second_miss_then_streams_when_full() {
-        let io = Arc::new(FakeIo::new());
-        let p = pager_with(2, 16, io.clone(), &[1, 2, 3]);
-        let mut dst = [0u8; 16];
-
-        // First sight of each block: streamed, arena untouched.
-        for id in [1u32, 2, 3] {
-            assert_eq!(p.fill(id, &mut dst).unwrap(), Fill::Streamed);
-            assert_eq!(&dst, &[id as u8; 16]);
-        }
-        assert_eq!(p.stats().pager.misses, 0, "nothing may be admitted yet");
-
-        // Second sight: admitted until the two slots are gone, then streamed again.
-        assert_eq!(p.fill(1, &mut dst).unwrap(), Fill::Admitted);
-        assert_eq!(dst, [1u8; 16]);
-        assert_eq!(p.fill(2, &mut dst).unwrap(), Fill::Admitted);
-        assert_eq!(dst, [2u8; 16]);
-        // Arena full: block 3 must NOT evict either resident block, and must still deliver.
-        assert_eq!(p.fill(3, &mut dst).unwrap(), Fill::Streamed);
-        assert_eq!(dst, [3u8; 16]);
-        // Re-asking for a resident block is a hit that reads nothing.
-        let before = io.reads.load(Ordering::SeqCst);
-        assert_eq!(p.fill(1, &mut dst).unwrap(), Fill::Hit);
-        assert_eq!(dst, [1u8; 16]);
-        assert_eq!(
-            io.reads.load(Ordering::SeqCst),
-            before,
-            "a hit read the file"
-        );
-
-        let s = p.stats();
-        assert_eq!(s.pager.evictions, 0, "a full arena must stream, not evict");
-        assert_eq!((s.reads, s.streamed), (6, 4));
-        assert_eq!(s.bytes_read, 96);
-    }
-
-    /// The doorkeeper's whole purpose: a block the tier ABOVE keeps resident calls down exactly
-    /// once, and must never take an arena slot — otherwise the arena fills with blocks that can
-    /// never be hit again. Measured on Qwen3-14B before this rule: 4 of 9 slots per pool dead.
-    ///
-    /// Modelled here as a tier above that keeps block 1 after its first miss (so 1 is never filled
-    /// again) while blocks 2 and 3 keep coming back.
-    #[test]
-    fn a_block_the_tier_above_keeps_never_takes_a_slot() {
-        let io = Arc::new(FakeIo::new());
-        let p = pager_with(2, 16, io, &[1, 2, 3]);
-        let mut dst = [0u8; 16];
-
-        // Pass 1: everything misses down to here.
-        for id in [1u32, 2, 3] {
-            assert_eq!(p.fill(id, &mut dst).unwrap(), Fill::Streamed);
-        }
-        // Passes 2 and 3: block 1 is resident above and never calls down again.
-        for _ in 0..2 {
-            for id in [2u32, 3] {
-                p.fill(id, &mut dst).unwrap();
-                assert_eq!(&dst, &[id as u8; 16]);
-            }
-        }
-        // Both slots went to the blocks that kept coming back, not to block 1.
-        assert_eq!(p.fill(2, &mut dst).unwrap(), Fill::Hit);
-        assert_eq!(p.fill(3, &mut dst).unwrap(), Fill::Hit);
-    }
-
-    /// Streaming past a full arena must not disturb what the arena holds — that is the whole point
-    /// of not evicting, and a slot quietly overwritten by a streamed block would be silent garbage.
-    #[test]
-    fn a_streamed_block_leaves_the_resident_set_alone() {
-        let io = Arc::new(FakeIo::new());
-        let p = pager_with(2, 16, io, &[1, 2, 3, 4, 5]);
-        let mut dst = [0u8; 16];
-        // Two passes: the first only arms the doorkeeper, the second seats 1 and 2.
-        for id in [1u32, 2, 1, 2] {
-            p.fill(id, &mut dst).unwrap();
-        }
-        for id in [3u32, 4, 5, 3, 4, 5] {
-            assert_eq!(p.fill(id, &mut dst).unwrap(), Fill::Streamed);
-            assert_eq!(
-                &dst, &[id as u8; 16],
-                "streamed block {id} read wrong bytes"
-            );
-        }
-        for id in [1u32, 2] {
-            assert_eq!(p.fill(id, &mut dst).unwrap(), Fill::Hit);
-            assert_eq!(&dst, &[id as u8; 16], "resident block {id} was disturbed");
-        }
-    }
-
-    /// The unified-memory shape: an arena-less tier delivers every block's own bytes, caches
-    /// nothing, and commits no host memory. Repeated asks must re-read rather than start hitting,
-    /// because there is nowhere for a hit to come from.
-    #[test]
-    fn a_stream_only_tier_reads_through_and_caches_nothing() {
-        let io = Arc::new(FakeIo::new());
-        let p = HostPager::stream_only(16, io.clone()).expect("stream-only");
-        for id in [1u32, 2, 3] {
-            p.register(BlockDesc {
-                id,
-                extents: vec![BlockExtent {
-                    offset: id as u64 * 16,
-                    len: 16,
-                }],
-            })
-            .expect("register");
-        }
-        assert!(!p.caches(), "a stream-only tier must not claim to cache");
-        assert_eq!(p.arena_bytes(), 0, "it must commit no host memory");
-        assert_eq!(p.n_slots(), 0);
-
-        let mut dst = [0u8; 16];
-        // Two full passes: every ask is a fresh read, and every ask gets the right bytes.
-        for _ in 0..2 {
-            for id in [1u32, 2, 3] {
-                assert_eq!(p.fill(id, &mut dst).unwrap(), Fill::Streamed);
-                assert_eq!(&dst, &[id as u8; 16], "block {id} read wrong bytes");
-            }
-        }
-        let s = p.stats();
-        assert_eq!(s.reads, 6, "every ask must reach the file");
-        assert_eq!(s.streamed, 6, "and every read must be a streamed one");
-        assert_eq!(s.pager.hits, 0, "nothing can hit with no arena");
-        assert_eq!(s.pager.evictions, 0);
-    }
-
-    /// `pin` hands out a borrow of arena bytes, so it must be REFUSED rather than return an empty
-    /// view of an arena that does not exist — that would decode as silent garbage.
-    #[test]
-    fn a_stream_only_tier_refuses_to_pin() {
-        let io = Arc::new(FakeIo::new());
-        let p = HostPager::stream_only(16, io).expect("stream-only");
-        p.register(BlockDesc {
-            id: 1,
-            extents: vec![BlockExtent { offset: 0, len: 16 }],
-        })
-        .expect("register");
-        let err = p.pin(1, Insert::Cold).expect_err("pin must be refused");
-        assert!(
-            err.to_string().contains("stream-only"),
-            "unexpected error: {err}"
-        );
-        assert!(p.try_pin(1).is_none(), "try_pin must find nothing resident");
-    }
-
-    /// A failed read leaves nothing resident on the admit path, exactly as `pin` does.
-    #[test]
-    fn a_failed_fill_leaves_no_resident_block() {
-        let io = Arc::new(FakeIo {
-            reads: AtomicUsize::new(0),
-            fail_on: Some(2),
-            delay: None,
-        });
-        let p = pager_with(2, 16, io, &[1, 2]);
-        let mut dst = [0u8; 16];
-        // The doorkeeper is armed BEFORE the read is attempted, so the first call streams and
-        // fails while still marking block 2 seen; the second is the one that admits — and it is
-        // that admitted-then-failed fill whose cleanup this test is about.
-        assert!(p.fill(2, &mut dst).is_err());
-        assert!(p.fill(2, &mut dst).is_err());
-        assert_eq!(p.stats().pager.hits, 0);
-        // The slot is free again, so block 1 admits — once its own doorkeeper miss is spent.
-        assert_eq!(p.fill(1, &mut dst).unwrap(), Fill::Streamed);
-        assert_eq!(p.fill(1, &mut dst).unwrap(), Fill::Admitted);
-    }
-
-    #[test]
-    fn an_unregistered_block_is_rejected() {
-        let io = Arc::new(FakeIo::new());
-        let p = pager_with(2, 16, io, &[1]);
-        let err = p.pin(42, Insert::Mru).expect_err("must reject");
-        assert!(err.to_string().contains("never registered"), "{err}");
-    }
-
-    #[test]
-    fn a_block_larger_than_the_slot_is_rejected_at_registration() {
-        let io = Arc::new(FakeIo::new());
-        let p = HostPager::new(2, 16, io).expect("host pager");
-        let err = p.register(desc(1, 17)).expect_err("must reject");
-        assert!(err.to_string().contains("slot stride is 16"), "{err}");
-    }
-}
+#[path = "hostpager/hostpager_tests.rs"]
+mod tests;

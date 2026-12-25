@@ -6,20 +6,18 @@
 //! The fix: [`infr_vulkan`]'s `Recorder::linear_mmv_mrow` is now the SAME shader dispatched at
 //! `rows=1` (decode) or `rows=2..16` (verify) — see `native_mmv_mrow.comp`'s header. A row's
 //! result depends only on its own `qa`/`dact`/`sact` slice, never on `rows`, so this test proves
-//! decode-shape (rows=1) and verify-shape (rows=3) agree bit-for-bit, for every dtype on the
-//! int8-decode/mrow tier — the set `native_mmv_mrow_variant_name` builds a `-DUSE_RES` rows=1 twin
-//! for: the k-quants (Q4_K, Q6_K, Q2_K, Q3_K, Q5_K) AND the legacy 32-block family (Q8_0, Q4_0,
-//! Q5_0, Q4_1, Q5_1, IQ4_NL). The legacy formats belong here for exactly the same reason Q5_K does
-//! — several of them ship PREFILL-only (`mrow_int8_prefill_dtypes`) with their decode tier off on a
-//! throughput tradeoff, but the kernels are dispatched at rows=1 the moment anyone flips one on, so
-//! the bit-identity guard has to be standing BEFORE that edit, not after it.
+//! decode-shape (rows=1) and verify-shape (rows=3 for the `m4` tier, rows=8 for the 8-row tier)
+//! agree bit-for-bit, for every dtype on the int8-decode/mrow tier — the set
+//! `native_mmv_mrow_variant_name` builds a `-DUSE_RES` rows=1 twin for: the k-quants (Q4_K, Q6_K,
+//! Q2_K, Q3_K, Q5_K), IQ4_XS, the legacy 32-block family (Q8_0, Q4_0, Q5_0, Q4_1, Q5_1, IQ4_NL),
+//! and Bonsai ternary `Q2_0` / `PQ2_0`. All formats now default to on in `mmv_mw.decode_int8`, and
+//! this test exercises the kernels directly so it guards bit-identity across every format
+//! regardless of any per-device row or user override.
 //!
 //! Q5_K is the dtype this whole invariant is NAMED after: the historical Q5_K int8 attempt wired
-//! only the verify batch, left plain decode f32-exact, and flipped greedy tokens. It now has an
-//! int8 arm in the unified kernel, so it belongs here — even though its decode tier ships OFF (a
-//! measured throughput wash; see `adapter::mmv_int8_decode_dtypes`). This test exercises the
-//! kernels directly, so it proves bit-identity regardless of that policy switch — i.e. it stays
-//! meaningful as the guard for whoever flips Q5_K on later.
+//! only the verify batch, left plain decode f32-exact, and flipped greedy tokens. It now runs on
+//! the unified int8 kernel at both decode and verify (`mmv_mw.decode_int8@q5_k` defaults to
+//! `true`), and this test proves bit-identity directly on the shaders.
 //!
 //! Before this fix, decode (m=1) dispatched a DIFFERENT kernel (`native_mmv_mw.comp`,
 //! warp-per-row `subgroupAdd`) whose cross-sub-block summation order differs from mrow's row-tile
@@ -28,12 +26,11 @@
 //! that pre-fix gap (`linear_mmv_mw` WARPS=1 vs `linear_mmv_mrow` m=3 row 0, Q4_K, same exact-
 //! equality check this file uses) measured 1481/2048 output elements differing bit-for-bit (worst
 //! abs diff 1.53e-5) — plenty to flip a greedy token. `linear_mmv_mw` itself is untouched by this
-//! fix (Intel still uses it, see adapter.rs's `unified_mmv_row1`); AMD's decode tier simply no
-//! longer calls it for these dtypes.
+//! fix; no decode tier calls it any more, on any vendor (see the adapter's `mmv_mw_choice`).
 //!
 //! Run: cargo test -p infr-vulkan --test mmv_row1_bit_identical -- --ignored --nocapture
-use infr_core::backend::{Backend, BufferUsage};
 use infr_core::DType;
+use infr_core::backend::{Backend, BufferUsage};
 use infr_vulkan::VulkanBackend;
 
 /// (bytes per block, elements per block) — the k-quants are 256-element super-blocks, the legacy
@@ -68,9 +65,16 @@ fn patch_scales(dt: DType, bi: usize, blk: &mut [u8]) {
             blk[0..2].copy_from_slice(&f16b(d));
             blk[2..4].copy_from_slice(&f16b(0.05 + (bi % 5) as f32 * 0.015));
         }
-        // Legacy 32-block family: `d` always leads; the `_1` twins carry an additive (signed) min
-        // right after it. Q8_0/Q4_0/Q5_0/IQ4_NL are single-scale.
-        DType::Q8_0 | DType::Q4_0 | DType::Q5_0 | DType::Iq4Nl => {
+        // Legacy 32-block family + Q2_0 (64-element, 18-byte) + IQ4_XS (256-element, 136-byte):
+        // `d` always leads; the `_1` twins carry an additive (signed) min right after it.
+        // Q8_0/Q4_0/Q5_0/IQ4_NL/IQ4_XS/Q2_0 are single-scale.
+        DType::Q8_0
+        | DType::Q4_0
+        | DType::Q5_0
+        | DType::Iq4Nl
+        | DType::Iq4Xs
+        | DType::Q2_0
+        | DType::Pq2_0 => {
             blk[0..2].copy_from_slice(&f16b(d));
         }
         DType::Q4_1 | DType::Q5_1 => {
@@ -104,6 +108,9 @@ fn mmv_row1_matches_mrow_row0_exact() {
         DType::Q4_1,
         DType::Q5_1,
         DType::Iq4Nl,
+        DType::Iq4Xs,
+        DType::Q2_0,
+        DType::Pq2_0,
     ] {
         for &(in_f, out_f) in &shapes {
             let (blk, belems) = blk_shape(dt);
@@ -120,45 +127,13 @@ fn mmv_row1_matches_mrow_row0_exact() {
             be.upload(w.as_ref(), &wsrc).unwrap();
             let nblk = in_f / 32;
 
-            let m = 3usize;
-            let xs: Vec<f32> = (0..m * in_f)
+            let max_m = 8usize;
+            let xs: Vec<f32> = (0..max_m * in_f)
                 .map(|i| ((i % 97) as f32 - 48.0) * 0.021 + ((i % 13) as f32) * 0.004)
                 .collect();
-            let x = be.alloc(m * in_f * 4, BufferUsage::Activations).unwrap();
-            be.upload(x.as_ref(), bytemuck::cast_slice(&xs)).unwrap();
-            let qa_m = be.alloc(m * in_f, BufferUsage::Activations).unwrap();
-            let dact_m = be.alloc(m * nblk * 2, BufferUsage::Activations).unwrap();
-            let sact_m = be.alloc(m * nblk * 2, BufferUsage::Activations).unwrap();
-            let y_verify = be.alloc(m * out_f * 4, BufferUsage::Activations).unwrap();
-            let rec = be.recorder().unwrap();
-            rec.quant_q8(
-                x.as_ref(),
-                qa_m.as_ref(),
-                dact_m.as_ref(),
-                sact_m.as_ref(),
-                m,
-                in_f,
-            );
-            rec.linear_mmv_mrow(
-                dt,
-                w.as_ref(),
-                0,
-                qa_m.as_ref(),
-                dact_m.as_ref(),
-                sact_m.as_ref(),
-                None,
-                y_verify.as_ref(),
-                m,
-                in_f,
-                out_f,
-            );
-            rec.finish().unwrap();
-            let mut verify_bytes = vec![0u8; m * out_f * 4];
-            be.download(y_verify.as_ref(), &mut verify_bytes).unwrap();
-            let verify_row0 = bytemuck::cast_slice::<u8, f32>(&verify_bytes)[0..out_f].to_vec();
 
-            // Decode-shape: rows=1, same row-0 activation, quantized independently (as the real
-            // decode call site does — a fresh quant_q8 over just that row).
+            // Decode-shape: rows=1, row-0 activation, quantized independently (as the real decode
+            // call site does — a fresh quant_q8 over just that row).
             let x0 = be.alloc(in_f * 4, BufferUsage::Activations).unwrap();
             be.upload(x0.as_ref(), bytemuck::cast_slice(&xs[0..in_f]))
                 .unwrap();
@@ -193,20 +168,60 @@ fn mmv_row1_matches_mrow_row0_exact() {
             be.download(y_decode.as_ref(), &mut decode_bytes).unwrap();
             let decode = bytemuck::cast_slice::<u8, f32>(&decode_bytes);
 
-            let mut n_diff = 0usize;
-            for (o, (&d, &v)) in decode.iter().zip(verify_row0.iter()).enumerate() {
-                if d.to_bits() != v.to_bits() {
-                    n_diff += 1;
-                    if n_diff <= 3 {
-                        eprintln!("  {dt:?} in{in_f} out{out_f}: col {o} decode={d} verify={v}");
+            // Verify-shape: m=3 exercises the narrow `-DMRV=4` (`m4`) builds; m=8 exercises the
+            // 8-row builds. Both must match decode (rows=1) bit-for-bit on row 0.
+            for m in [3usize, 8] {
+                let x = be.alloc(m * in_f * 4, BufferUsage::Activations).unwrap();
+                be.upload(x.as_ref(), bytemuck::cast_slice(&xs[0..m * in_f]))
+                    .unwrap();
+                let qa_m = be.alloc(m * in_f, BufferUsage::Activations).unwrap();
+                let dact_m = be.alloc(m * nblk * 2, BufferUsage::Activations).unwrap();
+                let sact_m = be.alloc(m * nblk * 2, BufferUsage::Activations).unwrap();
+                let y_verify = be.alloc(m * out_f * 4, BufferUsage::Activations).unwrap();
+                let rec = be.recorder().unwrap();
+                rec.quant_q8(
+                    x.as_ref(),
+                    qa_m.as_ref(),
+                    dact_m.as_ref(),
+                    sact_m.as_ref(),
+                    m,
+                    in_f,
+                );
+                rec.linear_mmv_mrow(
+                    dt,
+                    w.as_ref(),
+                    0,
+                    qa_m.as_ref(),
+                    dact_m.as_ref(),
+                    sact_m.as_ref(),
+                    None,
+                    y_verify.as_ref(),
+                    m,
+                    in_f,
+                    out_f,
+                );
+                rec.finish().unwrap();
+                let mut verify_bytes = vec![0u8; m * out_f * 4];
+                be.download(y_verify.as_ref(), &mut verify_bytes).unwrap();
+                let verify_row0 = bytemuck::cast_slice::<u8, f32>(&verify_bytes)[0..out_f].to_vec();
+
+                let mut n_diff = 0usize;
+                for (o, (&d, &v)) in decode.iter().zip(verify_row0.iter()).enumerate() {
+                    if d.to_bits() != v.to_bits() {
+                        n_diff += 1;
+                        if n_diff <= 3 {
+                            eprintln!(
+                                "  {dt:?} in{in_f} out{out_f} m={m}: col {o} decode={d} verify={v}"
+                            );
+                        }
                     }
                 }
+                assert_eq!(
+                    n_diff, 0,
+                    "{dt:?} in_f={in_f} out_f={out_f}: decode (rows=1) and verify (rows={m}, \
+                     row 0) disagree bit-for-bit on {n_diff}/{out_f} elements"
+                );
             }
-            assert_eq!(
-                n_diff, 0,
-                "{dt:?} in_f={in_f} out_f={out_f}: decode (rows=1) and verify (rows={m}, row 0) \
-                 disagree bit-for-bit on {n_diff}/{out_f} elements"
-            );
 
             // Fused-residual decode variant: y = residual + x·Wᵀ must equal the plain decode
             // result plus a host-side add of the SAME residual values (IEEE-754 add is exact for

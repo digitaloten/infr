@@ -87,10 +87,10 @@ uint rw1(uint bo) {
 }
 
 // USE_GRID builds stage their codebook tables into `shared` memory once per workgroup
-// (grid_init() in the generated native_grids.glsl — see build.rs's gen_grids for why const-array
-// indexing is a per-invocation-scratch catastrophe on RADV/ACO). Every includer runs `GRID_INIT;`
-// at the TOP of main(): it contains a barrier(), so it must precede any early return / divergent
-// flow. Non-grid builds expand it to an empty statement — byte-identical SPIR-V.
+// (grid_init() in the generated native_grids.glsl — see build/codegen.rs's gen_grids for why
+// const-array indexing is a per-invocation-scratch catastrophe on RADV/ACO). Every includer runs
+// `GRID_INIT;` at the TOP of main(): it contains a barrier(), so it must precede any early return /
+// divergent flow. Non-grid builds expand it to an empty statement — byte-identical SPIR-V.
 #ifdef USE_GRID
 #include "native_grids.glsl"
 #define GRID_INIT grid_init()
@@ -151,7 +151,7 @@ void dqblk(uint gstart, out float v[32]) {
 // F16: contiguous IEEE half (no blocks/scale). y = unpackHalf2x16 — EXACT. Element e lives at
 // byte e*2 (packed 2-per-u32). Serves float weights that are UPLOADED as f16 (e.g. the
 // DiffusionGemma SC soft-embedding, host-built f16 [ne, vocab]) when a warptile shape needs the
-// native GEMM machinery (split-K) that the plain f16 `gemm_proj` kernel lacks.
+// native GEMM machinery (split-K) that the plain f16 `native_gemm_f16` kernel lacks.
 float dq(uint g) {
     return f16tof32(ru16(g * 2u));
 }
@@ -180,12 +180,20 @@ void dqblk(uint gstart, out float v[32]) {
 // BF16: contiguous 16-bit truncated-f32 (no blocks/scale). y = bitcast(bits << 16) — EXACT (bf16 is
 // the top 16 bits of an f32). Element e lives at byte e*2 (packed 2-per-u32).
 float dq(uint g) {
-    return uintBitsToFloat(ru16(g * 2u) << 16u);
+    uint word = NW(g >> 1u);
+    return uintBitsToFloat(((g & 1u) != 0u) ? (word & 0xFFFF0000u) : (word << 16u));
 }
 #define HAVE_DQBLK
 void dqblk(uint gstart, out float v[32]) {
     uint bo = gstart * 2u;
-    for (uint w = 0u; w < 32u; w++) { v[w] = uintBitsToFloat(ru16(bo + w * 2u) << 16u); }
+    for (uint q = 0u; q < 4u; q++) {
+        uvec4 w4 = rw4(bo + q * 16u);
+        for (uint i = 0u; i < 4u; i++) {
+            uint word = w4[i];
+            v[q * 8u + i * 2u]      = uintBitsToFloat(word << 16u);
+            v[q * 8u + i * 2u + 1u] = uintBitsToFloat(word & 0xFFFF0000u);
+        }
+    }
 }
 #endif
 
@@ -604,12 +612,13 @@ void dqblk(uint gstart, out float v[32]) {  // hf/og/d constant; hoist branch, o
 // the byte lane. This IS the ALU floor of IQ4_XS decode: bytes-vs-speed showed IQ4_XS (4.25 bpw,
 // SMALLER than Q4_K's 4.5) running 1.55-2.1x SLOWER per dispatch at matched shapes — codebook-
 // gather ALU, not DRAM bandwidth.
-const uint KV_IQ4NL_W[4] = uint[](0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);
-int kv_iq4nl(uint idx) {
-    return bitfieldExtract(int(KV_IQ4NL_W[idx >> 2u]), int((idx & 3u) << 3u), 8);
-}
+#include "kv_iq4nl.glsl"
 #endif
-#if defined(FMT_MXFP4) || defined(FMT_NVFP4)
+#if defined(FMT_MXFP4)
+// The MXFP4 nibble values, byte-packed 4-per-u32 for the reason given at KV_IQ4NL_W above.
+#include "kv_mxfp4.glsl"
+#endif
+#if defined(FMT_NVFP4)
 const int KV_MXFP4[16] = int[](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
 #endif
 #if defined(FMT_TQ1_0)
@@ -622,10 +631,14 @@ float e8m0_half(uint x) {
 }
 #endif
 #if defined(FMT_NVFP4)
+// The CPU's `ue4m3_to_fp32`: the powers of two come from `ldexp`, exact for an integer exponent
+// (unlike `exp2`, whose Vulkan bound is loose even there), and the mantissa's / 8 is the exact
+// * 0.125.
 float ue4m3(uint x) {
     if (x == 0u || x == 0x7Fu) { return 0.0; }
     uint e = (x >> 3u) & 0xFu; float man = float(x & 7u);
-    float raw = (e == 0u) ? (man * exp2(-9.0)) : ((1.0 + man / 8.0) * exp2(float(int(e) - 7)));
+    float raw = (e == 0u) ? ldexp(man, -9)
+                          : ldexp(1.0 + man * 0.125, int(e) - 7);
     return raw * 0.5;
 }
 #endif
@@ -711,7 +724,20 @@ float dq(uint g) {
     uint j = g % 32u; uint bd = (g / 32u) * 17u;
     float d = e8m0_half(rb(bd));
     uint idx = (j < 16u) ? (rb(bd + 1u + j) & 0xFu) : (rb(bd + 1u + j - 16u) >> 4u);
-    return float(KV_MXFP4[idx]) * d;
+    return float(kv_mxfp4(idx)) * d;
+}
+#define HAVE_DQBLK
+// A 32-aligned run is one whole block: scale decoded once, the 16 qs bytes (unaligned, 17-byte
+// stride) as one quad; low nibbles -> v[0..16), high nibbles -> v[16..32).
+void dqblk(uint gstart, out float v[32]) {
+    uint bd = (gstart / 32u) * 17u;
+    float d = e8m0_half(rb(bd));
+    uvec4 q = rw4(bd + 1u);
+    for (uint w = 0u; w < 16u; w++) {
+        uint byteq = (q[w >> 2u] >> ((w & 3u) * 8u)) & 0xFFu;
+        v[w] = float(kv_mxfp4(byteq & 0xFu)) * d;
+        v[w + 16u] = float(kv_mxfp4(byteq >> 4u)) * d;
+    }
 }
 #endif
 
@@ -727,17 +753,90 @@ float dq(uint g) {
 #endif
 
 #if defined(FMT_TQ1_0)
-// TQ1_0: [u8 qs[48]][u8 qh[4]][f16 d] = 54 bytes, 256 elements. Ternary via pow-3.
+// The TQ1_0 codec on TQ1_0_QK-element blocks: TQ1_0 is 256 (54 B), Prism ML's PTQ1_0 is 128
+// (28 B; its builds pass -DTQ1_0_QK=128, unsuffixed so `#if` can read it). Block:
+// [u8 qs[3·QK/16]][u8 qh[QK/64]][f16 d], ternary via pow-3: digit n of byte b is
+// ((b·3^n mod 256)·3) >> 8, y = (digit - 1) * d. qs is two runs, of QK/8 bytes then QK/16 (TQ1_0:
+// 32 + 16; PTQ1_0: 16 + 8), digit n of a run's byte m at n·(run length) + m; then qh, digit n of
+// byte h at 15·QK/16 + n·(QK/64) + h.
+#ifndef TQ1_0_QK
+#define TQ1_0_QK 256
+#endif
+#define TQ1_0_C1 (TQ1_0_QK / 8u)
+#define TQ1_0_C2 (TQ1_0_QK / 16u)
+#define TQ1_0_QH (TQ1_0_QK / 64u)
+#define TQ1_0_DOFF (TQ1_0_C1 + TQ1_0_C2 + TQ1_0_QH)
 float dq(uint g) {
-    uint p = g % 256u; uint bd = (g / 256u) * 54u;
-    float d = f16tof32(ru16(bd + 52u));
+    uint p = g % TQ1_0_QK; uint bd = (g / TQ1_0_QK) * (TQ1_0_DOFF + 2u);
+    float d = f16tof32(ru16(bd + TQ1_0_DOFF));
     uint src; uint n;
-    if (p < 160u) { n = p / 32u; src = rb(bd + (p % 32u)); }
-    else if (p < 240u) { uint pp = p - 160u; n = pp / 16u; src = rb(bd + 32u + (pp % 16u)); }
-    else { uint pp = p - 240u; n = pp / 4u; src = rb(bd + 48u + (pp % 4u)); }
+    if (p < 5u * TQ1_0_C1) { n = p / TQ1_0_C1; src = rb(bd + (p % TQ1_0_C1)); }
+    else if (p < 5u * (TQ1_0_C1 + TQ1_0_C2)) {
+        uint pp = p - 5u * TQ1_0_C1; n = pp / TQ1_0_C2; src = rb(bd + TQ1_0_C1 + (pp % TQ1_0_C2));
+    } else {
+        uint pp = p - 5u * (TQ1_0_C1 + TQ1_0_C2); n = pp / TQ1_0_QH;
+        src = rb(bd + TQ1_0_C1 + TQ1_0_C2 + (pp % TQ1_0_QH));
+    }
     uint q = (src * POW3[n]) & 0xFFu;
     uint xi = (q * 3u) >> 8u;
     return float(int(xi) - 1) * d;
+}
+#define HAVE_DQBLK
+// pow3(n), n in 0..4, without indexing POW3 by a runtime value.
+uint tq1_0_pow3(uint n) { return n < 4u ? (0x1B090301u >> (8u * n)) & 0xFFu : 81u; }
+// A 32-aligned run never leaves its block. Its elements are 8 groups of 4, each group one source
+// word (its 4 bytes) read with one trit digit (PTQ1_0's last two groups apart, see below): `qA`
+// holds the words of groups 0..3 and `qB` of groups 4..7, and `mA`/`mB` one 3^digit per byte,
+// group by group. Every selection is by `run`, so no lane takes a branch of its own for them.
+void dqblk(uint gstart, out float v[32]) {
+    uint bd = (gstart / TQ1_0_QK) * (TQ1_0_DOFF + 2u);
+    uint run = (gstart % TQ1_0_QK) / 32u;
+#if TQ1_0_QK == 256
+    // Runs 0..4 are the 32 bytes of the first qs run at digit `run`; runs 5 and 6 are bytes
+    // 32..47 read twice, at two digits each; run 7 is bytes 32..47 at digit 4, then the qh word
+    // (bytes 48..51) once per digit. The second quad of run 7 starts at byte 36 and keeps its last
+    // word, so no read reaches past the block.
+    float d = f16tof32(ru16(bd + TQ1_0_DOFF));
+    uvec4 qA = rw4(bd + (run < 5u ? 0u : 32u));
+    uvec4 qB = rw4(bd + (run < 5u ? 16u : (run == 7u ? 36u : 32u)));
+    if (run == 7u) { qB = uvec4(qB.w); }
+    uint mA = run < 5u ? tq1_0_pow3(run) * 0x01010101u
+                       : (run == 5u ? 0x01010101u : (run == 6u ? 0x09090909u : 0x51515151u));
+    uint mB = run < 5u ? mA
+                       : (run == 5u ? 0x03030303u : (run == 6u ? 0x1B1B1B1Bu : 0x1B090301u));
+#elif TQ1_0_QK == 128
+    // The 28-byte block is 7 aligned words: `lo` is bytes 0..15, `hi` bytes 12..27, `mid` bytes
+    // 16..23 twice. Run 3's last two groups are the qh bytes: elements 120..127 are
+    // (n, h) = (0,0) (0,1) (1,0) (1,1), then digits 2 and 3 alike. Digit n + 1 of byte b is digit
+    // n of 3b mod 256, so `qh` carries the two qh bytes and their tripled twins and each group
+    // needs one multiplier only.
+    uint wb = bd >> 2u;
+    uvec4 lo = NW4(wb); uvec4 hi = NW4(wb + 3u);
+    float d = f16tof32(hi.w >> 16u);
+    uvec4 mid = hi.yzyz;
+    uint h = hi.w & 0xFFFFu;
+    uint h3 = ((h & 0xFFu) | ((h & 0xFF00u) << 8u)) * 3u;
+    uint qh = h | ((h3 & 0xFFu) << 16u) | ((h3 & 0x00FF0000u) << 8u);
+    uvec4 qA = run == 3u ? mid : lo;
+    uvec4 qB = run < 2u ? lo : (run == 2u ? mid : uvec4(mid.xy, qh, qh));
+    uint mA = run == 0u ? 0x01010101u : (run == 1u ? 0x09090909u
+                                        : (run == 2u ? 0x51515151u : 0x1B1B0909u));
+    uint mB = run == 0u ? 0x03030303u : (run == 1u ? 0x1B1B1B1Bu
+                                        : (run == 2u ? 0x03030101u : 0x09015151u));
+#else
+#error "TQ1_0_QK is 256 or 128"
+#endif
+    for (uint g = 0u; g < 8u; g++) {
+        uint x = g < 4u ? qA[g] : qB[g - 4u];
+        uint m = ((g < 4u ? mA : mB) >> (8u * (g & 3u))) & 0xFFu;
+        // dq()'s digit of two bytes at once, one per 16-bit lane: (b * m mod 256) * 3 >> 8.
+        uint e = (((x & 0x00FF00FFu) * m) & 0x00FF00FFu) * 3u;
+        uint o = ((((x >> 8u) & 0x00FF00FFu) * m) & 0x00FF00FFu) * 3u;
+        v[4u * g] = float(int((e >> 8u) & 3u) - 1) * d;
+        v[4u * g + 1u] = float(int((o >> 8u) & 3u) - 1) * d;
+        v[4u * g + 2u] = float(int(e >> 24u) - 1) * d;
+        v[4u * g + 3u] = float(int(o >> 24u) - 1) * d;
+    }
 }
 #endif
 
@@ -750,26 +849,74 @@ float dq(uint g) {
     uint q = (rb(bd + chunk * 32u + m) >> (l * 2u)) & 3u;
     return (float(q) - 1.0) * d;
 }
+#define HAVE_DQBLK
+// A 32-aligned run is one half `chunk` and one code position `l`: 32 consecutive bytes (two
+// quads) read once, the same 2 bits of each.
+void dqblk(uint gstart, out float v[32]) {
+    uint p0 = gstart % 256u; uint bd = (gstart / 256u) * 66u;
+    float d = f16tof32(ru16(bd + 64u));
+    uint qoff = bd + (p0 / 128u) * 32u;
+    uint shift = 2u * ((p0 % 128u) / 32u);
+    uvec4 qA = rw4(qoff); uvec4 qB = rw4(qoff + 16u);
+    for (uint w8 = 0u; w8 < 8u; w8++) {
+        uint q4 = (((w8 < 4u) ? qA[w8] : qB[w8 - 4u]) >> shift) & 0x03030303u;
+        for (uint b = 0u; b < 4u; b++) {
+            v[w8 * 4u + b] = (float(bitfieldExtract(q4, int(8u * b), 2)) - 1.0) * d;
+        }
+    }
+}
+#endif
+
+#if defined(FMT_Q1_0)
+// The Q1_0 codec on Q1_0_QK-element blocks: Q1_0 is 128 (18 B), Prism ML's PQ1_0 is 64 (10 B;
+// its builds pass -DQ1_0_QK=64u). Block: [f16 d][u8 qs[Q1_0_QK / 8]], one sign bit per element,
+// LSB first: y = d when bit (qs[j / 8] >> (j % 8)) & 1 is set, else -d.
+#ifndef Q1_0_QK
+#define Q1_0_QK 128u
+#endif
+#define Q1_0_BPB (2u + Q1_0_QK / 8u)
+float dq(uint g) {
+    uint p = g % Q1_0_QK; uint bd = (g / Q1_0_QK) * Q1_0_BPB;
+    float d = f16tof32(ru16(bd));
+    return ((rb(bd + 2u + p / 8u) >> (p % 8u)) & 1u) != 0u ? d : -d;
+}
+#define HAVE_DQBLK
+// A 32-aligned run is 32 consecutive sign bits of one block: scale decoded once, the signs as one
+// unaligned word.
+void dqblk(uint gstart, out float v[32]) {
+    uint bd = (gstart / Q1_0_QK) * Q1_0_BPB;
+    float d = f16tof32(ru16(bd));
+    uint bits = ru32u(bd + 2u + ((gstart % Q1_0_QK) >> 3u));
+    for (uint w = 0u; w < 32u; w++) {
+        v[w] = ((bits >> w) & 1u) != 0u ? d : -d;
+    }
+}
 #endif
 
 #if defined(FMT_Q2_0)
-// Q2_0 (Bonsai ternary): [f16 d][u8 qs[16]] = 18 bytes, 64 elements. y = (q - 1) * d,
-// q ∈ {0,1,2,3} → {-d, 0, +d, +2d}. Codes pack SEQUENTIALLY: element j → byte j/4,
-// shift (j%4)*2 — so a 32-elem group is 8 contiguous bytes (2 unaligned u32s via ru32u;
-// 18-byte blocks aren't word-aligned, same funnel-load convention as Q3_K's 110 B).
+// The Q2_0 codec on Q2_0_QK-element blocks: Q2_0 (Bonsai ternary) is 64, Prism ML's PQ2_0 is 128
+// (its builds pass -DQ2_0_QK=128u). Block: [f16 d][u8 qs[Q2_0_QK / 4]], y = (q - 1) * d,
+// q ∈ {0,1,2,3} → {-d, 0, +d, +2d}. Codes pack SEQUENTIALLY: element j → byte j/4, shift (j%4)*2
+// — so a 32-elem group is 8 contiguous bytes (2 unaligned u32s via ru32u; 18- and 34-byte blocks
+// aren't word-aligned, same funnel-load convention as Q3_K's 110 B).
+#ifndef Q2_0_QK
+#define Q2_0_QK 64u
+#endif
+#define Q2_0_BPB (2u + Q2_0_QK / 4u)
 float dq(uint g) {
-    uint p = g % 64u; uint bd = (g / 64u) * 18u;
+    uint p = g % Q2_0_QK; uint bd = (g / Q2_0_QK) * Q2_0_BPB;
     float d = f16tof32(ru16(bd));
     uint q = (rb(bd + 2u + p / 4u) >> ((p % 4u) * 2u)) & 3u;
     return (float(q) - 1.0) * d;
 }
 #define HAVE_DQBLK
-// 32-aligned run = half a 64-block: scale decoded once, codes pulled as 2 unaligned words with a
-// 2-bit bitfieldExtract per element — identical (q-1)*d product per element, bit-identical to dq().
+// 32-aligned run = a 32-element slice of one block: scale decoded once, codes pulled as 2
+// unaligned words with a 2-bit bitfieldExtract per element — identical (q-1)*d product per
+// element, bit-identical to dq().
 void dqblk(uint gstart, out float v[32]) {
-    uint bd = (gstart / 64u) * 18u;
+    uint bd = (gstart / Q2_0_QK) * Q2_0_BPB;
     float d = f16tof32(ru16(bd));
-    uint qoff = bd + 2u + ((gstart % 64u) >> 2u); // 0 or 8 bytes into qs
+    uint qoff = bd + 2u + ((gstart % Q2_0_QK) >> 2u); // 8 bytes per 32-element slice into qs
     for (uint w = 0u; w < 2u; w++) {
         uint bits = ru32u(qoff + w * 4u);
         for (uint b = 0u; b < 16u; b++) {

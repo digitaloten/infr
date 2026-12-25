@@ -12,38 +12,38 @@ pub enum MetaValue {
     I64(i64),
     F64(f64),
     Str(String),
-    Arr(Vec<MetaValue>),
+    Arr(Vec<Self>),
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl MetaValue {
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            MetaValue::U64(v) => Some(*v),
+            Self::U64(v) => Some(*v),
             // A NEGATIVE `I64` is NOT a valid unsigned count/size — reject it (`None`) rather than
             // wrapping (`-1 as u64` == `u64::MAX`), which would drive a downstream alloc/loop into
             // OOM/overflow instead of a clean "invalid field" rejection.
-            MetaValue::I64(v) => u64::try_from(*v).ok(),
+            Self::I64(v) => u64::try_from(*v).ok(),
             _ => None,
         }
     }
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            MetaValue::F64(v) => Some(*v),
-            MetaValue::U64(v) => Some(*v as f64),
-            MetaValue::I64(v) => Some(*v as f64),
+            Self::F64(v) => Some(*v),
+            Self::U64(v) => Some(*v as f64),
+            Self::I64(v) => Some(*v as f64),
             _ => None,
         }
     }
     pub fn as_str(&self) -> Option<&str> {
         match self {
-            MetaValue::Str(s) => Some(s),
+            Self::Str(s) => Some(s),
             _ => None,
         }
     }
-    pub fn as_arr(&self) -> Option<&[MetaValue]> {
+    pub fn as_arr(&self) -> Option<&[Self]> {
         match self {
-            MetaValue::Arr(a) => Some(a),
+            Self::Arr(a) => Some(a),
             _ => None,
         }
     }
@@ -54,7 +54,7 @@ pub struct Metadata {
     pub kv: HashMap<String, MetaValue>,
 }
 
-#[cfg_attr(infr_profile, infr_prof::instrument)]
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl Metadata {
     pub fn get(&self, key: &str) -> Option<&MetaValue> {
         self.kv.get(key)
@@ -77,7 +77,7 @@ pub struct TensorInfo {
     /// region's start already added in. A `gguf-split` model is several files, addressed end to
     /// end in shard order, so this is an offset into that concatenated space (see
     /// `infr_gguf::Gguf::tensor_file_range`, which reports it, and
-    /// `crate::blockio::FileBlockIo::open_shards`, which reads it).
+    /// `crate::blockio::FileBlockIo::from_handles`, which reads it).
     pub offset: u64,
     pub nbytes: usize,
 }

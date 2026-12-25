@@ -1,0 +1,518 @@
+# The HTTP server
+
+Reference for `infr serve`, the OpenAI-compatible HTTP API: routes, request
+fields, `logprobs`, authentication and the status endpoints. The flags and the
+`[serve]` configuration keys are in [config.md](config.md).
+
+## Quick start
+
+An `infr serve` and `curl` example is in the README's
+[Serving](../README.md#serving) section.
+
+## Clients and tool calling
+
+Works as a drop-in backend for OpenAI-API clients (hrdr, opencode, etc.). Tool
+calling renders the model's own `tokenizer.chat_template` (Qwen, Llama-3.x,
+Gemma tool dialects supported). A reply is parsed for tool calls against the
+tools the request declares: a markerless JSON object (Llama-3.x) is a call only
+when its `name` is a declared tool, and a Qwen3.5/3.6 XML parameter the tool's
+schema declares a `string` stays the literal text instead of being read as JSON.
+
+## Chat templates
+
+Recorded 2026-11-13 (the llama.cpp survey re-run 2026-11-14), when infr's
+template renders were checked against Python's Jinja2:
+
+**The rule (decided 2026-11-13):** infr renders chat templates as Python's
+Jinja2 does in the environment Hugging Face transformers builds for
+`apply_chat_template` (`_cached_compile_jinja_template` in
+`transformers/utils/chat_template_utils.py`: `ImmutableSandboxedEnvironment`,
+`trim_blocks`, `lstrip_blocks`, `loopcontrols`, its own `tojson`), since that is
+what a model was trained on. Where llama.cpp's engine departs from Python, infr
+follows Python. The oracle is `crates/infr-chat/tests/fixtures/jinja2_text.py`
+(Jinja2 3.1.6 on Python 3.15.2 here); its table of how each construct turns each
+kind of value into text is checked row by row by `tests/jinja2_text.rs`, whose
+`KNOWN_GAPS` holds every row infr does not match, each pinned to today's output.
+
+**Size.** A template over 256 KiB is refused with an error. A template is
+compiled once, and compiles and renders on a thread with its own stack, sized
+for a compile to the template's length.
+
+**Override file.** Pass `--chat-template-file <PATH>` (or set
+`chat.template_file` / `INFR_CHAT_TEMPLATE_FILE`, see [config.md](config.md)) to
+replace the model's embedded `tokenizer.chat_template` or supply one for a model
+that ships none. The file is read and syntax-checked once at startup, failing
+with an error naming the path if it cannot be read, is not valid UTF-8, exceeds
+256 KiB, or fails to parse.
+
+**A process of its own.** Templates compile and render in a worker process: the
+`infr` program itself, kept for the next render (one per render running at the
+same time). `infr serve` and `infr multi` start one with themselves, and log an
+error where the system does not let them; every other command starts one at its
+first render. A render that needs more stack or memory than a worker may take
+ends the worker, not `infr`: that request gets an error like that of any other
+template that fails, and the next render starts a new worker. An error the
+template did not raise itself counts only from a new worker: a used one, which
+an earlier render may have left short of memory, is replaced and the render
+repeated. A worker that holds more than 64 MiB after a render
+(`WORKER_IDLE_MEMORY_MAX_BYTES` in `worker.rs`) is not kept. A worker may take 2
+GiB (`worker::WORKER_MEMORY_MAX_BYTES`), and a prompt over 256 MiB
+(`worker::ANSWER_MAX_BYTES`) is refused. A render may take 60 seconds
+(`worker::RENDER_TIME_MAX`), the start of its worker and a repeat in a new one
+included; then it is ended with an error and not tried again. A worker gets none
+of `infr`'s environment but the library paths and the time zone, and ends with
+`infr`, however that ends. Another program built on `infr-chat` gets the same by
+calling `infr_chat::worker::init` first in its `main`.
+
+**After an upgrade, restart a running server.** On Linux it goes on starting
+workers from the program it runs, even when the file has been replaced. On macOS
+and Windows a new worker comes from the file: once a server needs one after an
+upgrade, its chat requests fail with an error that asks for the restart.
+
+Checked 2026-12-24: 96 distinct templates (the cached GGUFs', this repository's
+fixtures and llama.cpp's `models/templates` at `89a6a4704`), eight conversations
+each with thinking on and off, 1536 renders, all byte-identical to rendering in
+`infr` itself, error texts included. What the worker adds to a render, over the
+16 distinct templates of the cached GGUFs, as medians of each build run twice in
+the order old, new, new, old, on a Ryzen 9 9950X3D under load (load average 19
+to 25, so the figures are rough): 0.01 to 0.04 ms for one short message, 0.13 to
+0.25 ms with 40 tools, 1.2 to 2.4 ms on a 2,000-message chat for the 13
+templates that render it in under 7 ms, and 5 to 17% on the other three, which
+take about 0.24 s. Starting a worker takes 0.7 ms. These times were taken on an
+earlier build of this change and not again on the final one.
+
+**llama.cpp departs from Python here, and infr follows Python** (from the same
+table, llama.cpp at `5676dfbe0`): bare `{{ none }}` and a list or dict printed
+bare come out empty or as concatenated items; `join` refuses non-strings;
+printf-style `| format` substitutes nothing (`'%s %s' | format(true, none)`
+prints `%s %s`); `none | default('d')` gives `d`; a float literal in exponent
+form (`1e16`) is refused; a small float prints as `0.0` in bare `{{ }}`, `join`
+and `str.format`; `1e16` prints `10000000000000000.0` bare; a string holding
+both quote kinds is repr'd in double quotes (Python: single quotes and `\'`),
+which shows in SmolLM3's `tool | string` for such a description.
+
+**`tojson` divergences kept on purpose.** Integers outside the signed 64-bit
+range: llama.cpp wraps them (`[18446744073709551615, 9223372036854775808]`
+prints `[-1, -9223372036854775808]`), infr prints the true values. The indent
+bound: `tojson(indent=2000)` renders in llama.cpp and is refused by infr
+(`TEMPLATE_WIDTH_MAX`, the guard against a template-sized allocation).
+
+**Deliberate limits against Python.** A value nested deeper than
+`tojson::NESTING_MAX` is refused where Python prints it, by `tojson` and by the
+Python-style printing of a value (`py_str`); the limit is llama.cpp's
+`JINJA_RECURSIVE_LIMIT`. Everywhere else the depth of a value has no limit of
+its own: the worker process above bounds what it may cost. minijinja itself
+refuses a string repeated past 100,000,000 bytes (`MAX_REPEATED_STRING_LEN`).
+
+**Variables.** infr always passes `tools` (null without tools) and
+`add_generation_prompt`; llama.cpp leaves `tools` out when there are none and
+`add_generation_prompt` out when false. Only Llama 3.2's template asks
+`tools is defined`, and it then sets `tools = none`, so it renders the same;
+rechecked by rendering a tool-less conversation with `tools` left out on the
+reference side through every cached template: all match.
+
+**Real templates, checked 2026-11-13.** Each cached GGUF's template
+(Qwen2.5-0.5B, Qwen3-0.6B / 1.7B / 30B-A3B, Qwen3.5-0.8B, gemma-3-1b,
+Llama-3.2-1B, SmolLM3-3B, ERNIE-4.5-0.3B), nine conversations each (plain,
+system, multi-turn with and without thinking, one and two tools, tool-call
+history with none / bool / `1e-07` / `1e+16` / `1e+22` / nested arguments and
+tool results), through the oracle and infr: all 81 match (three are refused by
+both: Llama 3.2 with two tool calls, Gemma 3 on the tool role). The plain-chat
+renders are byte-identical to infr 0.3.0's. The 74 templates in llama.cpp's
+`models/templates` (at `5676dfbe0`), nine conversations with thinking on and off
+(1332 renders, scratch-only: that directory's README gives provenance but no
+licensing, so none is copied into this repo; re-run 2026-11-14 once the
+`{% generation %}` tag was supported, `crates/infr-chat/src/generation.rs`):
+1084 match, 178 are refused by both, 36 differ, 34 are refused by Python only,
+none by infr only. Every non-match:
+
+- **`~` on a float (26 of the 36 that differ):** GigaChat3 and GigaChat3.1
+  (`' // default: ' ~ default`, `minimum` / `maximum`) and functionary v3.2
+  (`' Default=' ~ default_value`, `Maximum=`, `Minimum=`) print a float default
+  or bound with Rust's digits: Python `// default: 1e-06`, `// maximum: 1e+16`;
+  infr `// default: 0.000001`, `// maximum: 10000000000000000.0`. A list default
+  now matches (`crates/infr-chat/src/pyvalue.rs`).
+- **functionary v3.1 and Markup (the other 10):** it writes
+  `"Use the function '"|safe + name + …`. In Python a `Markup` (`|safe`) plus a
+  plain string escapes the plain one even with autoescaping off, so the
+  reference prompt reads `&lt;now&gt; &amp; &#39;later&#39; &#34;x&#34;` and the
+  whole tool JSON is entity-escaped. minijinja concatenates a safe string
+  plainly. Surprising, not fixed: no other checked template relies on it.
+- **Python refuses, infr renders (34):** Cohere command-r-plus and Hermes 2 Pro
+  / Hermes 3 tool-use iterate `tools` when it is none (Python raises; minijinja
+  loops zero times,
+  [`chat-template-python-gaps`](backlog/chat-template-python-gaps.md));
+  llama.cpp's own `llama-cpp-deepseek-r1` passes a `map` generator to `tojson`
+  (Python cannot serialize a generator; infr's `tojson` walks it).
+
+**Lexer edge cases, none copied.** Each was read in both lexers
+(`common/jinja/lexer.cpp`; minijinja 2.21.0 `src/compiler/lexer.rs`) and
+rendered through both engines. None is expected in a real chat template; every
+cached template starts with a tag and has no `\r`. Copying the first two would
+mean copying llama.cpp bugs.
+
+- **First text before the first tag.** llama.cpp's `lstrip_blocks` walk drops
+  the template's first text when it reaches offset 0 over spaces or tabs, or
+  when that text is a single character: `A{% if true %}B{% endif %}` and
+  `A  {% if true %}B{% endif %}` render `B` there, `AB` and `A  B` in minijinja;
+  `\n{% if true %}A{% endif %}` renders `A` there, `\nA` in minijinja.
+- **Unicode whitespace before a line-start tag.** minijinja strips it
+  (`char::is_whitespace`); llama.cpp does not (byte-wise `isspace`):
+  `A\n　{% if true %}B{% endif %}` renders `A\nB` in minijinja and keeps the
+  U+3000 in llama.cpp.
+- **A lone `\r` line break.** llama.cpp turns `\r\n` and `\r` in the source into
+  `\n` before lexing; minijinja keeps them and does not treat a lone `\r` as a
+  line start for `lstrip_blocks`: `A\r  {% if true %}B{% endif %}` renders
+  `A\nB` in llama.cpp and `A\r  B` in minijinja.
+- **`{%+` / `+%}`.** minijinja reads them (keep the whitespace at that tag);
+  llama.cpp's lexer has no such case, and `test-chat-template` exited with no
+  output on `{% if true +%}\nA{% endif %}` (minijinja: `\nA`).
+
+**Known limits against Python.** `KNOWN_GAPS` in
+`crates/infr-chat/tests/jinja2_text.rs` lists each one with today's output, and
+fails when one closes. They come from minijinja: `~` has no hook, there is no
+tuple or range type, and its formatter has its own rules. Not in that table:
+`replace` takes no `count`, and `striptags` does not exist. `{% generation %}`
+is compiled as `{% with %}`; where that is looser than Jinja2 is in
+`crates/infr-chat/src/generation.rs`. A tag with a non-ASCII space before `%}`
+is refused, where Jinja2 accepts it.
+
+## Metrics and status
+
+`GET /metrics` serves Prometheus counters, histograms and gauges
+(`infr_requests_total`, `infr_prompt_tokens_total`,
+`infr_prompt_tokens_cached_total`, `infr_generation_tokens_total`,
+`infr_prefill_seconds_total`, `infr_decode_seconds_total`,
+`infr_time_to_first_token_seconds`, `infr_request_duration_seconds`,
+`infr_requests_running`, `infr_slots_busy`,
+`infr_device_memory_available_bytes`, …). `GET /status` returns the same picture
+as JSON — each model's backend, device, context per slot, slots and device
+memory (`total_bytes` and `available_bytes` for the budget in force, plus
+`device_total_bytes` and `limit_bytes` for `INFR_MAX_VRAM`, `null` when unset).
+Both sit behind the API key when one is set.
+
+## Sampling
+
+`--temp` / `--top-k` / `--top-p` set the SERVER defaults (`--temp 0` = greedy);
+a per-request OpenAI `temperature`/`top_p` still overrides them. See
+[Configuration](config.md).
+
+### Request fields
+
+Per-request sampling fields: `temperature`, `top_p`, `top_k`, `min_p`, `seed`,
+`presence_penalty`, `frequency_penalty`, `repeat_penalty`, `repeat_last_n`,
+`logit_bias`, `stop` and `max_tokens` / `max_completion_tokens`. `stop` takes at
+most four sequences of at most 4096 bytes each; more answers `400`. `stop` is
+ignored under a forced `tool_choice` (`"required"` or a named function), where
+the call body is grammar-constrained. `stream_options` is only valid when
+`stream` is `true`; sending it without `stream: true` answers `400` naming
+`stream_options` on both `/v1/chat/completions` and `/v1/completions`. Every
+integer field accepts a whole-number float (`5.0` is `5`). Penalties split by
+the API that defines each: `repeat_penalty` follows llama.cpp (seeded from the
+prompt and windowed to the last `repeat_last_n` tokens, default `64`, `0` to
+disable), while `presence_penalty` and `frequency_penalty` follow OpenAI
+(counting generated tokens only, unwindowed). Metal speculative decoding and
+DiffusionGemma apply none of `logit_bias`, `min_p`, `logprobs` and the
+penalties, so a request with one active answers `400` naming it. `n` above 1 is
+not supported and answers `400`. So does a conversation the model's chat
+template refuses with `raise_exception` (roles that do not alternate, a system
+message it forbids): it answers `400` naming `messages`, with the template's
+message. A message with `role: "developer"` is mapped to `"system"` before
+rendering unless the model's chat template uses `<|channel|>` markers, so
+templates that only render `system`, `user`, `assistant` and `tool` do not
+silently drop developer instructions. A message `content` is a string, an array
+of `text` parts (an assistant turn's `refusal` part too) or `null`; an
+`image_url`, `input_audio` or `file` part, any other part type, and a `content`
+that is a number, a boolean or an object answer `400` naming `messages` and
+saying the input is not supported yet.
+
+A field the server does not read is ignored, one asking for something it does
+not do (`functions`, `modalities`, llama.cpp's `grammar`) included: the reply is
+generated as if it were absent.
+
+`max_tokens: -1` means the server's default budget on both routes
+(`sampling.max_new`), not llama.cpp's "until the context is full": an unbounded
+reply is what the default budget exists to prevent (see the `max_tokens` field's
+doc comment in `crates/infr-server/src/request.rs`).
+
+## Control-token text in messages
+
+A message that contains the text of a control token (`<|im_start|>`,
+`<|eot_id|>`, …) is tokenized as that token, not as plain text: the rendered
+chat prompt is encoded with special-token parsing on, as llama.cpp's server
+does, so a user can write a turn boundary into their own message. A client that
+passes untrusted text on to the model should escape or strip control-token text
+before sending it.
+
+## Tokenization
+
+Recorded 2026-11-12, when tokenization was aligned with `llama-vocab.cpp`; the
+GPT-4o case classes 2026-12-07.
+
+The slice made runs of spaces, the Llama-3 and Qwen3.5 pre-tokenizers (and the
+aliases that share a regex infr has) and the end-of-generation set follow
+`llama-vocab.cpp`, checked against the vocab fixtures in the llama.cpp checkout
+(`models/ggml-vocab-*.gguf.inp/.out`): gemma-4 46/46 rows, llama-bpe 47/47,
+qwen35 51/51.
+
+- **SPM decode.** `add_space_prefix` defaults as the reference does, the prefix
+  is added before every fragment that starts the text or follows a special
+  token, and Phi-3 / jina / modern-bert whitespace stripping around special
+  tokens is ported (`SpecialStrip`). The decoder never strips: every infr caller
+  decodes generated ids, and llama.cpp's server keeps the space on a reply.
+- **UNKNOWN-typed tokens are special**, as in `cache_special_tokens`, so a
+  literal `<unk>` in text becomes that token, and a generated one is dropped by
+  the reply paths that decode with `skip_special = true` (streaming and the
+  `generate_*` helpers); llama.cpp's server does the same unless run with
+  `--special`.
+- **End of generation is narrower than llama.cpp's on purpose.** llama.cpp
+  matches its list by text and then forces the token to CONTROL, so it stops on
+  Qwen's `</s>` (a NORMAL token in the qwen2 / qwen35 vocabs). `eog_ids` counts
+  a text match only when `tokenizer.ggml.token_type` says CONTROL or
+  USER_DEFINED, so a literal `</s>` in a reply still prints; ids the GGUF
+  declares as eos / eot / eom always count. With no token-type array the set is
+  `UNTYPED_EOG_TOKEN_TEXTS` (`<|im_end|>`, `<|endoftext|>`, `<|eot_id|>`).
+  llama.cpp's FIM pad / rep / sep ids are not in infr's set. For the same reason
+  infr does not strip whitespace around Phi-3's `</s>`, which llama.cpp does
+  because it forces that token to CONTROL.
+- **The GPT-4o regex family keeps HF's exact case classes** (decided 2026-12-07:
+  HF's tokenizer is what these models were trained with): llama.cpp's ASCII
+  approximation does not split a lowercase letter followed by a non-ASCII
+  uppercase one (`"getÄnderung"`), HF and infr do.
+- **A pre-type with no regex of its own gets the GPT-2 regex, with a warning**,
+  where llama.cpp throws on an unknown one: erroring would refuse files that
+  load today.
+
+Recorded 2026-11-13, when ERNIE 4.5's BOS was checked against llama.cpp on the
+chat route:
+
+**What the reference wants for ERNIE 4.5:** Baidu's `tokenizer_config.json` for
+ERNIE-4.5-0.3B-PT has `add_bos_token: false`, and the model card tokenizes the
+chat render with `add_special_tokens=False`, so the reference input starts with
+the template's own `<|begin_of_sentence|>` and no `<s>`. The unsloth 0.3B GGUF
+sets `add_bos_token = true` (the 21B-A3B GGUF sets it `false`), so llama.cpp
+prepends `<s>` on the 0.3B file: `llama-completion -sp` prints
+`<s><|begin_of_sentence|> User: …`.
+
+**It changes the output.** Measured 2026-11-13 on the CPU unless noted,
+`--temp 0`, on the chat-rendered "What is the capital of France? Answer in one
+paragraph.":
+
+- llama.cpp F16 with its `<s>`: "The capital of France is Paris."
+- llama.cpp F16 with `add_bos_token` overridden to false: "The capital of France
+  is Paris. It is located in the heart of the country and is known for its rich
+  history, cultural attractions, and international influence." infr F16 on the
+  CPU and on Vulkan0 prints exactly this.
+- llama.cpp Q4_K_M with its `<s>`: "France is the capital of France."
+- llama.cpp Q4_K_M without it: "France is known for its rich history, culture,
+  and political power. The capital of France is Paris. …"; infr Q4_K_M on the
+  CPU and Vulkan0 starts the same and continues "… is Paris, which is located
+  …".
+
+So on this file infr follows the reference and llama.cpp does not.
+
+Also seen, not a bug: `<|end_of_sentence|>`, which the template writes after
+each assistant turn, is in neither engine's end-of-generation list. The 0.3B
+model ends its turns with `</s>`, the declared EOS.
+
+- **Decoding a whole sequence from its start keeps one leading space** that
+  llama.cpp's `detokenize` drops, when the sequence has no BOS. No path in infr
+  does that. The SPM fixture round-trips match apart from that space.
+- **`prepend_scheme = "always"` on `gemma4`** splits words at every ▁ in
+  llama.cpp. That is not ported, and infr warns.
+
+## Tool calls and constrained replies
+
+A forced `tool_choice` (`"required"` or a named function) that runs out of
+`max_tokens` or context mid-call answers `200` with `finish_reason: "length"`
+and no `tool_calls`, so read `finish_reason` before trusting that a call came
+back.
+
+A forced `tool_choice` is rendered with thinking off, whatever `sampling.think`
+or `--think` says, so no reasoning comes back with the call. A `response_format`
+reply is rendered the same way, because its grammar constrains the whole reply
+and does not model the reasoning markers. A forced prompt ends in the
+`<tool_call>` opener, which on a template that prefills `<think>` would sit
+inside an unclosed reasoning block. Declined: letting the model reason first and
+constraining only what follows, as llama.cpp's server does, because that needs a
+per-template reasoning parser this crate does not have.
+
+A constrained reply whose grammar gets stuck, allowing no token while not
+accepting, is not a normal stop: a forced tool call and a `response_format`
+reply both answer `500`. A schema that accepts nothing is refused when it
+compiles (`400`), and a reply cut by its budget is `finish_reason: "length"`.
+These status codes are provisional.
+
+Recorded 2026-11-21, when `response_format` JSON mode shipped:
+
+- **JSON mode narrows numbers.** A number the schema leaves unbounded is limited
+  (`NUMBER_MAX_MAGNITUDE`, `NUMBER_STEP` in `infr-llama/src/grammar/caps.rs`)
+  and exponent form is never produced, so `6.02e23` cannot be written. The
+  fraction limit is coarser than llama.cpp's because llguidance's `multipleOf`
+  matcher does its arithmetic in 32 bits. Strings, array lengths and nesting are
+  not bounded, as in llama.cpp, so a reply can still run to `max_tokens` inside
+  a string. Numbers in intersected subschemas (`allOf`, applicators beside
+  sibling keywords, a property that also matches a pattern property, and
+  definitions referenced from those) keep only the schema's own bounds, because
+  adding bounds there makes llguidance refuse valid schemas. A digit run there
+  can still reach `max_tokens`.
+- **The schema guard over-refuses by design** (`grammar/shape.rs`,
+  `grammar/caps.rs`). It exists because llguidance compiles recursively and a
+  stack overflow aborts the process. Refused although some could compile: any
+  `$ref` that is not a plain local pointer; `$id`, `$anchor` and the
+  dynamic/recursive keywords even where inert; a draft-04 `$schema`; a 2019-09+
+  keyword under a draft-06/07 `$schema` even as an annotation; two `multipleOf`
+  steps that would combine badly but never meet; a `multipleOf` coefficient
+  above `MAX_STEP_COEFFICIENT`, which llguidance compiles slowly or fails on at
+  the first mask. Fractional steps that llguidance's own float conversion
+  mangles (`0.0007`) are its 400, not infr's.
+
+## Streamed tool calls
+
+Recorded 2026-11-12, when the chat stream was reworked:
+
+`ChatStream` streams a plain JSON answer as soon as its first object closes
+(with tools on, a reply starting with `{` used to be held to the end), streams
+content that precedes a late `<think>`, and settles every stretch it held at a
+tool-call opener: calls fire, reasoning inside the stretch goes out as reasoning
+where it sits, and the rest is content, in the order it was written. A lead-in
+held at an opener before `<think>` is settled when the `<think>` arrives (its
+end is known then), ahead of the reasoning; a stretch in the main content region
+is settled at `finish`. Decided on the way, and worth knowing:
+
+- **A tool-call block that does not parse is shown as content**, alone or beside
+  a valid call, in both the Hermes and the pipe dialect (an XML block with an
+  unclosed `<parameter=…>`, a compact value holding a `<parameter=` opener, or
+  stray text around the parameters is one; a newline-framed value may contain
+  these tags). A block cut off by `max_tokens` appears in the reply. A reply
+  with no parsed call is emitted byte for byte
+  (`a_reply_with_no_parsed_call_is_byte_identical`).
+- **Whitespace changes only at a removed call.** Where a removed call had
+  whitespace on both sides, one gap survives: the side holding a line break (the
+  longer if both do), else one space — so a call on its own line does not join
+  the paragraphs or list items around it, and `A <call> B` reads `A B`. This is
+  in `tools::remove_spans`, so the non-streaming parsers' `clean` text follows
+  it too. In the stream, a call that opens a text span is judged against the
+  content actually shown so far, and only the stretch's last text span loses a
+  trailing gap, at the end of the reply.
+- **Mixed dialects fire Hermes calls first, then pipe calls**, not in the order
+  they appear in the text; every call in a stretch fires after the stretch's
+  text.
+- **The cut detection is textual** (`cut_edges` compares the span with the
+  parser's output from both ends). A removed call whose neighbouring text
+  happens to repeat the characters it shares with the output can be misjudged;
+  only whitespace is affected. Not seen in a test.
+
+## Truncated multi-byte replies
+
+A reply that ends inside a multi-byte character, cut off by `max_tokens` after
+the first bytes of one, returns those bytes as U+FFFD when it is not streamed,
+as llama.cpp's server does, and drops them when it is streamed. With `logprobs`,
+the tokens that made them are in the non-streamed reply's entries.
+
+## Logprobs
+
+`logprobs` and `top_logprobs` work on both `/v1/chat/completions` and
+`/v1/completions`. `logprobs: true` returns each returned token's log
+probability and, up to `top_logprobs` (20 when absent, none at `0`), its most
+likely alternatives, in the chat shape (`choices[].logprobs.content[]` with
+`token`, `bytes`, `logprob`, `top_logprobs` and an `id`) on both routes: on
+`/v1/completions` as well, rather than the legacy `tokens`/`token_logprobs`
+arrays. `/v1/completions` also accepts that route's original spelling, an
+integer `"logprobs": 5`, as the count; `"logprobs": 0` returns the entries with
+no alternatives. The numbers are the log-softmax of the model's logits row after
+`logit_bias` and the penalties, before temperature and the truncating samplers
+(`top_k`, `top_p`, `min_p`), so they do not move with `temperature`. llama.cpp's
+server reports from the raw logits instead, without bias or penalties, so the
+two differ on a request that carries either. A value with no finite logarithm is
+reported as the lowest finite float, as llama.cpp does, not as `null`.
+
+### What the entries cover
+
+The entries cover exactly the returned text. On the chat route that is
+`content`: reasoning, the `<think>` markers and a parsed tool call get no
+entries, while prose before, between and after calls keeps its tokens' entries.
+A stop sequence's tokens get none, while a token a stop sequence cut in the
+middle keeps its entry, which names the whole sampled token. A special token the
+reply leaves out gets none. With `echo`, the echoed prompt has no entries: they
+start at the generated text (OpenAI's legacy API also scores the prompt's
+tokens; this server does not). Streamed, each chunk carries the entries of the
+tokens whose text it carries.
+
+### Cost and limits
+
+A request that asks for them reads the full logits row back on the host every
+token, which turns off GPU sampling and the MTP draft loop for that request. It
+is slower; greedy output is the same, and a sampled request draws from the same
+distribution, but on a backend that samples on the GPU or runs MTP it may not
+reproduce the tokens a seed gives without `logprobs`. A backend that cannot
+report them (the Metal backends served on macOS, and diffusion models) answers
+`400` naming `logprobs`, and so does a grammar-constrained request
+(`tool_choice` or `response_format`), whose constrained decode has no tap.
+
+## `/v1/completions`
+
+`POST /v1/completions` serves the same models through the legacy text-completion
+shape: a raw prompt continued as text, with no chat template, which is what FIM
+(`<|fim_prefix|>…`) and autocompletion clients speak. It takes `prompt` as a
+string or a one-element array, plus `stream`, `stop`, `echo`,
+`stream_options.include_usage` and the sampling fields above, `logit_bias`
+included; `-1` for `max_tokens` or `seed` means unset, as on the chat route, and
+`user` is accepted and ignored. A prompt that comes to no tokens at all (empty
+text on a model that adds no BOS), or one longer than the model's context,
+answers `400` naming `prompt`, as does an empty array. `suffix`, token-array
+prompts, `n` above 1 and `best_of` above 1 answer `400`; `n`, `best_of` and a
+numeric `logprobs` take a whole number, so `1.0` reads as `1`; `logprobs` is
+served as described above. The route is always registered: no configuration key
+turns it off, and it sits behind the same API key, `Host` check and body limit
+as the chat route.
+
+## Authentication, `/health` and the prefix cache
+
+Set `serve.api_keys` (`INFR_API_KEYS`, comma-separated) to require
+`Authorization: Bearer <key>` with any one of the listed keys on every route but
+`/health`; unset or empty means no auth. `/health` has an empty body and needs
+no key: it answers `200`, or `503` once a Vulkan backend has been poisoned (a
+GPU wait timed out or the device was lost), which leaves every request on it
+failing until the process restarts. One poisoned model fails the probe for the
+whole process, since a restart is the only remedy. By default every request
+shares one KV prefix cache, so a client can tell from
+`usage.prompt_tokens_details.cached_tokens` or a fast first token that someone
+else's prompt starts with a prefix it guessed. With mutually distrustful
+clients, give each its own key and set `serve.prefix_cache_per_key`
+(`INFR_SERVE_PREFIX_CACHE_PER_KEY=1`): a request then reuses only what its own
+key cached, at the price of no reuse across keys. The server refuses to start
+with it on and no key. See [Configuration](config.md).
+
+## Cancellation, errors and slot reuse
+
+Recorded 2026-12-07, by a read-only review of the server's request handling:
+
+**What held up (traced by reading):** on an error, a cancel or a panic, the
+server's slot permit and the engine's KV slot (`SlotGuard::drop` in
+`infr-llama`'s `parallel.rs`) both come back. A cancelled, failed or panicked
+turn cannot leak KV into the next request: `generate_dense_backend_bound` cuts
+the slot's token record back to the reused prefix before any GPU work, recurrent
+state that cannot be rewound is restored from the delta snapshot or zeroed, and
+the SWA ring is checked through `written_end`. Sampler, stop matcher,
+`ChatStream`, grammar `Constraint` and the abort latch are per-call locals. A
+schema llguidance cannot compile comes back as `GrammarRejected`, a `400`, and
+is compiled on its own large stack, so it is refused rather than crashing the
+process.
+
+## Rate limiting
+
+Decided 2026-08-01, when the per-request deadline landed:
+
+The per-request wall-clock deadline landed (`serve.request_timeout_secs`), which
+bounds how long one request can hold a `--parallel` slot. Rate limiting —
+bounding how many requests one client may make — deliberately did not.
+
+**Reasoning:** every operator exposing this to a network already has a reverse
+proxy, and that is where connection limits, per-IP quotas and burst control
+belong. Reimplementing them in a single-binary inference server means owning a
+worse version of solved infrastructure.
+
+**Revisit if:** someone wants to expose `infr serve` directly to untrusted
+traffic with no proxy in front. That is a different product decision, not a
+missing feature.

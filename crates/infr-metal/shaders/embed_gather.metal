@@ -4,8 +4,8 @@
 // the resident quantized token_embd weight, bound as its RAW GGUF bytes (same buffer the native
 // linear kernels read — no host repack, no extra residency). One simdgroup (32 lanes) per row:
 // each lane decodes whole 16-element blocks of the token's row via the SAME DEC16_* decode macros
-// the GEMV/RT/CMM family uses (defined in linear.metal, which MUST precede this file in the MSL
-// concatenation), so the dequant math is bit-identical to the linear path by construction.
+// the GEMV/RT/CMM family uses (defined in linear_decode.metal, which MUST precede this file in the
+// MSL concatenation), so the dequant math is bit-identical to the linear path by construction.
 //
 // `ids` is the graph's raw I32 input buffer. Keeping the native representation lets a recorded
 // decode tape read the host's current token upload directly, and matches the uint bit pattern
@@ -43,7 +43,10 @@ kernel void NAME(device const uchar*  codes [[buffer(0)]],                      
     }                                                                                            \
 }
 
+EMBED_GATHER_KERNEL(embed_gather_q2k, DEC16_Q2K)
+EMBED_GATHER_KERNEL(embed_gather_q3k, DEC16_Q3K)
 EMBED_GATHER_KERNEL(embed_gather_q4k, DEC16_Q4K)
+EMBED_GATHER_KERNEL(embed_gather_q5k, DEC16_Q5K)
 EMBED_GATHER_KERNEL(embed_gather_q6k, DEC16_Q6K)
 EMBED_GATHER_KERNEL(embed_gather_q8_0, DEC16_Q8_0)
 EMBED_GATHER_KERNEL(embed_gather_q4_0, DEC16_Q4_0)
@@ -53,8 +56,12 @@ EMBED_GATHER_KERNEL(embed_gather_q5_1, DEC16_Q5_1)
 EMBED_GATHER_KERNEL(embed_gather_mxfp4, DEC16_MXFP4)
 EMBED_GATHER_KERNEL(embed_gather_nvfp4, DEC16_NVFP4)
 EMBED_GATHER_KERNEL(embed_gather_q2_0, DEC16_Q2_0)
+EMBED_GATHER_KERNEL(embed_gather_pq2_0, DEC16_PQ2_0)
 EMBED_GATHER_KERNEL(embed_gather_tq2_0, DEC16_TQ2_0)
 EMBED_GATHER_KERNEL(embed_gather_tq1_0, DEC16_TQ1_0)
+EMBED_GATHER_KERNEL(embed_gather_ptq1_0, DEC16_PTQ1_0)
+EMBED_GATHER_KERNEL(embed_gather_q1_0, DEC16_Q1_0)
+EMBED_GATHER_KERNEL(embed_gather_pq1_0, DEC16_PQ1_0)
 EMBED_GATHER_KERNEL(embed_gather_iq4nl, DEC16_IQ4NL)
 EMBED_GATHER_KERNEL(embed_gather_iq4xs, DEC16_IQ4XS)
 
