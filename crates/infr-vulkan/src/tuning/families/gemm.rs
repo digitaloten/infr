@@ -356,7 +356,10 @@ pub(super) const PARAMS: &[Param] = &[
                needs it, where one code was measured outside gemma-3's Int8 row \
                (intel-xe-lp-anv-integrated-mmq-lo turns it on for integrated Intel Xe1 under Mesa \
                ANV, and intel-xe-lp-anv-integrated-mmq-lo-q2-off disables @q2_0 and @pq2_0 there \
-               where single-code passes tolerance and is +42% to +51% faster on pp512)",
+               where single-code passes tolerance and is +42% to +51% faster on pp512; \
+               intel-xe1-discrete-gemm-mmq-lo turns it on for the 16 formats other than @q2_0 \
+               and @pq2_0 on discrete Intel Xe1 under Mesa ANV, accuracy first as on integrated \
+               Xe1, leaving the unmeasured @q2_0/@pq2_0 off)",
         default: |_, _| Value::Bool(false),
         get: |t, q| Value::Bool(t.gemm_mmq_lo[q.expect("qualified")]),
         set: |t, q, v| t.gemm_mmq_lo[q.expect("qualified")] = v.flag(),
