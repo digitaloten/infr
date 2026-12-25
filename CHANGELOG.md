@@ -103,6 +103,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   dead `Copy` of the raw K projection), and collapses Llama4's
   `Rope → QkNorm → WriteKv` chain into one kernel; fused writes stay
   bit-identical to the unfused paths.
+- **Faster decode attention on discrete Intel Arc Xe1 (DG2) cards under Mesa
+  ANV**: Qwen3-0.6B, Qwen3-1.7B and Qwen3-8B decode 1.05 to 1.35 times faster
+  with output unchanged bit for bit; on an Arc A750, Qwen3-0.6B reaches 80.1
+  instead of 59.6 t/s at 16,384 tokens of context.
 - **Vulkan EXL3 multi-row GEMV (`exl3_mmv_mrow_w{1,2,4}` for `m = 2..=8`)**:
   added `-DMROW` to `exl3_mmv.comp` so small multi-row EXL3 projections
   (`2..=8` rows) decode each trellis tile once per `(kt, strip)` and multiply
