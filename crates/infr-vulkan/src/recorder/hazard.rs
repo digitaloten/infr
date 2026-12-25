@@ -40,55 +40,26 @@ impl<'a> Recorder<'a> {
         let raw = self.full_barrier || reads.iter().any(|b| dw.contains(b));
         let waw = writes.iter().any(|b| dw.contains(b));
         let war = writes.iter().any(|b| dr.contains(b));
+        // Arguments no barrier since their write covers: the prologue's, or this dispatch's own.
+        let args_dirty = self
+            .indirect_args
+            .get()
+            .is_some_and(|args| dw.contains(&args));
         drop(dw);
         drop(dr);
         if raw || waw || war {
-            // Access flags must only name flags supported by a stage present in the paired stage
-            // mask (VUID-vkCmdPipelineBarrier-srcAccessMask-02815 / -dstAccessMask-02816) — e.g.
-            // TRANSFER_WRITE/TRANSFER_READ are only valid alongside PipelineStageFlags::TRANSFER.
-            // The old code set the access masks unconditionally (always including the TRANSFER
-            // bits) while only conditionally widening the STAGE masks, so a pure compute→compute
-            // barrier (the common case) claimed TRANSFER_WRITE/TRANSFER_READ access against a
-            // COMPUTE_SHADER-only stage mask — a real spec violation RADV tolerates but Intel's
-            // Mesa ANV validation layer (and, per spec, any conformant driver) rejects. Build both
-            // masks from the SAME conditions so they can never drift apart again.
-            let mut src = vk::PipelineStageFlags::COMPUTE_SHADER;
-            let mut src_access = vk::AccessFlags::SHADER_WRITE;
-            if self.dirty_transfer.get() {
-                src |= vk::PipelineStageFlags::TRANSFER;
-                src_access |= vk::AccessFlags::TRANSFER_WRITE;
-            }
-            let mut dst = vk::PipelineStageFlags::COMPUTE_SHADER;
-            let mut dst_access = vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
-            if dst_transfer {
-                dst |= vk::PipelineStageFlags::TRANSFER;
-                dst_access |= vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
-            }
-            if self.args_unfenced.replace(false) || self.indirect_pending.get() {
-                // Someone reads GPU-written dispatch args: cover the indirect-command read.
-                dst |= vk::PipelineStageFlags::DRAW_INDIRECT;
-                dst_access |= vk::AccessFlags::INDIRECT_COMMAND_READ;
-            }
+            let scope = HazardScope {
+                src_transfer: self.dirty_transfer.get(),
+                dst_transfer,
+                // Only for arguments written since the last barrier that covered them: on Mesa ANV
+                // the indirect read costs another stalling flush.
+                indirect: self.args_unfenced.replace(false) || args_dirty,
+            };
             #[cfg(test)]
-            if dst.contains(vk::PipelineStageFlags::DRAW_INDIRECT) {
+            if scope.indirect {
                 self.indirect_barriers.set(self.indirect_barriers.get() + 1);
             }
-            let mb = vk::MemoryBarrier::default()
-                .src_access_mask(src_access)
-                .dst_access_mask(dst_access);
-            // SAFETY: `self.cmd` is this recorder's open command buffer on `self.be.shared.device`,
-            // and `mb` is a local barrier struct valid for this call.
-            unsafe {
-                self.be.shared.device.cmd_pipeline_barrier(
-                    self.cmd.get(),
-                    src,
-                    dst,
-                    vk::DependencyFlags::empty(),
-                    &[mb],
-                    &[],
-                    &[],
-                );
-            }
+            self.hazard_barrier(scope);
             self.dirty_writes.borrow_mut().clear();
             self.dirty_reads.borrow_mut().clear();
             self.dirty_transfer.set(false);
@@ -99,4 +70,115 @@ impl<'a> Recorder<'a> {
             .borrow_mut()
             .extend(writes.iter().copied());
     }
+
+    /// Record the barrier `scope` describes.
+    fn hazard_barrier(&self, scope: HazardScope) {
+        let device = &self.be.shared.device;
+        let sync2 = self.be.shared.sync2;
+        #[cfg(test)]
+        let sync2 = sync2 && !crate::TEST_NO_SYNC2.with(std::cell::Cell::get);
+        if sync2 {
+            let mb = [scope.storage_barrier()];
+            let dep = vk::DependencyInfo::default().memory_barriers(&mb);
+            // SAFETY: `self.cmd` is this recorder's open command buffer on `device`, which has
+            // `synchronization2` enabled and is Vulkan 1.3 or later (`sync2`), and `dep` and the
+            // barrier it points at are locals valid for this call.
+            unsafe { device.cmd_pipeline_barrier2(self.cmd.get(), &dep) };
+        } else {
+            let (src, dst, mb) = scope.shader_barrier();
+            // SAFETY: `self.cmd` is this recorder's open command buffer on `device`, and `mb` is a
+            // local barrier struct valid for this call.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    self.cmd.get(),
+                    src,
+                    dst,
+                    vk::DependencyFlags::empty(),
+                    &[mb],
+                    &[],
+                    &[],
+                );
+            }
+        }
+    }
 }
+
+/// What a hazard barrier orders besides compute work after compute work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HazardScope {
+    /// A copy or a fill wrote something since the last barrier.
+    src_transfer: bool,
+    /// The consumer is a copy or a fill.
+    dst_transfer: bool,
+    /// GPU-written dispatch arguments are read after it.
+    indirect: bool,
+}
+
+impl HazardScope {
+    /// The barrier as `synchronization2` states it, naming storage accesses alone. Every kernel
+    /// reads and writes device memory through storage buffers and device addresses only
+    /// (`spirv::tests::every_built_shader_reads_memory_as_storage`), and both are storage accesses.
+    /// `SHADER_READ` would name uniform and sampled reads too, and Mesa ANV then adds a second
+    /// stalling flush that invalidates the constant and texture caches.
+    ///
+    /// Each access flag is set together with the stage that performs it: a flag no stage of its
+    /// mask supports is invalid (VUID-VkMemoryBarrier2-srcAccessMask-03900 and its siblings).
+    fn storage_barrier(self) -> vk::MemoryBarrier2<'static> {
+        use vk::{AccessFlags2 as Access, PipelineStageFlags2 as Stage};
+        let (mut src, mut wrote) = (Stage::COMPUTE_SHADER, Access::SHADER_STORAGE_WRITE);
+        if self.src_transfer {
+            src |= Stage::ALL_TRANSFER;
+            wrote |= Access::TRANSFER_WRITE;
+        }
+        let mut dst = Stage::COMPUTE_SHADER;
+        let mut uses = Access::SHADER_STORAGE_READ | Access::SHADER_STORAGE_WRITE;
+        if self.dst_transfer {
+            dst |= Stage::ALL_TRANSFER;
+            uses |= Access::TRANSFER_READ | Access::TRANSFER_WRITE;
+        }
+        if self.indirect {
+            dst |= Stage::DRAW_INDIRECT;
+            uses |= Access::INDIRECT_COMMAND_READ;
+        }
+        vk::MemoryBarrier2::default()
+            .src_stage_mask(src)
+            .src_access_mask(wrote)
+            .dst_stage_mask(dst)
+            .dst_access_mask(uses)
+    }
+
+    /// The same barrier for a device without `synchronization2`, whose flags cannot tell a storage
+    /// read from the other shader reads: the source and destination stages, and the accesses.
+    fn shader_barrier(
+        self,
+    ) -> (
+        vk::PipelineStageFlags,
+        vk::PipelineStageFlags,
+        vk::MemoryBarrier<'static>,
+    ) {
+        use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
+        let (mut src, mut wrote) = (Stage::COMPUTE_SHADER, Access::SHADER_WRITE);
+        if self.src_transfer {
+            src |= Stage::TRANSFER;
+            wrote |= Access::TRANSFER_WRITE;
+        }
+        let mut dst = Stage::COMPUTE_SHADER;
+        let mut uses = Access::SHADER_READ | Access::SHADER_WRITE;
+        if self.dst_transfer {
+            dst |= Stage::TRANSFER;
+            uses |= Access::TRANSFER_READ | Access::TRANSFER_WRITE;
+        }
+        if self.indirect {
+            dst |= Stage::DRAW_INDIRECT;
+            uses |= Access::INDIRECT_COMMAND_READ;
+        }
+        let mb = vk::MemoryBarrier::default()
+            .src_access_mask(wrote)
+            .dst_access_mask(uses);
+        (src, dst, mb)
+    }
+}
+
+#[cfg(test)]
+#[path = "hazard_tests.rs"]
+mod tests;

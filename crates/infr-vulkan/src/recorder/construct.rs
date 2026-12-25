@@ -131,7 +131,7 @@ impl<'a> Recorder<'a> {
             dirty_reads: RefCell::new(HashSet::new()),
             dirty_transfer: std::cell::Cell::new(false),
             barriers: RefCell::new(0),
-            indirect_pending: std::cell::Cell::new(false),
+            indirect_args: std::cell::Cell::new(None),
             args_unfenced: std::cell::Cell::new(false),
             #[cfg(test)]
             indirect_barriers: std::cell::Cell::new(0),

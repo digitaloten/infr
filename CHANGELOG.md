@@ -212,6 +212,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `-DUSE_RES` epilogues (`m = 1..=16`); dense `mmq` and `fma` prefill GEMMs gain
   residual epilogues, and `LinearAddCfg::allow_prefill` is enabled for Vulkan,
   with routes lacking a residual build keeping the same pair unfused.
+- **Vulkan: compute barriers name storage accesses only.** On a Vulkan 1.3 device
+  the barrier between dependent dispatches uses `synchronization2` and orders
+  storage reads and writes, where it named every kind of shader read before.
+  Mesa ANV answered the wider barrier with a second stalling flush of the
+  constant and texture caches. Devices below Vulkan 1.3 keep the old barrier.
+- **Vulkan: decode covers the indirect-dispatch read once per set of arguments**
+  instead of on every layer's attention pass.
 - **Discrete AMD RDNA3 under Mesa RADV lowers the flash-attention entry floors
   to `attn_flash.min_rows = 4` and `attn_flash.min_head_rows = 16`** (new row
   `radv-rdna3-flash-few-rows`): `pp4` at 16k / 32k depth rises +40.0% / +54.5%
