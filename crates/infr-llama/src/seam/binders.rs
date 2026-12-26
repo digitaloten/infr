@@ -12,6 +12,8 @@ pub use ep::expert_parallel_devices;
 pub use ep::expert_parallel_guard;
 pub use ep::generate_moe_vulkan_ep;
 pub use moe::vulkan_moe_binder;
+#[cfg(test)]
+pub(super) use moe::{DenseStreamParams, decide_dense_residency, decide_dense_stream_budget};
 pub use pipeline::generate_dense_vulkan_pipeline;
 pub use pipeline::pipeline_devices;
 pub use tp::generate_dense_vulkan_tp;

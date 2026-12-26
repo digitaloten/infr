@@ -3,6 +3,8 @@
 use super::*;
 use bind::{MoeBinder, PageReleaser};
 use dense::{DensePlacement, DensePlan, place_dense};
+#[cfg(test)]
+pub use dense::{DenseStreamParams, decide_dense_residency, decide_dense_stream_budget};
 use expert::{MoeHost, install_moe_pager, moe_placement};
 
 mod bind;

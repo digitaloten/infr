@@ -2576,12 +2576,14 @@ cell:
 | gemma-3-1b-it Q4_K_M | 256      | 16384 | 107.47        | 111.85        | 103.79         | 0.928      | 1.041          | 0.966           |
 | gemma-3-1b-it Q4_K_M | 256      | 32768 | 96.94         | 105.54        | 98.23          | 0.931      | 1.089          | 1.013           |
 
-Qwen3-8B: at d16384 the runs of both arms kept 0.54 GiB of the 2.29 GiB f16 KV
-cache in system memory, since it does not fit beside the weights in 8 GB; d32768
-was not run (memory). The row `intel-xe1-discrete-decode-short-pipeline` turns
-`hd128` on for the class, not only for that card: the output is the same bits,
-and the spill comes from the 128 registers and the compiler the class shares. No
-other discrete card has been timed.
+Qwen3-8B: at d16384 pre-load placement logged a 0.54 GiB spill warning and
+pinned a 128-row prefill chunk against ANV's 90%-capped pre-load budget, but
+post-load measured room kept all 2.29 GiB of f16 KV cache in VRAM with zero
+bytes spilled; d32768 was not run (memory). The row
+`intel-xe1-discrete-decode-short-pipeline` turns `hd128` on for the class, not
+only for that card: the output is the same bits, and the spill comes from the
+128 registers and the compiler the class shares. No other discrete card has been
+timed.
 
 The row is for discrete cards only: an integrated Xe1 has the same 128 registers
 a thread, but was slower with the short loop at depth. Core i7-1355U, commit

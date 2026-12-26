@@ -1170,3 +1170,655 @@ fn reclamp_never_switches_to_q8_on_its_own() {
     assert_eq!((live.k_fmt, live.v_fmt), q8);
     assert!((min..want).contains(&live.ctx), "{}", live.ctx);
 }
+
+/// Qwen3-8B Q4_K_M geometry (the 8 GiB discrete-card case): 36 layers, head_dim 128,
+/// 8 KV heads, 32 query heads, n_embd 4096, n_ff 12288, vocab 151936.
+fn qwen3_8b() -> Config {
+    Config {
+        n_layer: 36,
+        n_head: 32,
+        n_kv: 8,
+        head_dim: 128,
+        n_embd: 4096,
+        n_ff: 12288,
+        vocab: 151_936,
+        n_ctx_train: 40_960,
+        ..Default::default()
+    }
+}
+
+/// Synthetic 8 GiB discrete-card snapshot (default 256 MiB guard headroom and 256 MiB post-KV
+/// reserve).
+fn card_8g(available: u64) -> infr_vulkan::VramInfo {
+    infr_vulkan::VramInfo {
+        total: 8128 << 20,
+        available,
+        live: true,
+        uma: false,
+        limited_from: None,
+        ..Default::default()
+    }
+}
+
+/// Device room (bytes) a post-load `reclamp_ctx_to_live_room` call needs to serve `ctx` whole at
+/// chunk `ubatch`, with `POST_KV_DEVICE_RESERVE` held back.
+fn post_load_room_for(
+    cfg: &Config,
+    ec: &EngineConfig,
+    ctx: usize,
+    ubatch: usize,
+    k: DType,
+    v: DType,
+) -> u64 {
+    let ring = super::placement_ring(cfg, ec, k, v);
+    super::kv_bytes_estimate_fmt(cfg, ctx, ring, ubatch, super::KvAlign::NONE, k, v)
+        + super::dense_act_reserve_at(cfg, ctx, ubatch)
+        + super::POST_KV_DEVICE_RESERVE
+}
+
+/// Pre-load dense placement leaves the prefill chunk unpinned when weights stay resident, so when
+/// the driver reports more free room after weights upload (e.g. Mesa ANV on i915 without
+/// `CAP_PERFMON`, whose initial `heapBudget` is capped at 90% and rises once weights upload),
+/// post-load `reclamp_ctx_to_live_room` keeps the full 1024-row chunk and the whole KV cache in
+/// VRAM. Covers both pre-load resident branches: the spill rung and the shorter-rung residency
+/// sweep.
+///
+/// Goes red if `decide_dense_residency` pins `spill_ubatch` on its spill rung or pins `cand` on
+/// its resident-rung sweep.
+#[test]
+fn room_growing_after_load_keeps_tall_chunk_and_resident_cache() {
+    let cfg = qwen3_8b();
+    let (k, v) = (DType::F16, DType::F16);
+    let align = super::KvAlign::NONE;
+    let want = 16_912usize;
+    let total_weights: u64 = 4_795 << 20;
+    let held_weights: u64 = 4_981 << 20;
+    let mut ec = EngineConfig::default();
+    ec.kv.overflow = true;
+    ec.device.ctx = Some(infr_core::SizeSpec::Bytes(want as u64));
+
+    let post_room_1024 = post_load_room_for(&cfg, &ec, want, 1024, k, v) + (64 << 20);
+
+    // Branch 1: pre-load enters the spill rung (no chunk fits the 90%-capped pre-load room), then
+    // post-load room grows enough for the 1024-row chunk and full cache on card.
+    {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let preload_vram = card_8g(7_315 << 20);
+        assert_eq!(
+            super::dense_resident_rung(&cfg, &ec, total_weights, &preload_vram, want, align, k, v),
+            None,
+            "pre-load room must miss every resident rung so the spill rung decides residency"
+        );
+        let (resident, spill_armed) = super::decide_dense_residency(
+            &cfg,
+            &ec,
+            &preload_vram,
+            total_weights,
+            want,
+            align,
+            k,
+            v,
+            true,
+            || (held_weights, 0),
+        );
+        assert!(resident, "weights fit with spill reserve and stay resident");
+        assert!(spill_armed);
+        assert_eq!(
+            super::ubatch_rows(&ec),
+            1024,
+            "spill rung must not pin 128 pre-load"
+        );
+
+        let be = RoomOnly::vulkan(post_room_1024).armed(true);
+        let live =
+            super::reclamp_ctx_with_host(&be, &cfg, &ec, want, k, v, ROOMY_HOST).expect("reclamp");
+        assert_eq!(
+            live,
+            super::LiveCtx {
+                ctx: want,
+                k_fmt: k,
+                v_fmt: v,
+                spilled: false,
+            }
+        );
+        assert_eq!(
+            super::ubatch_rows(&ec),
+            1024,
+            "post-load fit keeps the 1024-row chunk when measured room fits"
+        );
+    }
+
+    // Branch 2: pre-load fits at 512 rows (not 1024) on the resident-rung sweep, then post-load
+    // room grows enough for 1024 rows.
+    {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let ring = super::placement_ring(&cfg, &ec, k, v);
+        let need_512 =
+            super::dense_resident_need(&cfg, total_weights, want, ring, 512, align, k, v);
+        let need_1024 =
+            super::dense_resident_need(&cfg, total_weights, want, ring, 1024, align, k, v);
+        assert!(need_512 < need_1024, "512-row reserve must be below 1024");
+        let preload_vram = card_8g(need_512 + (1 << 20) + card_8g(0).guard_headroom);
+        assert_eq!(
+            super::dense_resident_rung(&cfg, &ec, total_weights, &preload_vram, want, align, k, v),
+            Some(512),
+            "pre-load room must land on the 512-row resident rung"
+        );
+        let (resident, _) = super::decide_dense_residency(
+            &cfg,
+            &ec,
+            &preload_vram,
+            total_weights,
+            want,
+            align,
+            k,
+            v,
+            true,
+            || (held_weights, 0),
+        );
+        assert!(resident);
+        assert_eq!(
+            super::ubatch_rows(&ec),
+            1024,
+            "resident-rung sweep must not pin 512 pre-load"
+        );
+
+        let be = RoomOnly::vulkan(post_room_1024).armed(true);
+        let live =
+            super::reclamp_ctx_with_host(&be, &cfg, &ec, want, k, v, ROOMY_HOST).expect("reclamp");
+        assert!(!live.spilled);
+        assert_eq!(super::ubatch_rows(&ec), 1024);
+    }
+}
+
+/// When the driver reports the full budget upfront so post-load room does not grow past the
+/// pre-load estimate, deferring the chunk pick produces the exact same outcome as pre-load
+/// pinning: `live.spilled == true`, `ubatch == 128`, and the exact same VRAM/host KV split.
+///
+/// Goes red if `reclamp_ctx_with_host` fails to lower `ubatch` to `spill_ubatch` on a real spill.
+#[test]
+fn unchanged_room_after_load_keeps_the_same_spill_chunk_and_split() {
+    let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+    let cfg = qwen3_8b();
+    let (k, v) = (DType::F16, DType::F16);
+    let align = super::KvAlign::NONE;
+    let want = 16_912usize;
+    let total_weights: u64 = 4_795 << 20;
+    let held_weights: u64 = 4_981 << 20;
+    let mut ec = EngineConfig::default();
+    ec.kv.overflow = true;
+    ec.device.ctx = Some(infr_core::SizeSpec::Bytes(want as u64));
+
+    let preload_vram = card_8g(7_315 << 20);
+    let (resident, spill_armed) = super::decide_dense_residency(
+        &cfg,
+        &ec,
+        &preload_vram,
+        total_weights,
+        want,
+        align,
+        k,
+        v,
+        true,
+        || (held_weights, 0),
+    );
+    assert!(resident && spill_armed);
+
+    // Room does not grow after load: exactly `alloc_room - held_weights`.
+    let post_room = preload_vram.alloc_room() - held_weights;
+    assert!(
+        post_room < post_load_room_for(&cfg, &ec, want, 128, k, v),
+        "post-load room must still require a spill at 128 rows"
+    );
+
+    let be = RoomOnly::vulkan(post_room).armed(true);
+    let live =
+        super::reclamp_ctx_with_host(&be, &cfg, &ec, want, k, v, ROOMY_HOST).expect("reclamp");
+    assert_eq!(
+        live,
+        super::LiveCtx {
+            ctx: want,
+            k_fmt: k,
+            v_fmt: v,
+            spilled: true,
+        }
+    );
+    assert_eq!(
+        super::ubatch_rows(&ec),
+        128,
+        "a genuine spill must still lower to the 128-row spill chunk"
+    );
+
+    let ring = super::placement_ring(&cfg, &ec, k, v);
+    let split_at = |ub: usize| {
+        let reserve =
+            super::kv_spill_reserve(&cfg, &ec, want, ub, false, super::POST_KV_DEVICE_RESERVE);
+        super::kv_spill_split(
+            &cfg, want, ring, ub, align, k, v, 1, post_room, reserve, None,
+        )
+    };
+    let got_split = split_at(super::ubatch_rows(&ec));
+    let expected_split = split_at(128);
+    assert_eq!(got_split, expected_split);
+    assert!(got_split.vram > 0 && got_split.host > 0, "{got_split:?}");
+}
+
+/// When post-load room fits the full cache at an intermediate chunk (512 or 256 rows) but not at
+/// the next taller rung, `reclamp_ctx_to_live_room` selects that tallest fitting rung and keeps
+/// the whole cache resident.
+///
+/// Goes red if `reclamp_ctx_with_host` walks the chunk ladder shortest-first or skips intermediate
+/// rungs.
+#[test]
+fn intermediate_room_after_load_takes_the_tallest_fitting_chunk() {
+    let cfg = qwen3_8b();
+    let (k, v) = (DType::F16, DType::F16);
+    let align = super::KvAlign::NONE;
+    let want = 16_912usize;
+    let total_weights: u64 = 4_795 << 20;
+    let held_weights: u64 = 4_981 << 20;
+    let mut ec = EngineConfig::default();
+    ec.kv.overflow = true;
+    ec.device.ctx = Some(infr_core::SizeSpec::Bytes(want as u64));
+
+    let need_1024 = post_load_room_for(&cfg, &ec, want, 1024, k, v);
+    let need_512 = post_load_room_for(&cfg, &ec, want, 512, k, v);
+    let need_256 = post_load_room_for(&cfg, &ec, want, 256, k, v);
+    let need_128 = post_load_room_for(&cfg, &ec, want, 128, k, v);
+    assert!(
+        need_128 < need_256 && need_256 < need_512 && need_512 < need_1024,
+        "rungs must be strictly ordered: {need_128} < {need_256} < {need_512} < {need_1024}"
+    );
+
+    for (want_rung, room, taller_need) in [
+        (512usize, need_512 + (1 << 20), need_1024),
+        (256usize, need_256 + (1 << 20), need_512),
+    ] {
+        assert!(room < taller_need, "room must not fit the taller rung");
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let preload_vram = card_8g(7_315 << 20);
+        let (resident, _) = super::decide_dense_residency(
+            &cfg,
+            &ec,
+            &preload_vram,
+            total_weights,
+            want,
+            align,
+            k,
+            v,
+            true,
+            || (held_weights, 0),
+        );
+        assert!(resident);
+
+        let be = RoomOnly::vulkan(room).armed(true);
+        let live =
+            super::reclamp_ctx_with_host(&be, &cfg, &ec, want, k, v, ROOMY_HOST).expect("reclamp");
+        assert_eq!(
+            live,
+            super::LiveCtx {
+                ctx: want,
+                k_fmt: k,
+                v_fmt: v,
+                spilled: false,
+            },
+            "rung {want_rung}"
+        );
+        assert_eq!(
+            super::ubatch_rows(&ec),
+            want_rung,
+            "post-load fit must take the tallest fitting rung {want_rung}"
+        );
+    }
+}
+
+/// An explicit user `INFR_UBATCH` is authoritative across both pre-load placement and post-load
+/// re-clamp: never raised when room grows, and never lowered on a spill.
+///
+/// Goes red if `user_pinned_ubatch` is ignored by `ubatch_candidates` or `spill_ubatch`, or if
+/// `reclamp_ctx_with_host` overrides a user-set `device.ubatch`.
+#[test]
+fn user_pinned_ubatch_survives_preload_and_reclamp_unchanged() {
+    let cfg = qwen3_8b();
+    let (k, v) = (DType::F16, DType::F16);
+    let align = super::KvAlign::NONE;
+    let want = 16_912usize;
+    let total_weights: u64 = 4_795 << 20;
+    let held_weights: u64 = 4_981 << 20;
+    let preload_vram = card_8g(7_315 << 20);
+
+    // Case 1: user pinned 256, post-load room fits 1024 -> stays 256 (never raised).
+    {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let mut ec = EngineConfig::default();
+        ec.kv.overflow = true;
+        ec.device.ctx = Some(infr_core::SizeSpec::Bytes(want as u64));
+        ec.device.ubatch = Some(256);
+        ec.device.ubatch_specified = true;
+
+        let (resident, _) = super::decide_dense_residency(
+            &cfg,
+            &ec,
+            &preload_vram,
+            total_weights,
+            want,
+            align,
+            k,
+            v,
+            true,
+            || (held_weights, 0),
+        );
+        assert!(resident);
+        let roomy = post_load_room_for(&cfg, &ec, want, 1024, k, v) + (64 << 20);
+        let be = RoomOnly::vulkan(roomy).armed(true);
+        let live =
+            super::reclamp_ctx_with_host(&be, &cfg, &ec, want, k, v, ROOMY_HOST).expect("reclamp");
+        assert!(!live.spilled);
+        assert_eq!(super::ubatch_rows(&ec), 256);
+    }
+
+    // Case 2: user pinned 512, post-load room truly spills -> stays 512 (never lowered to 128).
+    {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let mut ec = EngineConfig::default();
+        ec.kv.overflow = true;
+        ec.device.ctx = Some(infr_core::SizeSpec::Bytes(want as u64));
+        ec.device.ubatch = Some(512);
+        ec.device.ubatch_specified = true;
+
+        let (resident, _) = super::decide_dense_residency(
+            &cfg,
+            &ec,
+            &preload_vram,
+            total_weights,
+            want,
+            align,
+            k,
+            v,
+            true,
+            || (held_weights, 0),
+        );
+        assert!(resident);
+        let reserve_512 =
+            super::kv_spill_reserve(&cfg, &ec, want, 512, false, super::POST_KV_DEVICE_RESERVE);
+        let reserve_128 =
+            super::kv_spill_reserve(&cfg, &ec, want, 128, false, super::POST_KV_DEVICE_RESERVE);
+        assert!(
+            reserve_512 > reserve_128,
+            "512-row spill reserve must exceed 128-row spill reserve"
+        );
+        // One byte below the 512-row reserve (well above 128's) must be refused: proves the spill
+        // path priced the user's pinned 512-row chunk rather than silently dropping to 128.
+        super::reclamp_ctx_with_host(
+            &RoomOnly::vulkan(reserve_512 - 1).armed(true),
+            &cfg,
+            &ec,
+            want,
+            k,
+            v,
+            ROOMY_HOST,
+        )
+        .expect_err("a room below the pinned 512-row spill reserve must be refused");
+        let tight = preload_vram.alloc_room() - held_weights;
+        let be = RoomOnly::vulkan(tight).armed(true);
+        let live =
+            super::reclamp_ctx_with_host(&be, &cfg, &ec, want, k, v, ROOMY_HOST).expect("reclamp");
+        assert!(live.spilled);
+        assert_eq!(super::ubatch_rows(&ec), 512);
+    }
+
+    // Case 3: `INFR_UBATCH=0` (`ubatch_specified = true`, `ubatch = None`) disables both the
+    // placement sweeps and the spill chunk lowering, keeping the 1024-row default on a spill.
+    {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let mut ec = EngineConfig::default();
+        ec.kv.overflow = true;
+        ec.device.ctx = Some(infr_core::SizeSpec::Bytes(want as u64));
+        ec.device.ubatch = None;
+        ec.device.ubatch_specified = true;
+
+        let (resident, _) = super::decide_dense_residency(
+            &cfg,
+            &ec,
+            &preload_vram,
+            total_weights,
+            want,
+            align,
+            k,
+            v,
+            true,
+            || (held_weights, 0),
+        );
+        assert!(resident);
+        let tight = preload_vram.alloc_room() - held_weights;
+        let be = RoomOnly::vulkan(tight).armed(true);
+        let live =
+            super::reclamp_ctx_with_host(&be, &cfg, &ec, want, k, v, ROOMY_HOST).expect("reclamp");
+        assert!(live.spilled);
+        assert_eq!(
+            super::ubatch_rows(&ec),
+            1024,
+            "user-specified INFR_UBATCH=0 must disable spill chunk lowering"
+        );
+    }
+}
+
+/// Streaming, `INFR_CACHE`, explicit KV dtype overrides, and `kv.overflow` off all keep their
+/// existing behavior.
+///
+/// Goes red if `decide_dense_residency` ignores `device_spill_armed`, drops `cache_override` from
+/// `spill_armed`, ignores `kv_k`/`kv_v`, or if `decide_dense_stream_budget` stops sweeping the
+/// streaming chunk.
+#[test]
+fn streaming_cache_override_kv_dtypes_and_overflow_off_behave_as_before() {
+    let cfg = qwen3_8b();
+    let align = super::KvAlign::NONE;
+    let want = 16_912usize;
+    let total_weights: u64 = 4_795 << 20;
+    let held_weights: u64 = 4_981 << 20;
+    let groups: Vec<super::DenseStreamGroup> = (0..36)
+        .map(|l| super::DenseStreamGroup {
+            dtype: DType::Q4K,
+            raw: 4_096 * 12_288 / 256 * 144,
+            comps: vec![format!("blk.{l}.ffn_down.weight")],
+        })
+        .collect();
+
+    // (e1) Streaming: weights + spill reserve do not fit -> `resident == false`, streaming sweep
+    // returns `Some(budget)` and lowers `ubatch` to 128, which post-load re-clamp preserves.
+    {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let mut ec = EngineConfig::default();
+        ec.kv.overflow = true;
+        ec.device.ctx = Some(infr_core::SizeSpec::Bytes(want as u64));
+        let tight_vram = card_8g(4_500 << 20);
+        let (resident, spill_armed) = super::decide_dense_residency(
+            &cfg,
+            &ec,
+            &tight_vram,
+            total_weights,
+            want,
+            align,
+            DType::F16,
+            DType::F16,
+            true,
+            || (held_weights, 0),
+        );
+        assert!(!resident, "weights exceeding VRAM must stream");
+        assert!(spill_armed);
+        let params = super::DenseStreamParams {
+            vram: tight_vram,
+            kv_k: DType::F16,
+            kv_v: DType::F16,
+            total: total_weights,
+            stream_floor: 256 << 20,
+            max_slot: 64 << 20,
+            staging_vram_cap: u64::MAX,
+            staging_ring_doubled: false,
+            resident_weights: 512 << 20,
+            staging: 0,
+            spill_armed,
+        };
+        let (budget, _stream_spills) =
+            super::decide_dense_stream_budget(&cfg, &ec, want, align, &params, &groups, resident);
+        assert!(budget.is_some(), "streaming must compute a pager budget");
+        assert_eq!(
+            super::ubatch_rows(&ec),
+            128,
+            "streaming sweep must lower chunk to 128 when arena cannot cover all blocks"
+        );
+        let post_room = post_load_room_for(&cfg, &ec, want, 1024, DType::F16, DType::F16);
+        let live = super::reclamp_ctx_with_host(
+            &RoomOnly::streaming(post_room).armed(true),
+            &cfg,
+            &ec,
+            want,
+            DType::F16,
+            DType::F16,
+            ROOMY_HOST,
+        )
+        .expect("reclamp");
+        assert!(!live.spilled);
+        assert_eq!(
+            super::ubatch_rows(&ec),
+            128,
+            "reclamp must never raise a streamed session's pinned chunk"
+        );
+    }
+
+    // (e2) `INFR_CACHE` override: forces streaming with caller's budget, disarms spill, leaves
+    // `ubatch` unpinned.
+    {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let spec = infr_core::SizeSpec::Bytes(2 << 30);
+        let mut ec = EngineConfig::default();
+        ec.kv.overflow = true;
+        ec.paging.cache = Some(spec);
+        ec.device.ctx = Some(infr_core::SizeSpec::Bytes(want as u64));
+        let preload_vram = card_8g(7_315 << 20);
+        let (resident, spill_armed) = super::decide_dense_residency(
+            &cfg,
+            &ec,
+            &preload_vram,
+            total_weights,
+            want,
+            align,
+            DType::F16,
+            DType::F16,
+            true,
+            || (held_weights, 0),
+        );
+        assert!(!resident);
+        assert!(!spill_armed, "INFR_CACHE must disarm spill");
+        let params = super::DenseStreamParams {
+            vram: preload_vram,
+            kv_k: DType::F16,
+            kv_v: DType::F16,
+            total: total_weights,
+            stream_floor: 256 << 20,
+            max_slot: 64 << 20,
+            staging_vram_cap: u64::MAX,
+            staging_ring_doubled: false,
+            resident_weights: 512 << 20,
+            staging: 0,
+            spill_armed,
+        };
+        let (budget, stream_spills) =
+            super::decide_dense_stream_budget(&cfg, &ec, want, align, &params, &groups, resident);
+        assert_eq!(
+            budget,
+            Some(super::paging_cache_budget(spec, &preload_vram))
+        );
+        assert!(!stream_spills);
+        assert_eq!(super::ubatch_rows(&ec), 1024);
+    }
+
+    // (e3) Explicit `q8_0/q8_0` KV override: halves KV bytes so the same 90%-capped pre-load room
+    // stays resident at 1024 rows without spilling.
+    {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let mut ec = kv_ec(Some(DType::Q8_0), Some(DType::Q8_0));
+        ec.kv.overflow = true;
+        ec.device.ctx = Some(infr_core::SizeSpec::Bytes(want as u64));
+        let preload_vram = card_8g(7_315 << 20);
+        let (resident, _) = super::decide_dense_residency(
+            &cfg,
+            &ec,
+            &preload_vram,
+            total_weights,
+            want,
+            align,
+            DType::Q8_0,
+            DType::Q8_0,
+            true,
+            || (held_weights, 0),
+        );
+        assert!(resident, "q8_0 KV fits beside weights on the 8 GiB card");
+        // A post-load room that fits q8_0/q8_0 at 1024 rows while still overflowing f16/f16 even
+        // at 128 rows.
+        let post_room =
+            post_load_room_for(&cfg, &ec, want, 1024, DType::Q8_0, DType::Q8_0) + (1 << 20);
+        assert!(
+            post_room < post_load_room_for(&cfg, &ec, want, 128, DType::F16, DType::F16),
+            "post_room must still spill f16/f16"
+        );
+        let live = super::reclamp_ctx_with_host(
+            &RoomOnly::vulkan(post_room).armed(true),
+            &cfg,
+            &ec,
+            want,
+            DType::Q8_0,
+            DType::Q8_0,
+            ROOMY_HOST,
+        )
+        .expect("reclamp");
+        assert_eq!(
+            live,
+            super::LiveCtx {
+                ctx: want,
+                k_fmt: DType::Q8_0,
+                v_fmt: DType::Q8_0,
+                spilled: false,
+            }
+        );
+        assert_eq!(super::ubatch_rows(&ec), 1024);
+    }
+
+    // (e4) `kv.overflow` off: pre-load does not enter the spill rung (falls through to streaming),
+    // and post-load re-clamp on an auto context clamps/refuses without ever spilling.
+    {
+        let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::default()));
+        let mut ec = EngineConfig::default();
+        ec.kv.overflow = false;
+        let preload_vram = card_8g(7_315 << 20);
+        let (resident, spill_armed) = super::decide_dense_residency(
+            &cfg,
+            &ec,
+            &preload_vram,
+            total_weights,
+            want,
+            align,
+            DType::F16,
+            DType::F16,
+            false,
+            || (held_weights, 0),
+        );
+        assert!(
+            !resident && !spill_armed,
+            "with kv.overflow off, an overflowing dense session must stream rather than spill"
+        );
+        let post_room = preload_vram.alloc_room() - held_weights;
+        let live = super::reclamp_ctx_with_host(
+            &RoomOnly::vulkan(post_room).armed(false),
+            &cfg,
+            &ec,
+            want,
+            DType::F16,
+            DType::F16,
+            ROOMY_HOST,
+        )
+        .expect("auto ctx clamps rather than spilling");
+        assert!(!live.spilled);
+        assert!(live.ctx < want, "must clamp below {want}, got {}", live.ctx);
+    }
+}

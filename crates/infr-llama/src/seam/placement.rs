@@ -958,11 +958,13 @@ pub(super) fn pin_ubatch(rows: usize) {
     });
 }
 
-/// LOWER the pinned prefill chunk, overriding whatever the placement sweeps pinned — the runner's
-/// post-load re-clamp only. A shorter chunk shrinks both the activation reserve and the SWA ring,
-/// so it buys context; the sweeps chose their height against an ESTIMATE of the weight bytes,
-/// and by here the real ones are known. Refuses to RAISE a height (that could outgrow buffers a
-/// pre-load decision already sized, and on an integrated GPU it is the watchdog bound).
+/// LOWER the pinned prefill chunk, overriding whatever an earlier sweep pinned — used by the
+/// runner's post-load re-clamp (which also makes the initial chunk pick for resident dense loads,
+/// whose pre-load residency check leaves the chunk unpinned) and by the dense streaming sweep. A
+/// shorter chunk shrinks both the activation reserve and the SWA ring, so it buys context or
+/// streaming slots; by the post-load re-clamp the real weight bytes and free room are known.
+/// Refuses to RAISE a height (that could outgrow buffers a pre-load decision already sized, and
+/// on an integrated GPU it is the watchdog bound).
 pub(super) fn repin_ubatch_lower(rows: usize) {
     with_placement_pins(|p| {
         let cur = p.ubatch.load(std::sync::atomic::Ordering::Relaxed);

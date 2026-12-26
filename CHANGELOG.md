@@ -384,6 +384,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Resident dense prefill chunk decided against measured post-load VRAM.**
+  Pre-load dense placement no longer pins a shorter prefill chunk or logs a
+  spill warning when weights stay resident; post-load
+  `reclamp_ctx_to_live_room` chooses the tallest fitting chunk (or lowers to the
+  spill chunk and warns at `WARN` on a real spill) against the room the device
+  reports free after the weights upload. On drivers whose pre-load budget is
+  capped below post-load room (such as Mesa ANV on i915 without `CAP_PERFMON`),
+  resident dense sessions no longer stay stuck at a 128-row prefill chunk or
+  emit a false KV-spill warning when the whole cache fits in VRAM.
 - **No `request deadline hit` for a finished reply.** A streamed chat reply with
   a tool call could still be "aborted" and warned about by a deadline that
   passed just after it finished.

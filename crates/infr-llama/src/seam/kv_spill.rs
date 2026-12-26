@@ -453,8 +453,9 @@ pub struct LiveCtx {
 /// rest. Returns the window and formats unchanged on a backend with no budget to report
 /// (`Backend::memory` → `None`: CPU, Metal today).
 ///
-/// May also LOWER the pinned prefill chunk ([`repin_ubatch_lower`]) when a shorter one serves more
-/// context — the same trade the pre-load sweep makes, retaken with the weight bytes known.
+/// Also chooses the prefill chunk for resident dense loads (whose pre-load placement leaves the
+/// chunk unpinned) and may LOWER a previously pinned chunk ([`repin_ubatch_lower`]) when a shorter
+/// one serves the window or serves more context — with the weight bytes and post-load room known.
 pub fn reclamp_ctx_to_live_room(
     be: &dyn Backend,
     cfg: &Config,
@@ -538,7 +539,8 @@ pub(super) fn reclamp_ctx_with_host(
         CtxRung::Spill(_) => spill_ubatch(ec),
         _ => chunk,
     };
-    if chunk < ubatch_rows(ec) {
+    let before_ubatch = ubatch_rows(ec);
+    if chunk < before_ubatch {
         repin_ubatch_lower(chunk);
     }
     let ubatch = ubatch_rows(ec);
@@ -565,6 +567,17 @@ pub(super) fn reclamp_ctx_with_host(
                      weights, but the context was set explicitly — honoring it. The allocation \
                      guard will fail this session if it really does not fit; lower INFR_CTX/--ctx \
                      to pick a window that does.",
+                    gib(room),
+                );
+            } else if ubatch < before_ubatch {
+                tracing::warn!(
+                    requested_ctx = want_ctx,
+                    ubatch,
+                    default_ubatch = before_ubatch,
+                    "dense placement (measured): resident with a {}-row prefill chunk (a \
+                     {before_ubatch}-row chunk's activation reserve wouldn't fit the {:.2} GiB \
+                     the device reports free after the weights); set INFR_UBATCH to override",
+                    ubatch.min(want_ctx),
                     gib(room),
                 );
             }
@@ -634,6 +647,7 @@ pub(super) fn reclamp_ctx_with_host(
             tracing::warn!(
                 requested_ctx = want_ctx,
                 fits_ctx = fit,
+                ubatch,
                 kv_vram_bytes = split.vram,
                 kv_host_bytes = split.host,
                 kv_snapshot_bytes = (0..cfg.n_layer)
@@ -643,10 +657,10 @@ pub(super) fn reclamp_ctx_with_host(
                 "ctx overflow (measured): only {fit} tokens fit the {:.2} GiB the device reports \
                  free after the weights; keeping a {ctx}-token context with {:.2} GiB of its KV \
                  cache in VRAM and {:.2} GiB in system RAM, leaving {:.2} GiB free for the \
-                 activations and the driver's own later allocations (a recurrent-state snapshot \
-                 is priced last and placed when first taken, which can move it to system RAM). \
-                 Decode reads the host part of the cache over PCIe, which is slower; \
-                 INFR_KV_OVERFLOW=0 turns the spill off",
+                 activations (at a {ubatch}-row chunk) and the driver's own later allocations (a \
+                 recurrent-state snapshot is priced last and placed when first taken, which can \
+                 move it to system RAM). Decode reads the host part of the cache over PCIe, which \
+                 is slower; INFR_KV_OVERFLOW=0 turns the spill off",
                 gib(room),
                 gib(split.vram),
                 gib(split.host),
