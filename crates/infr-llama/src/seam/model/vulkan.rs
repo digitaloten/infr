@@ -585,9 +585,15 @@ impl SeamModel {
         // a safe point promotes it, so a resumed paged run reports what it actually
         // still pages rather than "every expert layer pages".
         let experts_paged = vk.paged_moe_layers().len();
+        // Decode can run whole where the prefill is split, and `-n` alone times only the decode.
+        let submit_cap = if pg.is_none() && n_gen > 0 {
+            vk.decode_submit_cap()
+        } else {
+            vk.submit_cap_now()
+        };
         Ok((
             samples,
-            self.build_bench_placement(state.as_ref(), vk.submit_cap_now(), experts_paged),
+            self.build_bench_placement(state.as_ref(), submit_cap, experts_paged),
         ))
     }
 

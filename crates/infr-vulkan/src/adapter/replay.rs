@@ -349,7 +349,10 @@ fn record_decode_replay(
     // instead of one long one. This preserves the `_dyn`/params/ring decode semantics exactly — the
     // identical dispatch stream is just distributed across command buffers, with a seeded global
     // barrier at each continuation segment's head carrying the cross-segment ordering.
-    let limits = decode_recording_limits(be_);
+    // Read once: the tape must carry the very cap it was cut at.
+    let (layers, _) = layer_span(graph);
+    let recorded_cap = be_.decode_submit_cap_at(decode_reach(layers, record_kv_len));
+    let limits = decode_recording_limits(recorded_cap);
     let mut segments: Vec<crate::recorder::RecordedSegment> = Vec::new();
     let mut rec = be_.recorder_persistent()?;
     let mut tap = ForwardTap::open(graph);
@@ -515,5 +518,7 @@ fn record_decode_replay(
         tap,
         _transient: transient,
         depth,
+        recorded_cap,
+        layers,
     })
 }

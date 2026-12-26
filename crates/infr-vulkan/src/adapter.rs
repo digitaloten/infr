@@ -5,6 +5,7 @@
 
 use crate::linear::native_dense_supported;
 use crate::op_tap::ForwardTap;
+use crate::pacing::decode_reach;
 use crate::recorder::{FLASH_KV_TILE, NONFA_KV_TILE, Recorder, STORAGE_OFFSET_ALIGN};
 use crate::segmenter::{InFlight, SegmentLimits, decode_recording_limits, forward_limits};
 use crate::{VulkanBackend, be};
@@ -140,6 +141,10 @@ struct DecodeReplay {
     _transient: Vec<Box<dyn Buffer>>,
     /// The positions the recording may decode to ([`replay_depth`]), checked before each run.
     depth: usize,
+    /// The decode cap the segments were cut at, checked before each run ([`decode_cap_moved`]).
+    recorded_cap: usize,
+    /// Its graph's layers, for the reach of a step ([`layer_span`]).
+    layers: usize,
 }
 
 /// Whether `graph` is a forward. The one-op `Op::EbSample` graph is not: it reduces what a forward
@@ -298,6 +303,22 @@ fn replay_depth(graph: &Graph) -> usize {
         })
         .min()
         .unwrap_or(usize::MAX)
+}
+
+/// The layers of `graph`, by the one op each has that mixes positions, and the longest cache
+/// prefix an attention reads as built: what `decode_reach` takes. A recurrent layer (`DeltaNet`,
+/// `ShortConv`) reads no prefix but counts. A replayed or dynamic graph reads its live depth
+/// instead of the one it was built at.
+fn layer_span(graph: &Graph) -> (usize, usize) {
+    graph
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Attention { kv_len, .. } | Op::Mla { kv_len, .. } => Some(*kv_len as usize),
+            Op::DeltaNet { .. } | Op::ShortConv { .. } => Some(0),
+            _ => None,
+        })
+        .fold((0, 0), |(n, far), kv_len| (n + 1, far.max(kv_len)))
 }
 
 /// The positions a decode holds once it has decoded `pos`. A position negative as `i32` is

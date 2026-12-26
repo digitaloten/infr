@@ -3393,9 +3393,13 @@ at 64: splitting a fast card's first forward costs a few submits, while not
 splitting a slow one's lost the device (issue 94). The default spares
 single-token forwards on a discrete card; a value set at any other level, or
 `device.submit_dispatches`, applies to every forward. Whatever the starting
-value, after each forward the splitter lowers the cap to what would have kept
-that forward's submits at 250 ms each (never below 16), and never raises it
-again in that process. So `device.submit_dispatches = N`
+value, after each forward (a decode step replayed from its recording excepted)
+the splitter lowers the cap to what would have kept that forward's submits at
+250 ms each (never below 16), and never raises it again in that process. On a
+discrete card with the default, decode runs whole again under a lowered cap once
+a decode step took less than 500 ms, up to about twice that step's depth and
+until one takes longer ([`internals/dispatch.md`](internals/dispatch.md),
+"Decode after a prefill armed the cap"). So `device.submit_dispatches = N`
 (`INFR_SUBMIT_DISPATCHES=N`) sets where the cap STARTS, not where it ends: on
 issue 94's RX 580, 128 and 256 both ended on the 62 the measured forwards asked
 for. `device.submit_dispatches = 0` is the kill switch: one submit per forward,

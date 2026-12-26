@@ -191,6 +191,7 @@ the change that closes it; `git log` is the history. Rules: `AGENTS.md`,
 - [Split-K prefill partials pass `maxStorageBufferRange` at about 131k keys on the 512 chunk](split-k-partials-binding-range.md)
 - [Vulkan streamed prefill and the default decode GEMV, 2026-11-13 read](streamed-prefill-gemv-read-left.md)
 - [The specialized subgroup GEMV: GCN, and width 8 on the Xe1](subgroup-gemv-widths.md)
+- [`observe_forward` ratchets the submit cap with a separate load and store](submit-cap-ratchet-race.md)
 - [The XTX and Raphael cells still behind llama.cpp, and the owed reruns](tunable-shape-cells-behind.md)
 - [Research kernels for hardware no maintainer has](untested-hardware-kernels.md)
 - [Without cooperative matrices, IQ2_XXS, IQ2_XS and IQ3_XXS prefill row by row](vulkan-codebook-prefill-tiles.md)

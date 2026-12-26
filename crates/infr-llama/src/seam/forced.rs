@@ -554,8 +554,8 @@ pub struct GreedyTail {
     /// device cannot say, since the bound tightens as the backend measures its forwards.
     pub chain_allowed: Option<usize>,
     /// The generation's backend's submit splitter cap after the generation (`0`: forwards are not
-    /// split; a backend seeded to split prefill only can report a cap here and still not split
-    /// decode), reported beside a chain that backend bounded.
+    /// split; a backend seeded to split prefill only, or whose decode was measured fast, can
+    /// report a cap here and still not split decode), reported beside a chain that backend bounded.
     pub submit_cap: usize,
     /// The record-once decode recordings the generation made: one where the whole decode replayed
     /// a single recording, none where the backend does not replay the model.

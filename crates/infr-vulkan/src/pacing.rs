@@ -17,6 +17,121 @@ pub fn prefill_only_seed(
     submit_dispatches.is_none() && initial_cap_is_derived && !integrated && slow_class && cap > 0
 }
 
+/// Whether decode may run whole again once its own time is measured, though a prefill armed the
+/// splitter: only where the initial cap is the derived default on a discrete device. A cap a
+/// person or a tuning row chose, and an integrated device's, splits decode for good.
+pub fn decode_is_paced(
+    submit_dispatches: Option<usize>,
+    initial_cap_is_derived: bool,
+    integrated: bool,
+) -> bool {
+    submit_dispatches.is_none() && initial_cap_is_derived && !integrated
+}
+
+/// A decode forward under this total time runs whole. Half of [`infr_core::SUBMIT_DANGER_NS`]: a
+/// submit that comes near the watchdog can complete and lose the device at the NEXT submit
+/// (`docs/internals/dispatch.md`), so the slow sample has to come well before that.
+const DECODE_WHOLE_BELOW_NS: u64 = infr_core::SUBMIT_DANGER_NS / 2;
+
+/// The positions [`decode_reach`] adds to a step's depth, for the part of its time that does not
+/// grow with depth: a step judged at depth `d` vouches for `2 * d + 512`.
+const REACH_BASE_ROWS: usize = 512;
+
+/// How far a decode step of `layers` layers reaches over at most `kv_len` positions, in cache
+/// rows. One model's step time grows at most about linearly with it while the caches stay where
+/// they are; across layer counts it can grow faster (`docs/internals/dispatch.md`, "Not covered").
+/// The layers count because a one-layer draft head shares the backend, and so the judgement, with
+/// the model it drafts for.
+pub fn decode_reach(layers: usize, kv_len: usize) -> usize {
+    layers
+        .max(1)
+        .saturating_mul(kv_len.saturating_add(REACH_BASE_ROWS))
+}
+
+/// What the measured decode forwards said since the splitter armed. The order is the rule: a
+/// sample only ever moves it up, so `Slow` is final.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DecodePace {
+    /// Nothing measured: split.
+    Unjudged,
+    /// Every sample was fast, the furthest at this [`decode_reach`]: whole up to twice that, which
+    /// a step under [`DECODE_WHOLE_BELOW_NS`] keeps under the danger threshold for the same model.
+    Fast(usize),
+    /// One sample was slow: split for the rest of the process, at every reach.
+    Slow,
+}
+
+impl DecodePace {
+    /// The pace of one decode forward of `ns` at `reach`.
+    pub fn of(ns: u64, reach: usize) -> Self {
+        if ns < DECODE_WHOLE_BELOW_NS {
+            Self::Fast(reach)
+        } else {
+            Self::Slow
+        }
+    }
+
+    /// One integer in the same order, for the atomic maximum in `VulkanShared::decode_took`.
+    pub fn to_bits(self) -> usize {
+        match self {
+            Self::Unjudged => 0,
+            Self::Fast(reach) => reach.clamp(1, usize::MAX - 1),
+            Self::Slow => usize::MAX,
+        }
+    }
+
+    pub fn from_bits(bits: usize) -> Self {
+        match bits {
+            0 => Self::Unjudged,
+            usize::MAX => Self::Slow,
+            reach => Self::Fast(reach),
+        }
+    }
+}
+
+/// Everything that decides how decode is submitted, read at one time. Pure, so the rule is
+/// testable for every device class without a GPU.
+#[derive(Clone, Copy, Debug)]
+pub struct DecodePacing {
+    /// `VulkanShared::submit_dispatch_cap`.
+    pub submit_cap: usize,
+    /// `VulkanShared::split_prefill_only`.
+    pub prefill_only: bool,
+    /// [`decode_is_paced`].
+    pub paced: bool,
+    pub pace: DecodePace,
+}
+
+impl DecodePacing {
+    /// The cap decode has before its own time counts: none while it is only a slow-class seed.
+    fn armed_cap(self) -> usize {
+        if self.prefill_only {
+            0
+        } else {
+            self.submit_cap
+        }
+    }
+
+    /// The cap of a decode forward or recording at `reach` (`0` = whole).
+    pub fn cap(self, reach: usize) -> usize {
+        match self.pace {
+            DecodePace::Fast(judged) if self.paced && reach <= judged.saturating_mul(2) => 0,
+            _ => self.armed_cap(),
+        }
+    }
+
+    /// The longest chain of decode steps in one submit: one step once the splitter is armed, also
+    /// where decode runs whole, since a chain is several steps under one watchdog.
+    pub fn max_chain(self) -> usize {
+        if self.armed_cap() == 0 { usize::MAX } else { 1 }
+    }
+
+    /// Whether the next decode forward's time can change anything, and its reach its cap.
+    pub fn watched(self) -> bool {
+        self.paced && self.armed_cap() != 0 && self.pace != DecodePace::Slow
+    }
+}
+
 /// The submit splitter's cap after one forward: `cur` is the cap now, `busy_ns` the forward's
 /// GPU-busy time across `dispatches` dispatches, `disabled` the configured kill switch
 /// (`INFR_SUBMIT_DISPATCHES=0`). Pure, so the arming rule is testable without a GPU.
@@ -98,8 +213,9 @@ impl ForwardClock {
     }
 
     /// Feed this forward (`dispatches` across all its segments, every one of them completed) to
-    /// [`VulkanBackend::observe_forward`].
-    pub(crate) fn observe(self, be_: &VulkanBackend, dispatches: usize) {
+    /// [`VulkanBackend::observe_forward`], and a decode step's (which has a [`decode_reach`]) to
+    /// `VulkanShared::decode_took`.
+    pub(crate) fn observe(self, be_: &VulkanBackend, dispatches: usize, reach: Option<usize>) {
         let busy_ns = self.busy_ns(be_);
         // What the splitter did, for a report (`RUST_LOG=infr_vulkan=debug`): the forward's own
         // dispatches, GPU time and the work bound's estimate of it, then the backend's totals so
@@ -114,6 +230,9 @@ impl ForwardClock {
             be_.work_measured_gflops(),
         );
         be_.observe_forward(busy_ns, dispatches);
+        if let Some(reach) = reach {
+            be_.shared.decode_took(busy_ns, 1, reach);
+        }
         if be_.cfg.prof.vram
             && !be_
                 .shared
@@ -126,6 +245,52 @@ impl ForwardClock {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The time `VulkanShared::decode_took` takes instead of the measured one on this thread.
+    pub(crate) static TEST_DECODE_NS: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl VulkanShared {
+    pub(crate) fn decode_pacing(&self) -> DecodePacing {
+        DecodePacing {
+            submit_cap: self.submit_dispatch_cap.load(Ordering::Relaxed),
+            prefill_only: self.split_prefill_only.load(Ordering::Relaxed),
+            paced: self.decode_paced,
+            pace: DecodePace::from_bits(self.decode_pace.load(Ordering::Relaxed)),
+        }
+    }
+
+    /// Judge `steps` decode steps at `reach` that took `total_ns` together, all their segments
+    /// included.
+    fn decode_took(&self, total_ns: u64, steps: usize, reach: usize) {
+        if !self.decode_pacing().watched() {
+            return;
+        }
+        #[cfg(test)]
+        let total_ns = TEST_DECODE_NS.get().unwrap_or(total_ns);
+        let ns = total_ns / steps.max(1) as u64;
+        let pace = DecodePace::of(ns, reach);
+        // The maximum, so that a fast sample of another thread never undoes a slow one, nor a near
+        // one a far one.
+        let before = self
+            .decode_pace
+            .fetch_max(pace.to_bits(), Ordering::Relaxed);
+        let news = match pace {
+            DecodePace::Fast(_) if before == DecodePace::Unjudged.to_bits() => {
+                "runs whole while it reaches no further than twice the furthest fast step"
+            }
+            DecodePace::Slow if before != pace.to_bits() => "is split for the rest of this process",
+            _ => return,
+        };
+        tracing::info!(
+            "[infr] submit splitter: decode {news}, after a step of {} ms",
+            ns / 1_000_000,
+        );
+    }
+}
+
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl VulkanBackend {
     /// The submit splitter's current cap — see `VulkanShared::submit_dispatch_cap`. `0` =
@@ -134,13 +299,34 @@ impl VulkanBackend {
         self.shared.submit_dispatch_cap.load(Ordering::Relaxed)
     }
 
-    /// The cap for decode recordings and chains: unlimited while the cap is only a slow-device seed.
-    pub(crate) fn decode_submit_cap(&self) -> usize {
-        if self.shared.split_prefill_only.load(Ordering::Relaxed) {
-            0
-        } else {
-            self.submit_dispatch_cap()
+    /// The cap of the decode steps measured so far, `0` = whole, for a report of a decode run
+    /// (`infr bench`). A step that reaches further can have another.
+    pub fn decode_submit_cap(&self) -> usize {
+        self.decode_submit_cap_at(0)
+    }
+
+    /// The cap of a decode forward or recording at `reach` ([`decode_reach`]), `0` = whole.
+    pub(crate) fn decode_submit_cap_at(&self, reach: usize) -> usize {
+        self.shared.decode_pacing().cap(reach)
+    }
+
+    /// Run `steps` replayed decode steps and feed their wall time to the splitter: only with a
+    /// `reach`, which the caller has where the time can change something. Wall time, since a
+    /// recording writes no timestamps: a wait behind another thread's submits counts too, and can
+    /// only split more.
+    pub(crate) fn pace_replay(
+        &self,
+        reach: Option<usize>,
+        steps: usize,
+        run: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let start = reach.map(|reach| (reach, std::time::Instant::now()));
+        run()?;
+        if let Some((reach, start)) = start {
+            let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.shared.decode_took(ns, steps, reach);
         }
+        Ok(())
     }
 
     /// Start timing one forward for the submit splitter — see [`ForwardClock`].
@@ -226,7 +412,8 @@ impl VulkanBackend {
         }
     }
 
-    /// The submit splitter's cap as it stands NOW, for reporting (`infr bench`'s result line).
+    /// The submit splitter's cap as it stands NOW, for reporting (`infr bench`'s result line of a
+    /// prefill; a decode has [`Self::decode_submit_cap`]).
     /// `0` = unlimited, i.e. one command buffer per forward — see `Self::observe_forward` for
     /// why this is worth printing next to a throughput number.
     pub fn submit_cap_now(&self) -> usize {

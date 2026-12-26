@@ -43,6 +43,71 @@ integrated GPUs, 64 on slow discrete GPUs and 0 (unlimited) otherwise; it is
 ratcheted by `observe_forward` and `next_submit_cap`.
 `submit_cap_from_measurement` clamps to at least `MIN_SPLIT_DISPATCHES` (16).
 
+### Decode after a prefill armed the cap
+
+One slow prefill arms the cap for the rest of the process, and a decode step of
+the same model can still be tens of milliseconds. Splitting it then protects
+nothing and costs a few submits a token. So on a discrete device whose cap is
+the derived default (`decode_is_paced`), decode's own time decides, through one
+state that only moves forward (`DecodePace`):
+
+| State      | When                                                      | Decode is                     |
+| ---------- | --------------------------------------------------------- | ----------------------------- |
+| `Unjudged` | the cap armed, no decode step measured since              | split at the cap              |
+| `Fast`     | every step measured took under half of `SUBMIT_DANGER_NS` | whole up to twice that reach  |
+| `Slow`     | one step took that half (500 ms) or more; this is final   | split at the cap from then on |
+
+It starts split, and the limit is half the danger threshold, because a submit
+that comes near the watchdog can complete and lose the device at the next submit
+(sections 0c and 0d below): waiting for a second slow sample can be too late.
+
+`Fast` holds only up to a depth, because one backend serves several
+conversations and the next one can start far deeper. A step's **reach** is its
+layers, recurrent ones included, times its depth plus 512 (`decode_reach`), the
+512 standing for the part of its time that does not grow with depth. `Fast`
+keeps the furthest reach measured, and a step runs whole up to twice that, so a
+model judged at depth `d` is covered to `2 * d + 512`. For one model, whose
+layer count stays the same, a step's time grows at most about linearly with its
+reach while the caches stay where they are, so under 500 ms there means under
+about 1 s here. Across layer counts that does not hold (below). A step further
+out is split and measured, and vouches for the ones after it; a long decode
+moves the limit along by itself.
+The layers count because an MTP draft head shares the backend with its trunk:
+its one cheap layer does not vouch for the trunk's.
+
+Not covered, and run whole once before the next measurement: a step whose time
+grows faster than its reach.
+
+- A cache that moved to system memory under the same backend.
+- A second model with the same reach but slower layers.
+- A model with more layers near the start of its cache, after one with few
+  layers was measured deep. A layer's fixed work can be far more than the 512
+  rows counted for it. A one-layer draft head measured fast at depth 16,384
+  vouches for a 28-layer model up to a depth of about 690, and such a step takes
+  about 11 times the draft's, not twice. This is arithmetic, not a measurement:
+  it assumes that the draft's layer costs what one of the model's does, and
+  takes a layer's fixed work as about 9,900 rows, from Qwen3-1.7B's 20.5 ms a
+  token at depth 16,384 and 33.3 ms at 32,768 on an Arc A750. By it, the draft's
+  step would have to take about 180 ms for the model's to reach 2 s.
+
+- What is measured is one step with all its segments: a replay's wall time, a
+  chain's wall time divided by its steps, and a static single-token forward's
+  GPU time (`ForwardClock`). Wall time also holds a wait behind another thread's
+  submits, which can only split more. No clock is read before the cap arms,
+  after `Slow`, or on a device without the rule.
+- A tape carries the cap it was recorded at. When decode's cap has moved, the
+  next run records it again (`decode_cap_moved`), and a chain declines, so
+  the caller's per-token path records it.
+- `max_decode_chain` is 1 once the cap is armed, also while decode runs whole: a
+  chain is several steps in one submit.
+- `infr bench` names the cap of what it timed: decode's own
+  (`decode_submit_cap`) for `-n` alone, else the prefill's (`submit_cap_now`).
+
+Everything else is split as the cap says: integrated devices, and a cap that
+`device.submit_dispatches` or a tuning row, file or flag set. A slow-class
+device's derived cap spares decode until a measured forward tightens it, and the
+rule holds from then on.
+
 ## Budgets
 
 The `submit.budget_ms` tuning parameter (250 ms on reset-prone devices, 500 ms
@@ -54,9 +119,10 @@ hard-coded 2 s, measured only on RADV (2.06 s) and AMD Windows TDR.
 
 - **Prefill:** all three bounds.
 - **Decode:**
-  - Static walk: the dispatch cap only; rows=1 is never tagged.
-  - Replay (`record_decode_replay`): cap frozen at record time, no work bound,
-    no timestamps, no ratchet feedback.
+  - Static walk: the decode cap only; rows=1 is never tagged.
+  - Replay (`record_decode_replay`): the decode cap at record time, no work
+    bound, no timestamps. Its wall time moves decode's state above and never the
+    cap. Where decode has no such state, the segments stay as recorded.
   - Chained (`execute_chain`): `max_chain` reads the live cap.
 - **MTP verify:** tagged.
 - **Multi-GPU:** each rank's own splitter.
@@ -79,6 +145,7 @@ The known gaps in this coverage are in the backlog:
 [`work-bound-gaps`](../backlog/work-bound-gaps.md) (untagged dispatches and the
 never-raised prior on a cap-0 device),
 [`submit-cap-ratchet`](../backlog/submit-cap-ratchet.md),
+[`submit-cap-ratchet-race`](../backlog/submit-cap-ratchet-race.md),
 [`watchdog-ceiling-no-margin`](../backlog/watchdog-ceiling-no-margin.md),
 [`dispatch-base-twin-test`](../backlog/dispatch-base-twin-test.md) and
 [`bounded-gpu-waits-unverified`](../backlog/bounded-gpu-waits-unverified.md).

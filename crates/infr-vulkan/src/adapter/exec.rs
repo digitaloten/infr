@@ -36,6 +36,36 @@ fn gqa_current(be_: &VulkanBackend, replay: &DecodeReplay, kv_len: usize) -> boo
     })
 }
 
+/// The `decode_reach` of the step `replay` runs next, or `None` where nothing asks for it: its
+/// time cannot change how decode is submitted, nor its reach its cap ([`DecodePacing::watched`]).
+fn watched_reach(
+    be_: &VulkanBackend,
+    replay: &DecodeReplay,
+    bindings: &Bindings,
+) -> Result<Option<usize>> {
+    if !be_.shared.decode_pacing().watched() {
+        return Ok(None);
+    }
+    let positions = resolve(&replay.scratch, bindings, None, replay.positions)?;
+    let kv_len = kv_len_at(read_pos0(be_, positions)?);
+    Ok(Some(decode_reach(replay.layers, kv_len)))
+}
+
+/// Whether the next step of `replay` has another submit cap than its segments were cut at: a
+/// measured time moved it, or the step reaches further than a fast one vouches for. Only where
+/// decode is paced: elsewhere a tape keeps the segments it was recorded with.
+fn decode_cap_moved(
+    be_: &VulkanBackend,
+    replay: &DecodeReplay,
+    bindings: &Bindings,
+) -> Result<bool> {
+    if !be_.shared.decode_paced {
+        return Ok(false);
+    }
+    let reach = watched_reach(be_, replay, bindings)?.unwrap_or(0);
+    Ok(replay.recorded_cap != be_.decode_submit_cap_at(reach))
+}
+
 /// Whether `bindings` still binds every tensor `replay` recorded to the same buffer. Allocates
 /// nothing: it runs before every replayed token.
 fn bindings_unchanged(replay: &DecodeReplay, bindings: &Bindings) -> bool {
@@ -185,6 +215,14 @@ fn execute_plan(be_: &VulkanBackend, plan: &VkDecodePlan, bindings: &Bindings) -
     {
         *guard = None;
     }
+    // Another submit cap needs other segments: record again at the new one.
+    let cap_moved = match guard.as_ref() {
+        Some(replay) => decode_cap_moved(be_, replay, bindings)?,
+        None => false,
+    };
+    if cap_moved {
+        *guard = None;
+    }
     // A depth that has moved a layer into another ladder band invalidates the tape's group
     // decision: drop it here, and `current_replay` records it again at this position.
     let stale_gqa = match guard.as_ref() {
@@ -220,7 +258,8 @@ fn execute_plan(be_: &VulkanBackend, plan: &VkDecodePlan, bindings: &Bindings) -
         let last = read_pos0(be_, replay.params.as_ref())?;
         check_replay_depth(held_in_params(last)? + 1, replay.depth)?;
     }
-    replay.recorded.replay()?;
+    let reach = watched_reach(be_, replay, bindings)?;
+    be_.pace_replay(reach, 1, || replay.recorded.replay())?;
     if let Some(t) = &replay.tap {
         t.collect(be_, Some(read_pos0(be_, replay.params.as_ref())?))?;
     }
@@ -280,6 +319,16 @@ pub fn execute_chain(
         *guard = None;
         return Ok(None);
     }
+    // Another submit cap needs other segments. Decline (no step runs) and drop the recording, so
+    // the caller's per-token `execute` records it again at the new cap.
+    let cap_moved = match guard.as_ref() {
+        Some(replay) => decode_cap_moved(be_, replay, bindings)?,
+        None => false,
+    };
+    if cap_moved {
+        *guard = None;
+        return Ok(None);
+    }
     // Another ladder band needs another tape. Decline the chain (nothing has run) and drop the
     // recording; the caller's per-token `execute` records it again at the new depth.
     let stale_gqa = match guard.as_ref() {
@@ -332,7 +381,8 @@ pub fn execute_chain(
             "a chained replay overwrites every step's copies but the last",
         );
     }
-    replay.recorded.replay_n(n)?;
+    let reach = watched_reach(be_, replay, bindings)?;
+    be_.pace_replay(reach, n, || replay.recorded.replay_n(n))?;
     be_.precision_log()
         .forwards_ran(u32::try_from(n).expect("a chain's length fits a u32"));
     infr_core::prof::note_untimed_replay(&be_.cfg().prof, n as u64);
@@ -989,7 +1039,11 @@ fn execute_static_inner(
     // The splitter's second bound is the estimated GPU time recorded into the segment
     // (`crate::work`). Only multi-row GEMMs and GEMVs carry an estimate, so a single-token
     // forward never reaches it.
-    let limits = forward_limits(be_, single_token);
+    let reach = single_token.then(|| {
+        let (layers, built) = layer_span(graph);
+        decode_reach(layers, live_pos.map_or(built, kv_len_at))
+    });
+    let limits = forward_limits(be_, reach);
     // Paged forwards only: see `EarlySubmit`. It reuses the splitter's submit-and-continue
     // (`ForwardSegments::cut_if_due`), so its segments are pipelined, windowed and timed exactly
     // like the watchdog's, and `crate::segment_cut` checks the watchdog cap first, so it only ever
@@ -1116,7 +1170,7 @@ fn execute_static_inner(
         t.collect(be_, live_pos)?;
     }
     if forward {
-        end_forward(be_, clock, last_serial, submitted_dispatches);
+        end_forward(be_, clock, last_serial, submitted_dispatches, reach);
     }
     Ok(())
 }
@@ -1530,6 +1584,7 @@ fn end_forward(
     clock: crate::ForwardClock,
     last_serial: u64,
     dispatches: usize,
+    reach: Option<usize>,
 ) {
     if be_.moe_paged() {
         // The session's lock is released at the end of this statement.
@@ -1550,7 +1605,7 @@ fn end_forward(
     // Feed this forward back into the splitter: `finish` waited the last segment and every segment
     // has been waited, so each one's GPU interval is in the clock's sum. See `ForwardClock` for
     // why that, and not this forward's wall time, is what the watchdog bound is judged by.
-    clock.observe(be_, dispatches);
+    clock.observe(be_, dispatches, reach);
 }
 
 /// The early-submit cadence of a PAGED forward (`paging.early_submit_dispatches`): when to close

@@ -34,6 +34,147 @@ fn only_the_derived_slow_class_seed_spares_decode() {
     assert!(!prefill_only_seed(None, true, false, true, 0));
 }
 
+/// How decode is submitted on every class of device, before and after a prefill armed the
+/// splitter, and after each run of decode samples.
+#[test]
+fn decode_runs_whole_only_where_it_is_paced_and_measured_fast() {
+    use DecodePace::{Fast, Slow, Unjudged};
+    // Every sample here is of one step, and the next step reaches as far.
+    const AT: usize = 5_000;
+    const WHOLE: (usize, usize) = (0, usize::MAX);
+    let half = infr_core::SUBMIT_DANGER_NS / 2;
+    // (class, `device.submit_dispatches`, derived cap, integrated, slow class,
+    //  the cap at the start, the cap after a measured prefill)
+    let paced = [
+        ("discrete", None, true, false, false, 0, 62),
+        ("slow-class discrete", None, true, false, true, 64, 16),
+    ];
+    let split = [
+        ("integrated", None, true, true, false, 128, 50),
+        ("a person's cap", Some(32), true, false, false, 32, 16),
+        (
+            "a person's cap, slow class",
+            Some(32),
+            true,
+            false,
+            true,
+            32,
+            16,
+        ),
+        ("a tuning row's cap", None, false, false, false, 16, 16),
+    ];
+    let state =
+        |(_, set, derived, integrated, slow, cap, _): (_, _, _, _, _, usize, usize)| DecodePacing {
+            submit_cap: cap,
+            prefill_only: prefill_only_seed(set, derived, integrated, slow, cap),
+            paced: decode_is_paced(set, derived, integrated),
+            pace: Unjudged,
+        };
+    let armed = |s: DecodePacing, cap| DecodePacing {
+        submit_cap: cap,
+        prefill_only: false,
+        ..s
+    };
+    let after = |s: DecodePacing, ns: &[u64]| DecodePacing {
+        pace: ns
+            .iter()
+            .fold(s.pace, |p, &ns| p.max(DecodePace::of(ns, AT))),
+        ..s
+    };
+    let how = |s: DecodePacing| (s.cap(AT), s.max_chain());
+    for row in paced {
+        let (start, cap) = (state(row), row.6);
+        assert_eq!(how(start), WHOLE, "{}: nothing measured", row.0);
+        assert!(!start.watched(), "{}: a clock before the cap armed", row.0);
+        let s = armed(start, cap);
+        for (samples, pace, want) in [
+            (&[][..], Unjudged, cap),
+            (&[half - 1], Fast(AT), 0),
+            (&[half], Slow, cap),
+            (&[1, half - 1, 1], Fast(AT), 0),
+            (&[1, half], Slow, cap),
+            (&[1, half, 1, 1], Slow, cap),
+        ] {
+            let s = after(s, samples);
+            assert_eq!(s.pace, pace, "{} {samples:?}", row.0);
+            assert_eq!(how(s), (want, 1), "{} {samples:?}", row.0);
+            assert_eq!(s.watched(), pace != Slow, "{} {samples:?}", row.0);
+        }
+    }
+    for row in split {
+        let start = state(row);
+        for (s, cap) in [(start, row.5), (armed(start, row.6), row.6)] {
+            assert!(!s.watched(), "{}", row.0);
+            // A pace there would change nothing either.
+            for s in [s, after(s, &[1])] {
+                assert_eq!(how(s), (cap, 1), "{}", row.0);
+            }
+        }
+    }
+    // The kill switch: never armed, so never split, never bounded and never timed.
+    let off = state(("off", Some(0), true, false, false, 0, 0));
+    assert_eq!(how(off), WHOLE);
+    assert!(!off.watched());
+}
+
+/// A fast step vouches for decode up to twice its reach, a further one for more, and a slow one
+/// ends it at every reach.
+#[test]
+fn a_fast_decode_vouches_for_twice_its_reach() {
+    use DecodePace::{Fast, Slow, Unjudged};
+    const CAP: usize = 16;
+    let half = infr_core::SUBMIT_DANGER_NS / 2;
+    let cap = |pace: DecodePace, reach| {
+        DecodePacing {
+            submit_cap: CAP,
+            prefill_only: false,
+            paced: true,
+            pace,
+        }
+        .cap(reach)
+    };
+    // One layer at depth 1,000 vouches for depth 2 * 1,000 + 512 and no further.
+    let near = DecodePace::of(half - 1, decode_reach(1, 1_000));
+    assert_eq!(cap(near, decode_reach(1, 0)), 0);
+    assert_eq!(cap(near, decode_reach(1, 2_512)), 0);
+    assert_eq!(cap(near, decode_reach(1, 2_513)), CAP);
+    // A step from an empty cache already covers a short prompt.
+    let start = DecodePace::of(1, decode_reach(28, 0));
+    assert_eq!(cap(start, decode_reach(28, 512)), 0);
+    assert_eq!(cap(start, decode_reach(28, 513)), CAP);
+    // A one-layer draft head says nothing about the 28 layers at the same depth.
+    let draft = DecodePace::of(1, decode_reach(1, 100_000));
+    assert_eq!(cap(draft, decode_reach(1, 100_000)), 0);
+    assert_eq!(cap(draft, decode_reach(28, 100_000)), CAP);
+    // A graph without a layer still counts as one.
+    assert_eq!(decode_reach(0, 7), decode_reach(1, 7));
+
+    let far = DecodePace::of(1, decode_reach(1, 40_000));
+    for (a, b, most) in [
+        (Unjudged, near, near),
+        (near, far, far),
+        (far, near, far),
+        (far, Slow, Slow),
+        (Slow, far, Slow),
+    ] {
+        assert_eq!(a.max(b), most);
+        // The atomic keeps the maximum of the integers, so they have to order alike.
+        assert_eq!(
+            DecodePace::from_bits(a.to_bits().max(b.to_bits())),
+            most,
+            "{a:?} {b:?}"
+        );
+    }
+    assert_eq!(cap(DecodePace::of(half, decode_reach(1, 1)), 0), CAP);
+    // No reach is taken for one of the two ends.
+    for reach in [0, usize::MAX] {
+        assert!(matches!(
+            DecodePace::from_bits(Fast(reach).to_bits()),
+            Fast(_)
+        ));
+    }
+}
+
 #[test]
 fn next_submit_cap_arms_only_on_long_gpu_forwards() {
     let danger = infr_core::SUBMIT_DANGER_NS;
@@ -82,7 +223,7 @@ fn host_time_in_a_forward_does_not_arm_the_splitter() {
         busy < infr_core::SUBMIT_DANGER_NS / 10,
         "judged {busy} ns for two tiny segments"
     );
-    clock.observe(&be, 2);
+    clock.observe(&be, 2, None);
     assert_eq!(
         be.submit_dispatch_cap(),
         before,

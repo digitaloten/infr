@@ -741,13 +741,9 @@ impl Backend for VulkanBackend {
     /// to pack several decode steps into one: a decode graph is hundreds of dispatches, i.e.
     /// already at or past that cap on its own, so the honest bound there is a chain of ONE. A
     /// device that never splits (every discrete GPU) keeps the unbounded default, and the tuned
-    /// chained-decode fast path is untouched.
+    /// chained-decode fast path is untouched. See `DecodePacing::max_chain`.
     fn max_decode_chain(&self) -> usize {
-        if self.decode_submit_cap() == 0 {
-            usize::MAX
-        } else {
-            1
-        }
+        self.shared.decode_pacing().max_chain()
     }
 
     fn execute_chain(

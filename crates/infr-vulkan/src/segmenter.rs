@@ -25,21 +25,20 @@ pub use infr_core::{InFlight, SegmentCut, SegmentLimits};
 
 use crate::VulkanBackend;
 
-/// A forward's segment bounds: the splitter's cap, the decode one for a single-token graph, and
-/// the work bound.
-pub fn forward_limits(be_: &VulkanBackend, single_token: bool) -> SegmentLimits {
+/// A forward's segment bounds: the splitter's cap, the decode one for a single-token graph (which
+/// has a `decode_reach`), and the work bound.
+pub fn forward_limits(be_: &VulkanBackend, reach: Option<usize>) -> SegmentLimits {
     SegmentLimits::new(
-        if single_token {
-            be_.decode_submit_cap()
-        } else {
-            be_.submit_dispatch_cap()
+        match reach {
+            Some(reach) => be_.decode_submit_cap_at(reach),
+            None => be_.submit_dispatch_cap(),
         },
         be_.work_cut_budget_ns(),
     )
 }
 
-/// A decode recording's segment bounds: the decode cap alone. A recording has no work-bound cut
-/// (`docs/internals/dispatch.md`, "Coverage per path"; docs/backlog/work-bound-gaps.md).
-pub fn decode_recording_limits(be_: &VulkanBackend) -> SegmentLimits {
-    SegmentLimits::new(be_.decode_submit_cap(), 0)
+/// A decode recording's segment bounds: the decode cap `cap` alone. A recording has no work-bound
+/// cut (`docs/internals/dispatch.md`, "Coverage per path"; docs/backlog/work-bound-gaps.md).
+pub fn decode_recording_limits(cap: usize) -> SegmentLimits {
+    SegmentLimits::new(cap, 0)
 }

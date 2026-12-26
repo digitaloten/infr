@@ -302,6 +302,7 @@ impl VulkanBackend {
             work,
             submit_dispatch_cap,
             split_prefill_only,
+            decode_paced,
         } = announce_device(
             &cfg,
             instance,
@@ -477,6 +478,8 @@ impl VulkanBackend {
                 arena_barriers: AtomicU64::new(0),
                 submit_dispatch_cap: AtomicUsize::new(submit_dispatch_cap),
                 split_prefill_only: AtomicBool::new(split_prefill_only),
+                decode_paced,
+                decode_pace: AtomicUsize::new(DecodePace::Unjudged.to_bits()),
                 submit_split_disabled,
                 segment_ts_period,
                 segment_ts_bits,

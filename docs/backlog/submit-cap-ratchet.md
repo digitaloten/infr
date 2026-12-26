@@ -11,7 +11,9 @@ Waiting on the owner.
 and arms on a single sample, with a warning. The trade-off: a fast integrated
 GPU stays at cap 128 for good, and one noisy forward permanently arms a discrete
 card, which also collapses `max_decode_chain` to 1 and loses chained decode, a
-performance cliff. Whether to add recovery is the owner's call.
+performance cliff. (With the derived default, a discrete card's decode steps run
+whole again once one is measured fast; the chain bound stays.) Whether to add
+recovery is the owner's call.
 
 - **Evidence:** inferred from reading `observe_forward` and `next_submit_cap`;
   not measured.

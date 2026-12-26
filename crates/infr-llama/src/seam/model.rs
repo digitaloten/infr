@@ -64,7 +64,8 @@ pub struct BenchPlacement {
     /// independent of [`kv_k`](Self::kv_k).
     pub kv_v: DType,
     /// Dispatches per submit; `0` = unlimited, one command buffer per forward (every healthy
-    /// discrete GPU). Anything else means the submit splitter armed during this run.
+    /// discrete GPU). Anything else means the submit splitter armed during this run. Of the
+    /// forwards that were timed: a decode can run whole after a slow prefill armed the splitter.
     pub submit_cap: usize,
     /// Expert layers this run pages through the VRAM pager; `0` = every expert layer resident.
     /// Read off the backend's live pager session, not from a fresh placement decision: a warm load

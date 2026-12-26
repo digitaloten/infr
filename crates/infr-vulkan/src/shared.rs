@@ -218,6 +218,11 @@ pub struct VulkanShared {
     pub(crate) submit_dispatch_cap: AtomicUsize,
     /// Cap is only a `slow_device` seed: decode ignores it until a measured forward tightens it.
     pub(crate) split_prefill_only: AtomicBool,
+    /// Decode's own time may free it from a cap a prefill armed ([`decode_is_paced`]).
+    pub(crate) decode_paced: bool,
+    /// The [`DecodePace`] so far ([`DecodePace::to_bits`]), only ever raised
+    /// (`VulkanShared::decode_took`).
+    pub(crate) decode_pace: AtomicUsize,
     /// `device.submit_dispatches = 0` (`INFR_SUBMIT_DISPATCHES=0`) was configured: the splitter
     /// is OFF for the life of the backend, and `observe_forward` never arms it. The variable's
     /// documented meaning ("0 = never split — the kill switch if this ever misjudges a device");

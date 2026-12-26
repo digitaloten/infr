@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- On discrete GPUs, a slow prompt step no longer keeps every later token's work
+  split into several submits: decode runs whole again once a token is fast.
 - **The `tekken` and `pixtral` pre-tokenizers split as llama.cpp does**, not as
   the regex in Mistral's `tokenizer.json`: only ASCII letters have a case, so a
   run such as `ПриветМир` or `éAb` stays one pre-token. Ids are unchanged on the

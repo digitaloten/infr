@@ -176,6 +176,11 @@ impl RecordedCmd {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn segment_count(&self) -> usize {
+        self.segments.len()
+    }
+
     /// Submit the first segment and leave it running, as a replay cut short would.
     #[cfg(test)]
     pub(super) fn submit_without_waiting(&self) {
