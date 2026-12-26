@@ -1645,9 +1645,11 @@ cooperative matrices. It replaces `kernels.vulkan.dn_chunk_scan`, `dn_chunk` and
 and `chunked_split` what `INFR_DN_CHUNK_SCAN` did.
 
 `attn_decode.enabled` (default `true`) lets the decode split-K pass 1 take the
-decode-only `attn_decode` builds where one serves the shape; their output is
-bit-identical to the general `attn_partial` builds, which `false` keeps for an
-A/B. It replaces `kernels.vulkan.attn_decode` (`INFR_NO_ATTN_DECODE`).
+decode-only `attn_decode` builds where one serves the shape. They do the
+arithmetic of the general `attn_partial` builds, which `false` keeps for an A/B,
+and both are held to the CPU reference within its bound
+(`attn_decode_builds_match_their_emulation`); a driver may round them apart in
+the last bits. It replaces `kernels.vulkan.attn_decode` (`INFR_NO_ATTN_DECODE`).
 
 `deltanet_seq.ncol` (2, the state columns one `deltanet_seq` workgroup owns),
 `attn_decode.dsw` (32, the lanes that share one key's dot in the decode split-K
@@ -2335,13 +2337,14 @@ At head dim 256 the coopmat flash prefill takes the dedicated
 kernel with the head split across the same two column bands, so its shared
 memory stays 588 B a query row (9,408 B at `BM=16`, inside every 32 KiB device)
 while `ATTN_FLASH_MAX_HD` stays 128 for the shared-O hd<=128 builds' 32 KiB `Os`
-slab. It is taken only for causal prefill on the bound direct-read path
-(`attn_flash.stage`, `attn_flash.dequant` and `attn_flash.kv_bda` stay
-hd=128-only), with f16 K/V (a quantized cache reaches it through the
-`dequant_kv_f16` prepass), padded scratch, and a 64-key tile-padded K read that
-fits the cache's row capacity; `attn_flash_combine` loops over the head when
-`hd > 128`, so split-K merges hd=256 partials too. Shapes outside those gates
-fall through to `attn_nc_fa`, the non-FA coopmat tier or split-K as before.
+slab. It is taken only with `attn_flash.hd256` on (the default), for causal
+prefill on the bound direct-read path (`attn_flash.stage`, `attn_flash.dequant`
+and `attn_flash.kv_bda` stay hd=128-only), with f16 K/V (a quantized cache
+reaches it through the `dequant_kv_f16` prepass), padded scratch, and a 64-key
+tile-padded K read that fits the cache's row capacity; `attn_flash_combine`
+loops over the head when `hd > 128`, so split-K merges hd=256 partials too.
+Shapes outside those gates fall through to `attn_nc_fa`, the non-FA coopmat tier
+or split-K as before.
 
 `attn_flash.sg_rows` sends the coopmat flash prefill at head dim 128 over a
 bound f16 KV cache to `attn_flash_sg`, in which each of a workgroup's four
@@ -2387,8 +2390,9 @@ driver (`amd-proprietary-rdna3-flash-gqa-fold`)
 - `attn_flash.fold_kv_per_split` (`1..=max`, default `256`) is the fewest keys a
   raised GQA-fold split covers.
 
-`attn_flash.warp`, `attn_flash.kv_bda`, `attn_flash.stage` and
-`attn_flash.dequant` select among the cooperative-matrix flash prefill's builds:
+`attn_flash.warp`, `attn_flash.kv_bda`, `attn_flash.stage`, `attn_flash.dequant`
+and `attn_flash.hd256` select among the cooperative-matrix flash prefill's
+builds:
 
 - `attn_flash.warp` (default `true`) takes the register-tiled warp builds
   (`attn_flash_warp*`, and the `attn_flash_own`, `attn_flash_sg` and GQA-fold
@@ -2404,6 +2408,52 @@ driver (`amd-proprietary-rdna3-flash-gqa-fold`)
 - `attn_flash.dequant` (default `false`) decodes a `Q4_0`, `Q4_1`, `Q5_0` or
   `Q5_1` KV cache (K and V in the same format) inside the flash kernel instead
   of a `dequant_kv_f16` prepass, and wins over `attn_flash.stage`.
+- `attn_flash.hd256` (default `true`) serves a head-dim-256 prefill from
+  `attn_flash_own_bm16_hd256`. Off, the flash gate refuses it and the shape
+  takes the tier it would take without the build: from 64 rows the non-FA
+  cooperative-matrix path (`attn_qk_warp`, `attn_softmax`, `attn_pv_warp`),
+  below that split-K, and split-K or `attn_kv` where those do not serve (a cache
+  too short for the non-FA tier's 256-key read, for one). Measured on an RX 9060
+  XT (RADV, Mesa 26.3.1, 2026-12-26, commit `33035fedb`). That commit has no
+  such parameter: "off" is the commit with a local patch that made the flash
+  gate refuse head dim 256, which `INFR_TUNE=attn_flash.hd256=false` gives now.
+  - Speed: Qwen3.5-0.8B Q4_K_M,
+    `infr bench <gguf> --dev Vulkan0 -p 512 -n 0 -d D -r 8`, order on off off on
+    after a warm-up, mean of the last 6 reps, t/s, the two runs of each arm
+    (q8_0 KV cache: `--set kv.type_k=q8_0 --set kv.type_v=q8_0`):
+
+    | KV cache | d     | on               | off            |
+    | -------- | ----- | ---------------- | -------------- |
+    | f16      | 16384 | 11816.4, 11740.9 | 7014.6, 7013.6 |
+    | f16      | 32768 | 8980.0, 8964.6   | 3500.6, 3495.5 |
+    | q8_0     | 16384 | 11331.8, 11250.8 | 6846.6, 6837.2 |
+    | q8_0     | 32768 | 8548.1, 8533.6   | 3427.2, 3422.4 |
+
+  - Accuracy per op: relative L2 of the output against an f64 host attention on
+    inputs with 8 query heads, 2 KV heads and head dim 256, Gaussian K, V and
+    queries, each query leaning on one key, at 180 rows over 180 keys and 512
+    rows over 1900 keys:
+
+    | Path      | f16, 180 keys | f16, 1900 keys | q8_0, 180 keys | q8_0, 1900 keys |
+    | --------- | ------------- | -------------- | -------------- | --------------- |
+    | flash     | 1.05e-5       | 2.25e-5        | 2.13e-4        | 2.54e-4         |
+    | non-FA    | 1.69e-4       | 2.12e-4        | 2.72e-4        | 3.31e-4         |
+    | `attn_kv` | 3.3e-7        | not measured   | 2.13e-4        | not measured    |
+    | split-K   | not measured  | 4.4e-7         | not measured   | 2.53e-4         |
+
+    With a q8_0 cache, rounding the dequantised cache to f16 alone gives 2.13e-4
+    and 2.53e-4.
+
+  So with the switch off, from 64 rows the non-FA path replaces the build
+  wherever the key count rounded up to 256 fits the cache, unless its score tile
+  is too large for one storage binding, which takes split-K. Where the cache is
+  too short, a span longer than split-K's 512-key chunk takes split-K and a
+  shorter one `attn_kv`. Accuracy was measured at 180 and 1900 keys only, not at
+  the depths the speed was measured at, and nothing is claimed for deeper: with
+  an f16 cache the flash error about doubled from the one to the other (with
+  q8_0 it went from 2.13e-4 to 2.54e-4). At those two depths the build was more
+  accurate than the non-FA path, and with an f16 cache `attn_kv` and split-K
+  were more accurate than the build.
 
 `attn_flash.fresh_acc` (default `false`; no built-in row sets it yet) selects
 the fresh-accumulator twins (suffix `_fa`) of the hd=128 coopmat flash prefill
@@ -2525,11 +2575,13 @@ in registers at a time in its Q·K loop: two instead of four at head dim 128 wit
 2 query heads a workgroup, one instead of two at head dim 256 (the
 `attn_decode_*_short` builds). Other shapes have no such build and keep theirs.
 It is for a GPU whose threads have few registers: at the 32 lanes these kernels
-pin, ANV gives an Intel Xe1 thread 128 of them. The output is bit-identical
-(`attn_decode_short_pipeline_is_bit_identical`, shown on an Arc A750 under ANV).
-At head dim 256 the short loop still advances by pairs of keys, because the tail
-loop that takes an odd last key keeps the driver from fusing its two dots and
-the main loop does not.
+pin, ANV gives an Intel Xe1 thread 128 of them. The short builds do the default
+ones' arithmetic and are held to the CPU reference within its bound
+(`attn_decode_builds_match_their_emulation`); their output was bit-identical to
+the default ones' on an Arc A750 under ANV, which no test requires. At head dim
+256 the short loop still advances by pairs of keys, because the tail loop that
+takes an odd last key keeps the driver from fusing its two dots and the main
+loop does not.
 
 On that A750, where a build spills decides whether this helps, not how much.
 Compiled by Mesa 26.3.3 ANV (`INTEL_DEBUG=cs` on an Arc A750), the two-head
@@ -2627,27 +2679,27 @@ so the heads that share a KV head each load that chunk's K and V rows; at 2 or 4
 loads serves that many heads. It applies at head dim 128 without a sliding
 window, where those builds exist; other layers take 1, and a layer whose heads
 per KV head the value does not divide takes the largest of 2 and 1 that does.
-The output is bit-identical to 1. It pays where a layer's K/V no longer fits the
-device's last-level cache: on the RX 7900 XTX, Qwen3-8B decode at depth 32768 is
-24.3% faster at 2 than at 1, on the Raphael iGPU Qwen3-1.7B at depth 8192 is
-7.0% faster, on integrated Intel Xe1 Qwen3-0.6B is 11% to 43% faster at depths
-16384 to 32768, and on the NVIDIA MX550 Qwen3-0.6B at depth 4096 is 3.5% faster
-([`perf/vulkan-long-context.md`](perf/vulkan-long-context.md)). Default: `2`
-(proven bit-identical cross-tier win across discrete AMD RDNA3, integrated AMD
-RDNA2, integrated Intel Xe1, and NVIDIA MX550). `auto` selects the built-in
-ladder `1@0;2@1;4@4` over the layer's K and V bytes together
-(`kv_len · nkv · hd · element size · 2`) against `device.llc_bytes`: one head
-while the K/V fits the cache, two from one cache's worth, four from four (two
-query heads a KV head clamp the top step to 2; an unknown cache figure keeps 1).
-An explicit `auto`, fixed value, or ladder in the tuning file, config,
-`INFR_TUNE` or `--set` replaces the default. Built-in ladder rows override the
-default where measured: `auto` (`1@0;2@1;4@4`) on the RX 7900 XTX under Mesa
-RADV (`radv-rx7900xtx-decode-gqa-ladder`), `"2@0;4@4"` on the RX 9060 XT under
-RADV (`radv-rx9060xt-decode-gqa-ladder`), and `"1@0;2@1"` on integrated Intel
-Xe1 under Mesa ANV (`intel-xe-lp-anv-integrated-decode-gqa-ladder`) and on the
-NVIDIA MX550 (`nvidia-mx550-decode-gqa-ladder`), taking `1` while the layer fits
-cache and `2` past it, without `auto`'s `4@4` step, which loses on those two
-devices.
+Each head's arithmetic is that of 1, and both are held to the CPU reference
+within its bound. It pays where a layer's K/V no longer fits the device's
+last-level cache: on the RX 7900 XTX, Qwen3-8B decode at depth 32768 is 24.3%
+faster at 2 than at 1, on the Raphael iGPU Qwen3-1.7B at depth 8192 is 7.0%
+faster, on integrated Intel Xe1 Qwen3-0.6B is 11% to 43% faster at depths 16384
+to 32768, and on the NVIDIA MX550 Qwen3-0.6B at depth 4096 is 3.5% faster
+([`perf/vulkan-long-context.md`](perf/vulkan-long-context.md)). Default: `2` (a
+cross-tier win across discrete AMD RDNA3, integrated AMD RDNA2, integrated Intel
+Xe1, and NVIDIA MX550). `auto` selects the built-in ladder `1@0;2@1;4@4` over
+the layer's K and V bytes together (`kv_len · nkv · hd · element size · 2`)
+against `device.llc_bytes`: one head while the K/V fits the cache, two from one
+cache's worth, four from four (two query heads a KV head clamp the top step to
+2; an unknown cache figure keeps 1). An explicit `auto`, fixed value, or ladder
+in the tuning file, config, `INFR_TUNE` or `--set` replaces the default.
+Built-in ladder rows override the default where measured: `auto` (`1@0;2@1;4@4`)
+on the RX 7900 XTX under Mesa RADV (`radv-rx7900xtx-decode-gqa-ladder`),
+`"2@0;4@4"` on the RX 9060 XT under RADV (`radv-rx9060xt-decode-gqa-ladder`),
+and `"1@0;2@1"` on integrated Intel Xe1 under Mesa ANV
+(`intel-xe-lp-anv-integrated-decode-gqa-ladder`) and on the NVIDIA MX550
+(`nvidia-mx550-decode-gqa-ladder`), taking `1` while the layer fits cache and
+`2` past it, without `auto`'s `4@4` step, which loses on those two devices.
 
 `attn_split.rows_x` (`false` or `true`, default `false`) switches static small-m
 (`rows > 1`) split-K attention pass 1 (`attn_partial.comp`) to the row-major

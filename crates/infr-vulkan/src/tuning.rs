@@ -525,7 +525,7 @@ impl MemoryPlacement {
 }
 
 /// `attn_decode.short_pipeline`: the head dims whose split-K pass takes its `-DQK_SHORT` twin,
-/// bit-identical with half the keys in registers. Head dims are switched apart because the two
+/// with half the keys in registers. Head dims are switched apart because the two
 /// loops differ: at 128 the short one still has two keys in flight, at 256 only one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ShortPipeline {
@@ -771,6 +771,9 @@ pub(crate) struct Tuning {
     /// `attn_flash.row_own`: the coopmat flash prefill keeps O in loop-carried accumulators
     /// (`attn_flash_own`) instead of the `Os` shared slab; bit-identical output.
     pub flash_row_own: bool,
+    /// `attn_flash.hd256`: a head-dim-256 prefill takes the flash tier
+    /// (`attn_flash_own_bm16_hd256`); off, the flash gate refuses it.
+    pub flash_hd256: bool,
     /// `attn_flash.sg_rows`: the hd=128 split-K flash prefill takes `attn_flash_sg`.
     pub flash_sg_rows: bool,
     /// `attn_flash.coopmat2`: the hd=128 split-K flash prefill over a bound f16 cache takes the

@@ -350,7 +350,8 @@ them is cacheable:
   new kernels appear, and re-serialized (debounced, and on drop). One archive is
   serialized at a time in a process: when several are, `serializeToURL:` can
   fail with "cannot pack" or crash the process. Apple documents no threading
-  rule for it.
+  rule for it
+  ([known issue](../known-issues.md#metal-fails-or-crashes-when-two-archives-are-serialized-at-once)).
 
 The archive grows lazily during a run, so the lifecycle is Vulkan's
 (`infr-vulkan/src/pcache.rs`); the bytes go through the shared
@@ -375,7 +376,7 @@ is never used; a miss must recompile, not error.
 `INFR_PROF_STAGES` prints the breakdown: library-compile ms, PSO count and ms,
 archive hits vs misses, blob size. `MetalBackend::pipeline_cache_stats()`
 returns the same numbers plus the per-kernel `served` map (name → came from the
-archive). So that every push leaves a record, the macOS CI job runs
+archive). So that each completed run leaves a record, the macOS CI job runs
 `infr-metal`'s tests (every target but the bandwidth probes) with
 `--include-ignored --nocapture` so `tests/pcache.rs`'s cold-vs-warm table —
 front end vs back end, side by side — lands in the log permanently. If the

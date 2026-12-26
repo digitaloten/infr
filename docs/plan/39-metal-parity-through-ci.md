@@ -45,8 +45,7 @@ records what the runner allows.
   S17 and S18, and in S16 the `RmsNormAdd` half (it replaces a host loop). It
   puts OFF by default S16's plain-`Rope` half, which replaces the static
   `rope_f32` GPU dispatch with a taped one; its switch stays for users to try.
-- **Whole-model check.** It runs on every push to `main`, in `ci.yml`'s macOS
-  job.
+- **Whole-model check.** It runs on pushes to `main`, in `ci.yml`'s macOS job.
 - **Bandwidth probes.** `tests/gemv_bw.rs`, `deltanet_bw.rs`, `moe_bw.rs` and
   `dispatch_overhead.rs` move out of the default macOS job into the dispatch
   workflow. In run 49049926541 they dominate the test step (see Why), not the
@@ -151,15 +150,11 @@ Done (`f96a26e8`): `docs/backends/metal.md`, "Tests".
 ### S2 — the whole-model arm, dense
 
 - **Does:** a Metal arm in the teacher-forced tolerance comparison, scoring
-  against the CPU reference, for dense models only (MoE waits for S9).
-  - `ForcedOn` (`crates/infr-llama/src/seam/forced.rs`) has `CpuReference`,
-    `Cpu` and `Vulkan`; add `Metal` (the variant is not `cfg`-gated, so it
-    compiles on Linux).
-  - `SeamModel::forced_logits` (`seam/model/forced.rs`) gets the arm, and
-    `forced_run_metal` (`seam/forced.rs`) is modeled on `forced_run_vulkan`:
-    `MetalBackend::new_with`, `metal_upload_bind`, the forced run with
-    `route_scores = false`, and the dispatched-kernel list from S1 where Vulkan
-    reads its own. Precision stays `None` until S8.
+  against the CPU reference, for dense models only (MoE waits for S9). The run
+  and its measurement are done: `ForcedOn::Metal`, `forced_run_metal` with the
+  dispatched kernels, `measure_metal_tolerance` and a red proof of it on a
+  scaled weight (`crates/infr-llama/tests/support/metal.rs`). They hold Metal to
+  no bound. The gate is left:
   - `check_cached` (`tolerance/gate/verdict.rs`) hard-codes `ForcedOn::Vulkan`
     today; it takes `on`. `tests/support/forced.rs` gets Metal's counterpart of
     `resident_device_for`. The Vulkan-only parts each get a decision:
@@ -169,9 +164,10 @@ Done (`f96a26e8`): `docs/backends/metal.md`, "Tests".
     `forced_ctx_vulkan`'s context probe and `checked_device` (host-room and
     resident-VRAM checks on a Vulkan device) get a Metal counterpart reading the
     runner's working-set figure (`docs/backends/metal.md`), or a `not_exercised`
-    skip; `settle` only formats a verdict and needs no change. The kernel list
-    comes from S1's dispatched names, where Vulkan's `forced_run_vulkan` reads
-    `built_kernel_names()`, which lists kernels built, not dispatched.
+    skip; `settle` only formats a verdict and needs no change. Precision stays
+    `None` until S8.
+  - Which bounds hold on Metal is the maintainer's decision: the table's rows
+    come from other GPUs.
   - Run lists `metal` (the Float row) and `metal-kv-q8` (the KvQ8 row); no Int8
     rows. Of S2's models, only Qwen3-0.6B has a KvQ8 row (`TABLE` and
     `DEEP_TABLE`); Qwen3.5-0.8B has Float and Int8 rows only, and the synthetic
@@ -301,11 +297,11 @@ makes a command buffer fail.
   refuses larger heads ("exceeds MAX_HD 256"). Gemma 4 alternates head widths
   256 and 512 (the sliding layers and the global ones), so every Gemma 4 model
   fails on Metal today. Vulkan's `ATTN_KV_MAX_HD` (`adapter/lower/attention.rs`)
-  bounds `attn_kv.comp`, and its `hd512` parity cases
-  (`crates/infr-vulkan/tests/attn_decode_parity.rs`) test the `attn_decode`
-  kernel: two Vulkan kernels, neither the Metal one. Raise the Metal cap, write
-  Metal cases at both widths modeled on those, and keep the loud refusal above
-  the new cap.
+  bounds `attn_kv.comp`, and its `hd512` cases
+  (`crates/infr-vulkan/src/kernel_precision/attention/decode.rs`) test the
+  `attn_decode` kernel: two Vulkan kernels, neither the Metal one. Raise the
+  Metal cap, write Metal cases at both widths modeled on those, and keep the
+  loud refusal above the new cap.
 - **Why here:** the owner moved it ahead of the other features: Gemma 4 is the
   family it unblocks.
 - **Default:** replaces a refusal, not a GPU kernel; it is on.

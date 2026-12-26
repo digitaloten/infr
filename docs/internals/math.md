@@ -766,6 +766,9 @@ in the code, 2026-12-26). Which side the emulation follows is decided in
 
 ### What stays exact, and why
 
+Known issue:
+[AMD's Windows driver returns NaN from `tanh` of a large argument](../known-issues.md#amds-windows-driver-returns-nan-from-tanh-of-a-large-argument).
+
 Two groups of operations are held to the CPU rather than to the driver: RoPE's
 angle (the Dekker product of its reduction and the divide by the frequency
 factor, held to f64 and to the CPU's quotient), and the quantizers' scale and
@@ -1071,7 +1074,11 @@ load-bearing on RADV, not only on drivers that contract more.
 shared array it marks everything feeding that local `NoContraction`, the hot
 loop included (0 to 44 marks in one GEMV, the output unchanged). Put the step
 that needs it in a function of its own, and count the `NoContraction`
-decorations of each build before and after.
+decorations of each build before and after. The reach can also change the order
+in which a driver adds a `dot()` that feeds the `precise` value, not only rule
+out an fma: with `rmsnorm.comp`'s mean `precise`, the Intel Xe1 (Mesa 26.3.1)
+adds `rmsnorm_wide`'s `dot(v, v)` in order, where without it it adds it
+reversed.
 
 ### What the removed library cost
 

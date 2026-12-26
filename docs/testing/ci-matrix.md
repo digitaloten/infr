@@ -5,6 +5,11 @@ single-platform.
 
 ## The matrix
 
+Known issue:
+[Ubuntu 24.04's `glslc` cannot compile the shaders](../known-issues.md#ubuntu-2404s-glslc-cannot-compile-the-shaders),
+[A package-feed outage fails the `glslc` install, and the run](../known-issues.md#a-package-feed-outage-fails-the-glslc-install-and-the-run),
+[A GitHub macOS job never gets a runner](../known-issues.md#a-github-macos-job-never-gets-a-runner).
+
 Each OS has one job, built on `kryptic-sh/actions/rust-checks`: `linux`
 (`ubuntu-26.04`), `windows` (`windows-2025`) and `macos` (`macos-15`). The
 action sets up the toolchain, the cache and nextest, then runs each generic
@@ -68,7 +73,7 @@ through the build jobs skips a release. macOS is retried but not cached
 - **`macos`** runs, among its steps, the Metal parity suite, which needs a real
   Metal device and `--include-ignored`. `tests/pcache.rs`'s `--nocapture` output
   is the only place the cold-vs-warm pipeline-cache measurement is recorded for
-  every push, so it is load-bearing rather than debug noise, and
+  each completed run, so it is load-bearing rather than debug noise, and
   `tests/device_facts.rs` prints what the runner's Metal device allows (its
   families, memory and every pipeline's thread cap). The bandwidth probes
   (`gemv_bw`, `deltanet_bw`, `moe_bw`, `dispatch_overhead`) are evidence, not
@@ -242,8 +247,8 @@ replaces `.cargo/config.toml`'s `target-cpu=native` (see below).
   `[package.metadata.cargo-machete]` in its manifest with the reason.
 - **`ci-verdict` is the run's one verdict.** It needs every check job of
   `ci.yml` (`linux`, `windows`, `macos` and `dist`'s legs are in), runs
-  `if: always()` (except on a pull request's `closed` event, where every check
-  job and `ci-verdict` itself are skipped) and calls
+  `if: !cancelled()` (and not on a pull request's `closed` event, where every
+  check job and `ci-verdict` itself are skipped) and calls
   `kryptic-sh/actions/ci-verdict`: a needed job that failed, was cancelled or
   was skipped fails it. `dist` (skipped on pull requests) and `linux-arm-check`
   (skipped on tags) are in its `allow-skipped`; every other skip is a failure.
@@ -253,10 +258,17 @@ replaces `.cargo/config.toml`'s `target-cpu=native` (see below).
   to `[opened, synchronize, reopened, closed]`. A newer push to a PR cancels its
   older queued or running run, and merging or closing the PR cancels any
   still-running or queued run while skipping every job (no runner allocated).
-  Pushes to `main` or `v*` tags and manual `workflow_dispatch` runs each get a
-  group per ref and sha with `cancel-in-progress: false` and are never
-  cancelled. `cron.yml` never cancels, and `metal.yml`, which only runs by hand,
-  gives each run a group of its own.
+  Pushes to `main` share one group with `cancel-in-progress: true`, so a newer
+  push cancels the older queued or running run and only the newest commit gets a
+  verdict; a release's bump commit needs its own, and `AGENTS.md`'s "Releases"
+  rule keeps pushes off `main` until the release is published. Don't re-run an
+  older `main` run: it rejoins the shared group and cancels the newest commit's
+  run. A `v*` tag push and a manual `workflow_dispatch` run, on `main` too, get
+  a group of their own (the run id) with `cancel-in-progress: false`, so no
+  newer run cancels them, running or waiting. A shared group would not do: by
+  default GitHub keeps one waiting run per group, and a newer one cancels it.
+  `cron.yml` (scheduled and manual runs) and `metal.yml` (manual only) give each
+  run a group of its own too.
 - **Runner cost.** Windows and macOS bill at higher multipliers than Linux. If a
   job ever needs trimming, Windows and macOS are the expensive ones; the
   Linux-only checks are cheap to keep.
@@ -267,6 +279,9 @@ replaces `.cargo/config.toml`'s `target-cpu=native` (see below).
   sha they pushed, and the orchestrator watches its CI run.
 
 ## Temp files on Windows
+
+Known issue:
+[Creating a temp file on a Windows runner is denied](../known-issues.md#creating-a-temp-file-on-a-windows-runner-is-denied).
 
 Recorded 2026-11-17 to 2026-12-06, as Windows test runs failed to create temp
 files:

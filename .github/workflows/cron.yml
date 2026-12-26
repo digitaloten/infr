@@ -28,10 +28,11 @@ on:
 permissions:
   contents: read
 
+# Scheduled and manual runs are never cancelled, so each gets a group of its own
+# (the run id). A shared group would not do, even with cancel-in-progress false:
+# by default GitHub keeps one waiting run per group, and a newer one cancels it.
 concurrency:
-  group: cron-${{ github.workflow }}-${{ github.ref }}
-  # NOT cancel-in-progress: a manual dispatch must not kill a scheduled run
-  # partway through 45 minutes of interpretation.
+  group: cron-${{ github.run_id }}
   cancel-in-progress: false
 
 env:
@@ -93,6 +94,7 @@ jobs:
   # `SpinPool::new`'s `rayon::current_num_threads()`. That is upstream code and
   # not something this repo can fix; Tree Borrows accepts it and still checks
   # everything this pool does.
+  # Known issue: docs/known-issues.md, "Miri rejects a retag inside `rayon_core`".
   #
   # `-Zmiri-ignore-leaks`: rayon's global pool threads are never joined, and miri
   # treats main exiting with live threads as an error. Nothing to do with the
