@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 /// The residency rule that keeps a model off an integrated device without the host memory for it,
 /// and the device-memory rule that keeps it off a discrete one without the room for it.
 #[path = "hostroom.rs"]
-mod hostroom;
+pub mod hostroom;
 /// The resident run's floor the gate's device-memory rule prices; shared with `cpu_backend/`,
 /// which uses more of it.
 #[expect(
@@ -1195,23 +1195,43 @@ pub fn settle(subject: &str, verdict: &gate::Verdict) {
 /// against the emulated CPU reference via the data-type bounds ([`gate::GateMode::Emulated`],
 /// [`gate::runs_under_rope`], `docs/testing/gpu-tolerance.md`, "Under YaRN").
 pub fn gate(key: &str) {
+    gate_on(key, ForcedOn::Vulkan, |case| {
+        resident_device_for(key, case.bytes)
+    });
+}
+
+/// [`gate`] on the backend `on`, on the device `device` names once it has the room for the case;
+/// `None` skips.
+pub fn gate_on(key: &str, on: ForcedOn, device: impl FnOnce(&Case) -> Option<String>) {
     let _guard = watchdog(&format!("the {key} tolerance case"), GATE_TIMEOUT);
     let Some(case) = open_or_skip(key) else {
         return;
     };
-    let Some(device) = resident_device_for(key, case.bytes) else {
+    let Some(device) = device(&case) else {
         return;
     };
     let reference = reference_case(&case);
     let cache = ref_cache();
     let t_case = std::time::Instant::now();
     let table = table_name(key);
-    let runs = gate::runs_for(table).unwrap_or_else(|| panic!("no tolerance row for {table}"));
+    let runs = if on == ForcedOn::Metal {
+        gate::metal_runs_for(table)
+    } else {
+        gate::runs_for(table).ok_or_else(|| format!("no tolerance row for {table}"))
+    }
+    .unwrap_or_else(|why| panic!("{why}"));
     let plan = gate::runs_under_rope(&runs, &env_rope());
     report_rope_plan(key, &plan);
-    let verdict = gate::check_cached(key, table, &reference, &case, &plan.runs, cache, &mut |e| {
-        println!("{e}")
-    })
+    let verdict = gate::check_cached(
+        key,
+        table,
+        &reference,
+        &case,
+        on,
+        &plan.runs,
+        cache,
+        &mut |e| println!("{e}"),
+    )
     .unwrap_or_else(|e| panic!("{e:#}"));
     for n in verdict.not_exercised() {
         eprintln!("{n}");
@@ -1486,6 +1506,7 @@ pub fn gate_deep(key: &str) {
         table,
         &reference,
         &case,
+        ForcedOn::Vulkan,
         &plan.runs,
         ref_cache(),
         &mut |e| println!("{e}"),

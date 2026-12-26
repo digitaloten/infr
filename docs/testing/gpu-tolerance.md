@@ -9064,25 +9064,66 @@ INFR_UPDATE_OFFSETS=1 INFR_TOL_REFCACHE=on gatr job -- \
   --run-ignored all --no-capture -E 'test(=generate_tolerance_offsets)'
 ```
 
+## On Metal
+
+On a Mac the gate holds Metal to the table's Float and KvQ8 rows, which other
+GPUs set. Metal gets no rows of its own and moves no bound: a line outside a row
+is looked into first.
+
+| Run           | KV cache | Row                                                               |
+| ------------- | -------- | ----------------------------------------------------------------- |
+| `metal`       | f16      | Float                                                             |
+| `metal-kv-q8` | `q8_0`   | KvQ8, for a model that has one (of the models tested, Qwen3-0.6B) |
+
+```bash
+INFR_TEST_REQUIRE_MODELS=1 cargo nextest run -p infr-llama --release \
+  --test gpu_tolerance --run-ignored all --test-threads 1 --no-capture \
+  -E 'test(/^metal::metal_seam_tolerance/)'
+```
+
+The tests cover the two synthetic models, Qwen3-0.6B and Qwen3.5-0.8B, and a
+scaled weight that must turn the gate red. A run that names no kernel, or that
+kept an f16 cache where `q8_0` was asked for, fails. A real model needs its load
+and a quarter of the host's memory available; without it the test skips, or
+fails under `INFR_TEST_REQUIRE_MODELS=1`
+([`metal-gate-host-memory`](../backlog/metal-gate-host-memory.md)).
+
+**What it can see.** The scores of one decode attention kernel were multiplied
+by a constant, and the smallest change that crosses a row of Qwen3-0.6B was
+found by bisection, to within a tenth of the change (Apple M3 Pro, macOS 26.7.1,
+the only device tried):
+
+| Kernel body                                       | Row   | Scores too large | Scores too small |
+| ------------------------------------------------- | ----- | ---------------- | ---------------- |
+| `attnvec_q_body`, `q8_0` cache (`kv_cache.metal`) | KvQ8  | 2.9%             | 1.8%             |
+| `attnvec_body`, f16 cache (`attention.metal`)     | Float | 0.058%           | 0.092%           |
+
+A smaller mistake of this kind passes unseen on these prompts: up to 1.7% to
+2.8% in the `q8_0` kernel. In all four searches the 180-token prompt's decode
+rows decided. One kernel was changed at a time, and all its rows and heads
+alike, so the figures say nothing about a mistake in a single row or head.
+
+**What it leaves out.** A passing run prints two gaps: Metal reports no
+precision, so nothing is held to an emulated reference, and the greedy check
+drives Vulkan only, so Metal's own generation is not held to the per-token path.
+Beyond those, an opt-in YaRN is refused, deep prompts have no gate, and a
+routed-expert model has no run, since Metal refuses `Op::MoeRoute`.
+
+**A pass speaks only for the kernels that ran.** Each run prints its attention
+kernels. The `attnvec_*` kernels at head widths 64 and 128 need more threads
+than the GPU of GitHub's macOS runner offers, so decode attention takes the
+fallback there, and a green run on it says nothing about them
+(`docs/backends/metal.md`, "CI runner device facts").
+
+`measure_metal_tolerance` prints the figures without a bound, for the models of
+`INFR_TOL_MODELS` and, with `INFR_TOL_DEPTH`, for a deep prompt. The other
+settings of `measure_gpu_tolerance`, `INFR_TOL_PROMPTS`, `INFR_TOL_ONLY` and
+`INFR_TOL_UBATCH` among them, do nothing there. One Mac's `q8_0` figures are in
+[Metal](../backends/metal.md#quantized-kv-caches-infr_kv_type_k--infr_kv_type_v).
+
 ## Not measured
 
-- **Metal** has no rows in the table and no gate. `measure_metal_tolerance`
-  measures it on a Mac: the models of `INFR_TOL_MODELS` with an f16 and a `q8_0`
-  KV cache, each against the CPU reference with the same cache. It skips the
-  `q8_0` line where the run kept an f16 cache, and a deep prompt the host has no
-  memory for. For a routed-expert model `Op::MoeRoute` is also missing on Metal,
-  which refuses it by name today. What the gate needs is plan 39's S2. One Mac's
-  `q8_0` figures are in
-  [Metal](../backends/metal.md#quantized-kv-caches-infr_kv_type_k--infr_kv_type_v).
-  The other settings of `measure_gpu_tolerance`, `INFR_TOL_PROMPTS`,
-  `INFR_TOL_ONLY` and `INFR_TOL_UBATCH` among them, do nothing there.
-
-  ```bash
-  INFR_TOL_MODELS=qwen3-0.6b cargo nextest run -p infr-llama --release \
-    --test gpu_tolerance --run-ignored all --no-capture \
-    -E 'test(=metal::measure_metal_tolerance)'
-  ```
-
+- **Metal**, beyond what "On Metal" above lists.
 - **Windows, for everything routed-expert**: the synthetic MoE's row, its gate
   test, the own-routing check and its planted bugs ran under RADV only.
 - **Real MoE models** in the gate (two are measured above, none has a row),

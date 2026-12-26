@@ -1,6 +1,7 @@
 use super::configs::config;
 use super::evaluate::{
-    classify_emulated_error, emulated_lines, tail_without_boundary, without_int8_kernels,
+    classify_emulated_error, emulated_lines, metal_ran_other_kernels, tail_without_boundary,
+    without_int8_kernels,
 };
 use super::*;
 use crate::EngineConfig;
@@ -105,6 +106,36 @@ fn every_row_is_scored_by_its_models_runs() {
         }
     }
     assert_eq!(runs_for("not-in-the-table.gguf"), None);
+}
+
+/// Metal's run lists: each run names a configuration and has a row, a KvQ8 row adds the `q8_0`
+/// run, no Int8 row is run, and a routed-expert model has no runs.
+#[test]
+fn metal_runs_the_float_and_kv_q8_rows_of_dense_models() {
+    let (mut with_q8, mut routed) = (0, 0);
+    for e in TABLE {
+        let float = lookup(e.model, Float).expect("a model with a row has a Float one");
+        let runs = match metal_runs_for(e.model) {
+            Ok(runs) => runs,
+            Err(why) => {
+                assert!(float.route_near_tie.is_some(), "{why}");
+                assert!(why.contains("routes experts"), "{why}");
+                routed += 1;
+                continue;
+            }
+        };
+        for &(name, class) in &runs {
+            assert!(gpu_config(name).is_ok(), "{name} names no configuration");
+            assert!(lookup(e.model, class).is_some(), "{}: {name}", e.model);
+        }
+        let q8 = lookup(e.model, KvQ8).is_some();
+        with_q8 += usize::from(q8);
+        let classes: Vec<_> = runs.iter().map(|r| r.1).collect();
+        assert_eq!(classes, if q8 { vec![Float, KvQ8] } else { vec![Float] });
+    }
+    assert!(with_q8 > 0 && routed > 0, "the table no longer covers both");
+    let why = metal_runs_for("not-in-the-table.gguf").expect_err("a model with no row");
+    assert!(why.contains("no tolerance row"), "{why}");
 }
 
 /// Under an opt-in YaRN the float runs are kept (and gated via [`GateMode::Emulated`]) and
@@ -284,14 +315,9 @@ fn every_deep_row_is_scored_by_its_models_deep_runs() {
     assert_eq!(deep_runs_for("synthetic-f32"), None);
 }
 
-/// An Int8-class run that scored no int8-activation kernel is reported as not exercising its
-/// row: the config mask off, and every int8 route turned off by tuning while the dot stays on
-/// (what the run's dispatch report says). A run that did score int8 kernels, another class and
-/// another backend are not that report.
-#[test]
-fn an_int8_run_without_an_int8_kernel_is_reported() {
-    use infr_core::precision::{Int8Act, Math, PhaseMath};
-    let run = |precision: Option<PrecisionReport>, i8_dot: bool| ForcedLogits {
+/// A forced run with no rows: what the checks that read only a run's reports are given.
+fn run_without_rows(precision: Option<PrecisionReport>, i8_dot: bool) -> ForcedLogits {
+    ForcedLogits {
         positions: Vec::new(),
         logits: Vec::new(),
         vocab: 0,
@@ -311,7 +337,17 @@ fn an_int8_run_without_an_int8_kernel_is_reported() {
         chunk_starts: Vec::new(),
         precision,
         shape: crate::seam::GraphShape::default(),
-    };
+    }
+}
+
+/// An Int8-class run that scored no int8-activation kernel is reported as not exercising its
+/// row: the config mask off, and every int8 route turned off by tuning while the dot stays on
+/// (what the run's dispatch report says). A run that did score int8 kernels, another class and
+/// another backend are not that report.
+#[test]
+fn an_int8_run_without_an_int8_kernel_is_reported() {
+    use infr_core::precision::{Int8Act, Math, PhaseMath};
+    let run = run_without_rows;
     // What a run with an int8 route on reports: an int8 Linear in its prefill phase.
     let int8 = {
         let mut prefill = PhaseMath::default();
@@ -359,6 +395,29 @@ fn an_int8_run_without_an_int8_kernel_is_reported() {
         Int8,
         &run(None, false)
     ));
+}
+
+/// A Metal run that names no kernel, or that kept an f16 cache where its row is for `q8_0`, is
+/// refused; another backend's run is not looked at. This covers the rule alone: the evaluator asks
+/// it only of a run on Metal, which no other OS can make.
+#[test]
+fn a_metal_run_of_other_kernels_is_refused() {
+    let ran = |on, kv, kernels: &[&'static str]| {
+        let mut g = run_without_rows(None, false);
+        g.kernels = kernels.to_vec();
+        metal_ran_other_kernels(on, kv, &g)
+    };
+    let q8 = Some(("q8_0", "q8_0"));
+    assert_eq!(ran(ForcedOn::Metal, None, &["attention_f16kv"]), None);
+    assert_eq!(
+        ran(ForcedOn::Metal, q8, &["add_f32", "attention_q8kv"]),
+        None
+    );
+    let why = ran(ForcedOn::Metal, q8, &["attention_f16kv"]).expect("a refused run");
+    assert!(why.contains("f16 KV cache"), "{why}");
+    let why = ran(ForcedOn::Metal, None, &[]).expect("a refused run");
+    assert!(why.contains("no kernel"), "{why}");
+    assert_eq!(ran(ForcedOn::Vulkan, q8, &[]), None);
 }
 
 /// A tail with a chunk boundary inside it is exercised, one without is reported, and a run that

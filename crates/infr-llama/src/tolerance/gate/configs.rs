@@ -35,7 +35,7 @@ pub fn kv_types(c: &mut EngineConfig, k: &str, v: &str) {
     c.kv.type_v_specified = true;
 }
 
-/// A named Vulkan configuration of the gate.
+/// A named GPU configuration of the gate.
 #[derive(Clone, Copy)]
 pub struct GpuConfig {
     pub name: &'static str,
@@ -115,10 +115,24 @@ pub const GPU_CONFIGS: &[GpuConfig] = &[
     ),
 ];
 
-/// The [`GPU_CONFIGS`] entry named `name`, or the error a run naming no configuration gets.
+/// Every configuration a gate run on Metal can name. Metal has no int8-activation path and no
+/// cooperative matrices to turn off, so only the KV format sets two runs apart. Both name it: the
+/// reference's f16 must not depend on a default.
+pub const METAL_CONFIGS: &[GpuConfig] = &[
+    config("metal", |c| kv_types(c, "f16", "f16")),
+    kv_config(
+        "metal-kv-q8",
+        |c| kv_types(c, "q8_0", "q8_0"),
+        ("q8_0", "q8_0"),
+    ),
+];
+
+/// The [`GPU_CONFIGS`] or [`METAL_CONFIGS`] entry named `name`, or the error a run naming no
+/// configuration gets.
 pub fn gpu_config(name: &str) -> Result<&'static GpuConfig> {
     GPU_CONFIGS
         .iter()
+        .chain(METAL_CONFIGS)
         .find(|c| c.name == name)
         .ok_or_else(|| anyhow!("no gate configuration is named {name:?}"))
 }

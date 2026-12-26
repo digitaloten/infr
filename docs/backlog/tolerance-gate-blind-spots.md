@@ -51,8 +51,8 @@ Routed-expert (MoE) models:
   f32 branch only.
 - **Vulkan reads back the selection, not the scores**
   (`Op::MoeRoute::dst_scores` is refused), so only a CPU run can be a routing
-  reference; Metal refuses `Op::MoeRoute`, so a `ForcedOn::Metal` arm needs it
-  first.
+  reference. Metal refuses `Op::MoeRoute` altogether, so a routed-expert model
+  has no run there.
 - **The dual dense-and-MoE layers** (gemma-4 MoE, DiffusionGemma) take a
   supplied selection through `emit_route`: not run, no such model cached.
 - **A forced run does not run the path from a router's own pick into its
@@ -160,7 +160,8 @@ Other:
 - **Not covered by the gate:** every real MoE model, KV formats other than f16
   and q8_0, models not cached here
   ([`vocab-cosine-tests`](vocab-cosine-tests.md)'s Qwen3.5-MoE and
-  DiffusionGemma), Metal (no Apple hardware), and every device but these two.
+  DiffusionGemma), what [On Metal](../testing/gpu-tolerance.md#on-metal) leaves
+  out, and every device but these two and the Apple M3 Pro named there.
 - **`infr tune check` sees what the gate sees and no more:** a parameter acting
   only in an int8 kernel is judged by the Int8 smoke row; one acting past the
   prompts' depth, in another batch shape, in the chained sampler or at another

@@ -6,7 +6,7 @@ use crate::seam::ForcedOn;
 use crate::tolerance::PathClass;
 use crate::tolerance::greedy::{GreedyOutcome, greedy};
 use crate::tolerance::oracle::RefCache;
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 
 /// What [`check`] found: the teacher-forced evaluation and the greedy check.
 #[derive(Clone, Debug, Default)]
@@ -109,18 +109,37 @@ pub fn check(
     runs: &[(&str, PathClass)],
     log: Log,
 ) -> Result<Verdict> {
-    check_cached(key, table, reference, test, runs, None, log)
+    check_cached(
+        key,
+        table,
+        reference,
+        test,
+        ForcedOn::Vulkan,
+        runs,
+        None,
+        log,
+    )
 }
 
-/// [`check`] with the CPU reference served through `cache` when one is given
+/// [`check`] on the backend `on`, with the CPU reference served through `cache` when one is given
 /// ([`Reference::cached`]), else computed. Either way the seconds the reference spent hashing the
 /// model's weights for the key, computing and reading from the cache are logged as three
 /// [`Event::Time`]s once the greedy check is done.
+///
+/// On Metal the table's rows alone decide. It reports no precision, so no reference can be emulated
+/// for it, and the greedy check drives Vulkan: both are in the verdict's
+/// [`not_exercised`](Verdict::not_exercised). An opt-in YaRN, which only the emulated gate can
+/// hold, is an error there.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate input of the check"
+)]
 pub fn check_cached(
     key: &str,
     table: &str,
     reference: &Case,
     test: &Case,
+    on: ForcedOn,
     runs: &[(&str, PathClass)],
     cache: Option<&RefCache>,
     log: Log,
@@ -133,13 +152,19 @@ pub fn check_cached(
         } else {
             GateMode::Emulated
         };
+    let on_metal = on == ForcedOn::Metal;
+    if on_metal && gate_mode == GateMode::Emulated {
+        return Err(anyhow!(
+            "{key}: Metal reports no precision, so nothing can hold a run of it under YaRN"
+        ));
+    }
     let cmp = Comparison {
         key,
         table,
         reference: &reference,
         test,
-        on: ForcedOn::Vulkan,
-        emulated: true,
+        on,
+        emulated: !on_metal,
         gate_mode,
     };
     let mut forced = evaluate_with(&cmp, runs, |_, _, _, _| {}, &mut *log)?;
@@ -148,6 +173,11 @@ pub fn check_cached(
         not_exercised,
         ..
     } = &mut forced;
+    if on_metal {
+        not_exercised.push(format!(
+            "{key}: Metal reports no precision, so no run was held to an emulated reference"
+        ));
+    }
     reference.check_prefill(key, failures, not_exercised);
     log(Event::Time {
         key,
@@ -155,7 +185,15 @@ pub fn check_cached(
         seconds: t0.elapsed().as_secs_f64(),
     });
     let t0 = std::time::Instant::now();
-    let greedy = if test.tail.is_some() {
+    let greedy = if on_metal {
+        GreedyOutcome {
+            not_exercised: vec![format!(
+                "{key}: the greedy check drives Vulkan only, so Metal's own generation is not \
+                 held to the per-token path"
+            )],
+            ..GreedyOutcome::default()
+        }
+    } else if test.tail.is_some() {
         GreedyOutcome {
             not_exercised: vec![format!(
                 "{key}: a deep case runs no greedy check, so its chained and replayed decode at \

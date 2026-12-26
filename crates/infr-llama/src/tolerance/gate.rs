@@ -15,8 +15,8 @@ mod runs;
 mod verdict;
 
 pub use configs::{
-    GPU_CONFIGS, GpuConfig, Overridden, gpu_config, kv_types, overridden, vulkan_float,
-    vulkan_float_nocoopmat,
+    GPU_CONFIGS, GpuConfig, METAL_CONFIGS, Overridden, gpu_config, kv_types, overridden,
+    vulkan_float, vulkan_float_nocoopmat,
 };
 pub use evaluate::{
     Comparison, EmulatedOutcome, Evaluation, GateMode, RunOutcome, Scored, evaluate_with,
@@ -25,7 +25,8 @@ pub use evaluate::{
 pub use reference::{Reference, forced, forced_along, forced_reference, forced_with};
 pub(super) use runs::entry;
 pub use runs::{
-    FileIdentity, RopeRuns, capacity_verdict, check_file, deep_runs_for, runs_for, runs_under_rope,
+    FileIdentity, RopeRuns, capacity_verdict, check_file, deep_runs_for, metal_runs_for, runs_for,
+    runs_under_rope,
 };
 pub use verdict::{Verdict, check, check_cached};
 

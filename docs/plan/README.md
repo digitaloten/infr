@@ -112,7 +112,7 @@ fixed CPU reference to judge tuned values against.
 | 14    | Expert placement that recovers                                                         | done 2026-12-02, plan closed 2026-12-08; what it left is in the backlog                                                                                       |
 | 15    | [KV cache tiers: our own disk store](15-kv-disk-store.md)                              | R0 done; the rest not started                                                                                                                                 |
 | 38    | [The `PQ2_0M` KV cache](38-pq2_0m-kv-cache.md)                                         | planned; code waits on the accuracy fixes (owner, 2026-12-13)                                                                                                 |
-| 39    | [Metal and macOS: parity, op fusions, and kernel speed](39-metal-parity-through-ci.md) | unified Mac/Metal plan (2026-12-26; folds in former plan 50 and Metal op fusions): Part 1 S0–S1 done, S4 done but for test, S2–S3 next; Parts 2–3 not started |
+| 39    | [Metal and macOS: parity, op fusions, and kernel speed](39-metal-parity-through-ci.md) | unified Mac/Metal plan (2026-12-26; folds in former plan 50 and Metal op fusions): Part 1: S0, S1 done, S2 and S4 mostly done, S3 next; Parts 2–3 not started |
 | 50    | Metal kernel speed, KV parity, and segmented benchmarks                                | folded into [plan 39](39-metal-parity-through-ci.md) (2026-12-26)                                                                                             |
 
 ## Other
