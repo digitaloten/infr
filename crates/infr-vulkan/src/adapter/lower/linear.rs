@@ -615,12 +615,8 @@ fn fused_prefill_gemm(
     let gemm_ok = out_f.is_multiple_of(64) && in_f.is_multiple_of(32);
     let coopmat_gemm =
         gemm_ok && route_caps.is_none() && be_.caps().f16_coopmat() && native_dense_supported(dt);
-    let cm8_ok = gemm_ok
-        && wbuf.is_some()
-        && be_.caps().f16_coopmat_8x8()
-        && out_f.is_multiple_of(128)
-        && in_f.is_multiple_of(64)
-        && crate::kernels::native_gemm_warp_cm8_build_spv(dt).is_some();
+    let cm8_ok =
+        gemm_ok && wbuf.is_some() && quant_cm8_ok(be_.caps(), be_.tuning(), dt, in_f, out_f);
     if coopmat_gemm || cm8_ok {
         let call = LinearCall {
             be_,

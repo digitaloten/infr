@@ -20,6 +20,16 @@ fn config(fuse_add: bool, tune: &[(&str, &str)]) -> Config {
     cfg
 }
 
+/// Whether a Q4_K Linear takes the 8x8x16 `_cm8` GEMM on `be`: the device was given that tile, and
+/// `gemm.cm8` is on and was not switched off for want of its pin (its source then says so). The
+/// tile alone does not tell, since another parameter may have asked for it.
+fn takes_cm8_gemm(be: &VulkanBackend) -> bool {
+    let params = &be.tuning_report().params;
+    let gemm = params.iter().find(|p| p.key == "gemm.cm8");
+    let gemm = gemm.expect("gemm.cm8 in the tuning report");
+    be.capabilities().f16_coopmat_8x8() && gemm.value == "true" && !gemm.source.contains("; off: ")
+}
+
 fn synth_bytes(n: usize, seed: usize) -> Vec<u8> {
     (0..n)
         .map(|i| {
@@ -182,9 +192,9 @@ fn coopmat_fused_add_i8cm_kq_matches_unfused() {
         eprintln!("skip: no Vulkan device");
         return;
     };
-    if be_fused.capabilities().f16_coopmat_8x8() {
+    if takes_cm8_gemm(&be_fused) {
         infr_testkit::note_skip(
-            &"NOT RUN coopmat_fused_add_i8cm_kq_matches_unfused: the 8x8x16 coopmat tile takes \
+            &"NOT RUN coopmat_fused_add_i8cm_kq_matches_unfused: gemm.cm8's 8x8x16 GEMM takes \
               Q4_K ahead of the int8 coopmat K-quant GEMM on this device",
         );
         return;
@@ -235,10 +245,10 @@ fn coopmat_fused_add_cm8_matches_unfused() {
         eprintln!("skip: no Vulkan device");
         return;
     };
-    if !be_fused.capabilities().f16_coopmat_8x8() {
+    if !takes_cm8_gemm(&be_fused) {
         infr_testkit::note_skip(
-            &"NOT RUN coopmat_fused_add_cm8_matches_unfused: no 8x8x16 f16 cooperative matrix on \
-              this device",
+            &"NOT RUN coopmat_fused_add_cm8_matches_unfused: needs the 8x8x16 f16 cooperative \
+              matrix and gemm.cm8 on",
         );
         return;
     }

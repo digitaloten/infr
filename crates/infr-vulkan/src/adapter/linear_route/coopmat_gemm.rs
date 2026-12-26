@@ -5,6 +5,24 @@ use super::quantized::QuantCall;
 use super::tiled::{padded_dst_direct, with_padded_dst};
 use super::*;
 
+/// Whether a tiled `dt` prefill GEMM of `in_f` x `out_f` takes `native_gemm_warp`'s 8x8x16 `_cm8`
+/// build. The tile in `caps` is not enough: another parameter with `_cm8` builds may have picked
+/// it, so this reads `gemm.cm8` too, which device init turned off where it cannot engage. The
+/// kernel binds the weight buffer, so the caller also needs a resident weight.
+pub(in crate::adapter) fn quant_cm8_ok(
+    caps: &infr_core::Capabilities,
+    tuning: &crate::tuning::Tuning,
+    dt: infr_core::DType,
+    in_f: usize,
+    out_f: usize,
+) -> bool {
+    tuning.gemm_cm8
+        && caps.f16_coopmat_8x8()
+        && out_f.is_multiple_of(128)
+        && in_f.is_multiple_of(64)
+        && crate::kernels::native_gemm_warp_cm8_build_spv(dt).is_some()
+}
+
 /// Whether `a` and `b` touch any overlapping byte range of the same underlying `VkBuffer`.
 fn buffers_overlap(a: &dyn Buffer, b: &dyn Buffer) -> bool {
     let (Some(a), Some(b)) = (
