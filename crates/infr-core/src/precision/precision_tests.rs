@@ -17,6 +17,7 @@ fn prec(m: Math, role: OpRole) -> Precision {
             acc: Acc::F32,
             q_scaled: false,
             kv_tile: None,
+            kv_tile_aligned: false,
         };
     }
     let quant = |block, variant| Act::Int8 {
@@ -233,6 +234,7 @@ fn a_precision_files_under_its_data_type() {
         acc: Acc::F32,
         q_scaled: false,
         kv_tile: None,
+        kv_tile_aligned: false,
     };
     assert_eq!(attn(Round::None, Round::None).math(), Math::F32);
     assert_eq!(attn(Round::None, Round::F16).math(), Math::F16Operand);
@@ -277,6 +279,7 @@ fn a_reader_accepts_only_the_rounding_it_declares() {
         acc: Acc::F32,
         q_scaled: false,
         kv_tile: None,
+        kv_tile_aligned: false,
     };
     assert!(!inline.accepts(Rounds::KvDequantF16));
     assert!(inline.accepts(Rounds::Kv {
@@ -442,6 +445,7 @@ fn an_op_whose_forwards_round_differently_is_kept_by_forward() {
         acc: Acc::F32,
         q_scaled: false,
         kv_tile: None,
+        kv_tile_aligned: false,
     };
     let t = |prec, rounds, kv, kernel| DispatchTag {
         phase: Phase::Prefill,

@@ -26,6 +26,8 @@ deep-prompt NaN, turned out not to be this: it is the AMD Windows driver's
   select in the P·V step, which coopmat does not give: a scalar P·V for the
   diagonal tile (not bit-identical to the coopmat sum), or a recompute of such a
   tile on a non-finite result.
+  `attn_flash_cm8` (8x8x16 tiles) has the same span over its whole tile, up to
+  64 rows: P·V there is a coopmat product too.
 - **Left open: a key the Metal flash kernels mask for PART of a tile.** The
   causal diagonal (live for the later rows of the 8-row tile) still multiplies
   its V by P = 0, exactly the coopmat case above. It is smaller than it reads: a

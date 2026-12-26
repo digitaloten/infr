@@ -447,6 +447,8 @@ impl VulkanBackend {
                 subgroup_shuffle: sg_ops.contains(vk::SubgroupFeatureFlags::SHUFFLE),
                 slow_device,
                 i8cm_layout: OnceLock::new(),
+                cm8_layout_ok: OnceLock::new(),
+                cm8_refused: std::sync::Mutex::default(),
                 push_descriptor,
                 external_memory_fd,
                 has_dma_buf: has_ext_mem_dma_buf,

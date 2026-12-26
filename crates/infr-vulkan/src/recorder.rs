@@ -23,6 +23,7 @@ use super::lease::{CmdLease, Semaphores, wait_idle};
 use super::{Backing, VkBuffer, VulkanBackend, as_vk_buf, be};
 
 mod attention;
+mod attention_cm8;
 mod attention_kv_store;
 mod attention_mla;
 mod attention_prefill;

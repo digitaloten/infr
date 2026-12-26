@@ -7,11 +7,18 @@ S5f's attention cases (`kernel_precision/attention/cases.rs`) cover `attn_kv`,
 `attn_partial_mrows_c256_sg16` with `attn_combine` (`attn_mrows`),
 `attn_flash_own` and `attn_flash_warp` (their `_bm32` builds where shared memory
 does not hold the 64-row tile) with `attn_flash_combine` (prefill on a coopmat
-device), `attn_nc_fa_hd128_g2` and `attn_nc_fa_hd256_g2`, `mla_sg` and `mla`,
-and `attention` (`attn.comp`, reached only through `Recorder::attention`), all
-over f16 K and V caches with no sinks, bias, soft cap or compressed segment. The
-rows in `precision_table/table.rs` that name this item have no case:
+device), `attn_flash_cm8_hd128_g2` and `attn_flash_cm8_hd256_g2` (on a device
+with the 8x8x16 tile), `attn_nc_fa_hd128_g2` and `attn_nc_fa_hd256_g2`, `mla_sg`
+and `mla`, and `attention` (`attn.comp`, reached only through
+`Recorder::attention`), all over f16 K and V caches with no sinks, bias, soft
+cap or compressed segment. The rows in `precision_table/table.rs` that name this
+item have no case:
 
+- Sliding windows: every case is causal, `attn_flash_cm8`'s three included,
+  although its blocks lie on a fixed grid so that a windowed row can be
+  emulated. Windows are held to an f64 reference in
+  `recorder_tests/attention_cm8.rs` and to known answers in `attn_emu_tests.rs`;
+  a case needs a window in `AttnCase`, the reference's block grid and the floor.
 - The three-pass attention (`attn_qk*`, `attn_softmax`, `attn_pv*`,
   `attn_pv_reduce`), which the XTX takes for head dim 256 prefill: its scores
   are f32 and its probabilities f16, and its Q is scaled first
@@ -21,11 +28,11 @@ rows in `precision_table/table.rs` that name this item have no case:
   `attn_combine_live`, `attn_live`), the BDA, Q8, the other rows-batched
   (`_bda`, `_g2`, `_g4`, un-chunked), head-dim-general, sinks, bias and
   compressed-segment builds, `attn_decode`, the dsplit and ktile probes, the
-  other `attn_nc_fa` builds, and the other flash builds (bm16 tiles, the other
-  bm32 tiles, GQA fold, fused, register-O, subgroup-row, cm2, staged and BDA).
-  The replay path keeps its own host mirror, `tests/attn_split_host.rs` (with
-  its `host_attention`), which also covers the combine's batch-of-8 edges no
-  case reaches.
+  other `attn_nc_fa` and `attn_flash_cm8` builds, and the other flash builds
+  (bm16 tiles, the other bm32 tiles, GQA fold, fused, register-O, subgroup-row,
+  cm2, staged and BDA). The replay path keeps its own host mirror,
+  `tests/attn_split_host.rs` (with its `host_attention`), which also covers the
+  combine's batch-of-8 edges no case reaches.
 - The `_bm32` flash builds get an emulation case only where the 64-row tile does
   not fit. On 64 KiB devices they have none, although the row
   `radv-rdna4-flash-bm32` forces that tile on RDNA4 under RADV (where

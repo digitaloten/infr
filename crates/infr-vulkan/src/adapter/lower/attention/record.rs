@@ -729,9 +729,10 @@ impl<'a, R: Resolve<'a>> Recording<'a, '_, '_, R> {
         Ok(())
     }
 
-    /// The non-coopmat flash prefill.
+    /// The non-coopmat flash prefill, or its 8x8x16 cooperative-matrix twin where the device has
+    /// one ready and the head dim a build (`attn_flash.cm8`).
     fn nc_fa(&self, pool: &ScratchPool, keys: &PrepassKeys) -> Result<()> {
-        let Recording { rec, r, .. } = *self;
+        let Recording { be_, rec, r, .. } = *self;
         let AttnCall {
             q,
             k_cache,
@@ -762,6 +763,24 @@ impl<'a, R: Resolve<'a>> Recording<'a, '_, '_, R> {
             Some(k) => pool[k].as_ref(),
             None => r(*v_cache)?,
         };
+        if be_.attn_cm8_takes(nh, nkv, hd) {
+            rec.attention_prefill_cm8(
+                r(*q)?,
+                kcb,
+                vcb,
+                r(*dst)?,
+                rows,
+                kv_len,
+                nh,
+                nkv,
+                hd,
+                pos,
+                window,
+                *scale,
+                cap,
+            );
+            return Ok(());
+        }
         rec.attention_prefill_nc_fa(
             r(*q)?,
             kcb,

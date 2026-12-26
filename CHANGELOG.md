@@ -57,6 +57,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `infr_llama::tolerance::known_defects::RunEnv` and `DeviceScope::Targeted`
   each gain `integrated` and `device_id`. Code that builds these by field, or
   matches `Targeted` without `..`, needs the new fields.
+- **`infr_core::precision::Precision::Attention` gained `kv_tile_aligned: bool`**,
+  and **`infr_core::precision::Round` gained `F16Exp15`** (a value scaled by
+  2^15, rounded to f16 and scaled back). A kernel that folds its softmax on a
+  fixed grid of key positions can now be emulated on a sliding-window layer.
 
 ### Added
 
@@ -103,6 +107,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   dead `Copy` of the raw K projection), and collapses Llama4's
   `Rope → QkNorm → WriteKv` chain into one kernel; fused writes stay
   bit-identical to the unfused paths.
+- **Matrix-unit prefill attention for Intel Arc Alchemist, off by default
+  (`attn_flash.cm8`)**: prompts can run their attention on the card's XMX units
+  for models with 128- or 256-wide heads (Qwen3, gemma-3).
 - **Vulkan EXL3 multi-row GEMV (`exl3_mmv_mrow_w{1,2,4}` for `m = 2..=8`)**:
   added `-DMROW` to `exl3_mmv.comp` so small multi-row EXL3 projections
   (`2..=8` rows) decode each trellis tile once per `(kt, strip)` and multiply

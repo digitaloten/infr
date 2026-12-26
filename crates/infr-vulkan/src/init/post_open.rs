@@ -71,6 +71,8 @@ pub(super) fn post_init_probes(
     // The int8 coopmat tier's accumulator-layout check — a real dispatch, so it can only run
     // once the backend exists. No-op unless that tier is actually asked for.
     backend.verify_i8_coopmat_layout();
+    // The same for the 8x8 f32 accumulator, where `attn_flash.cm8` engaged.
+    backend.verify_cm8_layout();
     // The wave64 path's one assumption about the driver, measured before any kernel relies on
     // it: a failure refuses the device (or the forced path) instead of computing wrong.
     if backend.shared.wave64 {

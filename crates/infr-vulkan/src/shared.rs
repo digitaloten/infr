@@ -107,6 +107,13 @@ pub struct VulkanShared {
     /// run that could use one. Read through [`VulkanBackend::i8cm_layout`], where unset means "not
     /// usable".
     pub(crate) i8cm_layout: OnceLock<Option<crate::caps::I8cmLayout>>,
+    /// Whether the 8x8 f32 accumulator-layout probe passed on this device. Unset where
+    /// `attn_flash.cm8` did not engage, and then the probe never ran. Read through
+    /// [`VulkanBackend::attn_cm8_ready`].
+    pub(crate) cm8_layout_ok: OnceLock<bool>,
+    /// The `attn_flash_cm8` builds whose pipeline this device refused, so that each is tried once.
+    /// Read through [`VulkanBackend::attn_cm8_takes`].
+    pub(crate) cm8_refused: std::sync::Mutex<Vec<&'static str>>,
     /// `VK_KHR_push_descriptor` loader, when the device supports it — every dispatch's
     /// descriptor binding then records via `cmd_push_descriptor_set` (`recorder/binding.rs`,
     /// `bind_descriptors`) instead of a pooled `alloc_set` + `update_descriptor_sets` +

@@ -2275,6 +2275,23 @@ driver (`amd-proprietary-rdna3-flash-gqa-fold`)
 - `attn_flash.fold_kv_per_split` (`1..=max`, default `256`) is the fewest keys a
   raised GQA-fold split covers.
 
+`attn_flash.cm8` (default `false` on every device) runs the prefill attention of
+head dims 128 and 256 on 8x8x16 f16 cooperative matrices (`attn_flash_cm8`),
+written for the XMX of Intel's DG2 cards, which has that tile and no 16x16x16
+one. It takes what `attn_nc_fa` would take, sliding windows and wrapped ring
+caches included, and shares its `attn_nc_fa.gqa_heads`, which changes no value.
+It needs a pinnable subgroup of 8, and a probe at startup checks how the driver
+lays an 8x8 accumulator out; where either is missing, where the shared memory is
+too small or the driver refuses the kernel's pipeline, at any other head dim,
+and with `INFR_COOPMAT=0`, `attn_nc_fa` runs. With `INFR_NC_FA=0` the parameter
+is accepted and never reached. Unlike `attn_nc_fa` it rounds probabilities to
+f16, scaled by 2^15 first so that a long tail of small ones is kept, which moves
+an output by at most about 5e-4 of the largest value; and a non-finite V masked
+for only part of a tile makes those rows NaN, as in the other coopmat flash
+kernels. Its loops fold on multiples of 32 keys (64 at head dim 256). On an Arc
+A750 (Mesa 26.3.3, `INTEL_DEBUG=cs`, 2026-12-25) all six builds compile without
+register spills.
+
 `attn_flash.warp`, `attn_flash.kv_bda`, `attn_flash.stage` and
 `attn_flash.dequant` select among the cooperative-matrix flash prefill's builds:
 

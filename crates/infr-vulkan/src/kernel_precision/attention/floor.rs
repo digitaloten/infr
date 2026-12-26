@@ -75,6 +75,17 @@ pub(super) fn attn_order_of(stem: &str, case: &AttnCase, chunk: Option<usize>) -
             combine: Combine::None,
             norm: Norm::Div,
         },
+        // Each block sums in an accumulator of its own, then joins the output by one fma. The row
+        // sum's parts are eight keys each; a 32-key block has four, and the other four add 0.
+        "attn_flash_cm8_hd128_g2" | "attn_flash_cm8_hd256_g2" => AttnOrder {
+            qk: QkOrder::Coopmat,
+            tile: flash_cm8_tile(case.hd),
+            split: None,
+            rowsum: RowSum::Threads8x8,
+            pv: PvOrder::BlockSequential,
+            combine: Combine::None,
+            norm: Norm::Div,
+        },
         "attention" => AttnOrder {
             qk: QkOrder::Sequential,
             tile: 1,

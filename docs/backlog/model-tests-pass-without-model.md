@@ -17,6 +17,12 @@ on 2026-12-24; nothing was run.
   `INFR_TEST_GGUF` is unset, and does not read `INFR_TEST_REQUIRE_MODELS`.
 - **`measure_gpu_tolerance` and `measure_precision`** pass when
   `INFR_TOL_MODELS` or `INFR_PRECISION_MODELS` is unset.
+- **Too little host or device memory is a skip as well**, whatever
+  `INFR_TEST_REQUIRE_MODELS` says: `forced::deep_device_for` and
+  `resident_device_for` print `skip:` and the test passes. Seen on 2026-12-26 on
+  an Arc A750 machine: `measure_gpu_tolerance` with `INFR_TOL_DEPTH=3700` and
+  `INFR_TEST_REQUIRE_MODELS=1` needed 8.3 GB, found 6.1 GB and exited 0. Such a
+  skip should fail wherever a missing model does.
 - **Nothing stops a test from calling `Store::snapshot_file` directly**, which
   goes round the id check.
 

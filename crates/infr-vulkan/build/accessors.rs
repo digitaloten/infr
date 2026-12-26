@@ -326,6 +326,15 @@ const ACCESSORS: &[Accessor] = &[
     // dispatched once at init when an int8 coopmat tier could run, to find which layout this driver
     // gives a 16x16 SINT32 accumulator fragment, and so which int8 coopmat GEMM build it gets.
     profiled("coopmat_i8_layout"),
+    // The 8x8 f32 accumulator-layout probe, dispatched once at init where `attn_flash.cm8` engaged.
+    profiled("coopmat_f32_layout_8x8"),
+    // The 8x8x16 coopmat flash prefill, one build per head dim and heads a workgroup.
+    profiled("attn_flash_cm8_hd128"),
+    profiled("attn_flash_cm8_hd128_g2"),
+    profiled("attn_flash_cm8_hd128_g4"),
+    profiled("attn_flash_cm8_hd256"),
+    profiled("attn_flash_cm8_hd256_g2"),
+    profiled("attn_flash_cm8_hd256_g4"),
     // SPIR-V for the wave64 path's known-answer probe (`wave64_probe.comp`) — dispatched once at init
     // on a device that takes that path, to check that a 32-wide workgroup is one subgroup scanned in
     // invocation order.

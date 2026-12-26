@@ -153,6 +153,10 @@ pub(super) const NC_FA_TUNE: &[(&str, &str)] = &[
     ("attn_nc_fa.pv_unroll8", "true"),
 ];
 
+/// The 8x8x16 cooperative-matrix flash tile, two heads a workgroup.
+pub(super) const FLASH_CM8_TUNE: &[(&str, &str)] =
+    &[("attn_flash.cm8", "true"), ("attn_nc_fa.gqa_heads", "2")];
+
 pub(super) const MLA_SG_TUNE: &[(&str, &str)] = &[("mla.sg_enabled", "true")];
 pub(super) const MLA_SCALAR_TUNE: &[(&str, &str)] = &[("mla.sg_enabled", "false")];
 
@@ -339,6 +343,25 @@ pub(super) fn cases() -> Vec<AttnCase> {
             flash_tune!("false", "4"),
         )
         .on_ramp(),
+        // The flash tile on 8x8x16 cooperative matrices, where a device has them.
+        a(
+            "attn_flash_cm8",
+            (64, SHALLOW, 8, 2, 128),
+            "attn_flash_cm8_hd128_g2",
+            FLASH_CM8_TUNE,
+        ),
+        a(
+            "attn_flash_cm8",
+            (64, DEEP, 8, 2, 128),
+            "attn_flash_cm8_hd128_g2",
+            FLASH_CM8_TUNE,
+        ),
+        a(
+            "attn_flash_cm8",
+            (64, 512, 8, 1, 256),
+            "attn_flash_cm8_hd256_g2",
+            FLASH_CM8_TUNE,
+        ),
         // The fma flash tile, cooperative matrices masked so every device takes it.
         a(
             "attn_nc_fa",

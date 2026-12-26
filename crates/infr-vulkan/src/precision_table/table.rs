@@ -187,6 +187,26 @@ pub static TABLE: &[Row] = &[
         reason: None,
     },
     Row {
+        stems: &[Stem::Prefix("attn_flash_cm8_hd128")],
+        unit: Some(ComputeUnit::Coopmat),
+        allowed: &[ATTN_FLASH_CM8_HD128],
+        narrow: &[],
+        router: false,
+        orders: &[],
+        case: Some("attn_flash_cm8"),
+        reason: None,
+    },
+    Row {
+        stems: &[Stem::Prefix("attn_flash_cm8_hd256")],
+        unit: Some(ComputeUnit::Coopmat),
+        allowed: &[ATTN_FLASH_CM8_HD256],
+        narrow: &[],
+        router: false,
+        orders: &[],
+        case: Some("attn_flash_cm8"),
+        reason: None,
+    },
+    Row {
         stems: &[
             Stem::Exact("attn_flash_own_bm32_fa"),
             Stem::Exact("attn_flash_own_fa"),
@@ -2127,8 +2147,20 @@ pub static TABLE: &[Row] = &[
         ),
     },
     Row {
-        stems: &[Stem::Prefix("coopmat_")],
+        stems: &[Stem::Exact("coopmat_i8_layout")],
         unit: Some(ComputeUnit::Int8Coopmat),
+        allowed: &[],
+        narrow: &[],
+        router: false,
+        orders: &[],
+        case: None,
+        reason: Some(
+            "a diagnostic probe, not dispatched by a model run; no per-kernel case planned",
+        ),
+    },
+    Row {
+        stems: &[Stem::Exact("coopmat_f32_layout_8x8")],
+        unit: Some(ComputeUnit::Coopmat),
         allowed: &[],
         narrow: &[],
         router: false,

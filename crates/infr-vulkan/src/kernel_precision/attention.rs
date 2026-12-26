@@ -132,10 +132,11 @@ use run::{
 };
 
 /// The case ids of the attention families, as the table's rows name them.
-pub(super) const CASE_IDS: [&str; 6] = [
+pub(super) const CASE_IDS: [&str; 7] = [
     "attn_decode",
     "attn_mrows",
     "attn_flash",
+    "attn_flash_cm8",
     "attn_nc_fa",
     "attn_mla",
     "attn_online",
@@ -169,6 +170,17 @@ const ATTN_MROWS_CHUNK: usize = crate::adapter::ATTN_MROWS_CHUNK;
 /// descriptor declares as its `kv_tile`.
 const FLASH_TILE: usize = crate::recorder::FLASH_KV_TILE;
 
+/// The online-softmax block of `attn_flash_cm8` at head dim `hd`, as its descriptor declares it.
+fn flash_cm8_tile(hd: usize) -> usize {
+    match crate::precision::attn_flash_cm8(hd) {
+        Precision::Attention {
+            kv_tile: Some(tile),
+            ..
+        } => tile as usize,
+        other => panic!("{other:?} declares no block of keys"),
+    }
+}
+
 /// Keys per online-softmax batch of `mla_sg` (`mla.comp`'s `MLA_SG_KB`).
 const MLA_SG_BATCH: usize = 8;
 
@@ -199,6 +211,12 @@ fn attn_mrows_matches_its_emulation() {
 #[ignore = "requires a Vulkan GPU"]
 fn attn_flash_matches_its_emulation() {
     run_attention_family("attn_flash");
+}
+
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn attn_flash_cm8_matches_its_emulation() {
+    run_attention_family("attn_flash_cm8");
 }
 
 #[test]
@@ -302,6 +320,7 @@ fn with_tile(prec: Precision, tile: usize) -> Precision {
         p,
         acc,
         q_scaled,
+        kv_tile_aligned,
         ..
     } = prec
     else {
@@ -316,6 +335,7 @@ fn with_tile(prec: Precision, tile: usize) -> Precision {
         acc,
         q_scaled,
         kv_tile: Some(tile as u32),
+        kv_tile_aligned,
     }
 }
 
@@ -895,6 +915,17 @@ fn the_attention_block_widths_are_the_built_kernels() {
             "{stem}"
         );
     }
+    for (stem, hd) in [
+        ("attn_flash_cm8_hd128_g2", 128),
+        ("attn_flash_cm8_hd256_g2", 256),
+    ] {
+        let bn = format!("{}u", flash_cm8_tile(hd));
+        assert_eq!(
+            values_after(&built_code(stem), "const uint BN =", ';'),
+            [bn.as_str()],
+            "{stem}"
+        );
+    }
     let batch = MLA_SG_BATCH.to_string();
     assert_eq!(
         values_after(
@@ -998,6 +1029,7 @@ fn the_host_shapes_pass_the_bound() {
                 stem: case.stem.to_string(),
                 tags: Vec::new(),
                 coopmat: true,
+                attn_cm8: true,
                 mla_sg: true,
                 mrows_sg: 16,
                 unit,
