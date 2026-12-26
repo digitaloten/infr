@@ -66,9 +66,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `infr_llama::tolerance::known_defects::RunEnv` and `DeviceScope::Targeted`
   each gain `integrated` and `device_id`. Code that builds these by field, or
   matches `Targeted` without `..`, needs the new fields.
+- **`infr_llama::seam::ForcedOn` has a new variant, `Metal`.** Code that matches
+  it without `_` needs the new arm. Off macOS a run on it is an error.
 
 ### Added
 
+- **`measure_metal_tolerance` measures Metal's logits against the CPU
+  reference** on a Mac, with an f16 and a `q8_0` KV cache
+  (`docs/testing/gpu-tolerance.md`). It holds Metal to no bound.
 - **Model-family graph and kernel fusions**: DiffusionGemma's router input
   pre-scales `ffn_gate_inp.scale` by `1/sqrt(ne)` at load so `RmsNorm ->
   Scale -> MulVec` collapses to one `Op::RmsNorm` (two dispatches saved per

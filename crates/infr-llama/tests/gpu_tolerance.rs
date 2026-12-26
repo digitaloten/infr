@@ -21,6 +21,11 @@ mod forced;
 #[path = "support/oracle.rs"]
 mod oracle;
 
+/// Metal measured against the CPU reference.
+#[cfg(target_os = "macos")]
+#[path = "support/metal.rs"]
+mod metal;
+
 /// The planted-bug demonstrations, built only with the `mutations` feature.
 #[cfg(feature = "mutations")]
 #[path = "planted/mod.rs"]
