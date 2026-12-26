@@ -39,6 +39,7 @@ tree has moved (AGENTS.md, "Performance claims").
 | Ryzen iGPU (Raphael, RDNA2) | Mesa RADV 26.3.1   | [`devices/raphael-radv-ddr5-5600-32gb.md`](devices/raphael-radv-ddr5-5600-32gb.md)     | no sweep                                                                                                                                                                                                                                                                                       |
 | Intel Xe1 (RPL-U iGPU)      | Mesa ANV 26.3.1    | [`devices/xe1-anv.md`](devices/xe1-anv.md)                                             | 2026-12-05                                                                                                                                                                                                                                                                                     |
 | NVIDIA MX550 (TU117, 2 GB)  | NVIDIA 620.85.02   | [`devices/mx550.md`](devices/mx550.md)                                                 | 2026-12-05                                                                                                                                                                                                                                                                                     |
+| Apple M3 Pro (18 cores)     | Metal, macOS 26.7  | [`devices/m3pro-metal.md`](devices/m3pro-metal.md)                                     | 2026-12-27 (27 cells of 0.6B, 1.7B and gemma-3-1b; no full sweep)                                                                                                                                                                                                                              |
 
 **Deep cells taken 2026-12-03 for all four models** (16384 and 32768). They
 exposed [`short-turns-at-depth`](../backlog/short-turns-at-depth.md) — a
@@ -268,6 +269,14 @@ Two rules that outlived the snapshots they came from:
   rep used to be a different shape from the measured one, so rep 1 paid that
   shape's one-time costs inside the window (a cold rep at 1.8–3.5× steady state,
   moving the column by up to +26%). The warm rep is now the measured shape.
+
+Apple M3 Pro / Metal (macOS 26.7.1), a baseline of 27 cells (2026-12-27, infr
+`c57c20e6`, llama.cpp `7b923e60a`, `Q4_K_M`, order L, I, I, L): decode is ahead
+on Qwen3-0.6B and 1.7B, 1.04x at d0, 1.18x and 1.14x at 16k, 1.36x and 1.31x at
+32k, and behind on gemma-3-1b (0.99x at d0, 0.87x at 16k). `pp512` is 0.90x to
+0.94x at d0, and at 16k 0.56x on 0.6B, 0.62x on 1.7B and 0.76x on gemma-3-1b.
+The widest gap is `pp4` on a deep cache: 0.24x, 0.27x and 0.66x at 16k. Page:
+[`devices/m3pro-metal.md`](devices/m3pro-metal.md).
 
 ## How to reproduce
 

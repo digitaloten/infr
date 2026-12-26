@@ -142,6 +142,13 @@ only; for `infr`-vs-`infr`, run an A/B on one tree.
   Qwen3-1.7B `Q4_K_M` level shallow (`pp512@d0` 248 / 251, 0.99×; `tg128@d0`
   30.4 / 30.0, 1.01×) and ahead on short turns (`pp2@d0` 62.7 / 46.0, 1.36×;
   `pp16@d0` 150 / 99.7, 1.51×).
+- **Apple M3 Pro (18 GPU cores), Metal, macOS 26.7.1, 2026-12-27 at `c57c20e6`
+  vs llama.cpp `7b923e60a`** —
+  [`docs/perf/devices/m3pro-metal.md`](docs/perf/devices/m3pro-metal.md):
+  Qwen3-1.7B `Q4_K_M` decode ahead (`tg128@d0` 101.9 / 98.0 t/s, 1.04×;
+  `tg256@d32k` 27.0 / 20.6, 1.31×), prefill behind (`pp512@d0` 1,565 / 1,663,
+  0.94×; `pp512@d16k` 382 / 618, 0.62×), short turns on a deep cache far behind
+  (`pp4@d16k` 35.7 / 131.8, 0.27×).
 
 Reproduce: [`docs/perf/benchmarking.md`](docs/perf/benchmarking.md); method and
 dead ends: [`docs/perf/playbook.md`](docs/perf/playbook.md).
