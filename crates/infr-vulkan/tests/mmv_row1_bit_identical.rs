@@ -28,6 +28,10 @@
 //! abs diff 1.53e-5) — plenty to flip a greedy token. `linear_mmv_mw` itself is untouched by this
 //! fix; no decode tier calls it any more, on any vendor (see the adapter's `mmv_mw_choice`).
 //!
+//! `mmv_m1_builds_match_the_four_row_builds_exact` holds the one-row builds of
+//! `mmv_mrow.m1_decode` to the four-row ones they stand in for: the shader leaves the driver free
+//! to contract, so equal source does not promise equal bits.
+//!
 //! Run: cargo test -p infr-vulkan --test mmv_row1_bit_identical -- --ignored --nocapture
 use infr_core::DType;
 use infr_core::backend::{Backend, BufferUsage};
@@ -266,4 +270,123 @@ fn mmv_row1_matches_mrow_row0_exact() {
         }
     }
     eprintln!("mmv_row1 (decode) == mrow row 0 (verify) bit-for-bit, every int8-tier dtype");
+}
+
+/// Every one-row build (`mmv_mrow.m1_decode`) gives the bits of the four-row build it replaces, at
+/// a one-row dispatch: Q4_K with and without the packed header, Q6_K, both output layouts, plain
+/// and with the fused residual. The activations span decades and the scales are not powers of two,
+/// so the terms and their sums round.
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn mmv_m1_builds_match_the_four_row_builds_exact() {
+    let mut seen = std::collections::BTreeSet::new();
+    for knobs in 0..4u32 {
+        let (meta, wide) = (knobs & 1 != 0, knobs & 2 != 0);
+        let backend = |m1: bool| {
+            let mut cfg = infr_testkit::env_device_config();
+            let vk = &mut cfg.kernels.vulkan;
+            vk.mmv_m4 = true;
+            vk.mmv_o4 = true;
+            vk.tune.pin("mmv_mrow.m1_decode", &m1.to_string());
+            vk.tune.pin("mmv_mrow.q4k_packed_meta", &meta.to_string());
+            vk.tune.pin("mmv_mrow.o4_all_widths", &wide.to_string());
+            vk.tune.pin("mmv_mrow.o4_max_in_f", "0");
+            VulkanBackend::new_with(std::sync::Arc::new(cfg)).unwrap()
+        };
+        let (four, one) = (backend(false), backend(true));
+        for dt in [DType::Q4K, DType::Q6K] {
+            // An odd output count leaves the last workgroup a tail in either layout; 1536 leaves
+            // lanes of the two-output one idle.
+            for (in_f, out_f) in [(1536usize, 67usize), (2048, 2048), (6400, 129)] {
+                for res in [false, true] {
+                    let want = one_row(&four, dt, in_f, out_f, res);
+                    let got = one_row(&one, dt, in_f, out_f, res);
+                    assert!(want.iter().all(|v| v.is_finite()));
+                    let differ = (0..out_f)
+                        .filter(|&i| got[i].to_bits() != want[i].to_bits())
+                        .count();
+                    assert_eq!(
+                        differ, 0,
+                        "{dt:?} meta={meta} o4={wide} res={res} {in_f}x{out_f}: {differ} differ"
+                    );
+                }
+            }
+        }
+        let names = |be: &VulkanBackend, seg: &str| -> std::collections::BTreeSet<String> {
+            be.built_kernel_names()
+                .into_iter()
+                .filter(|n| n.starts_with("native_mmv_mrow"))
+                .inspect(|n| assert!(n.split('_').any(|s| s == seg), "{n} is no {seg} build"))
+                .map(str::to_owned)
+                .collect()
+        };
+        let four_row = names(&four, "m4");
+        let one_row = names(&one, "m1");
+        assert_eq!(
+            four_row
+                .iter()
+                .map(|n| n.replace("_m4", "_m1"))
+                .collect::<std::collections::BTreeSet<_>>(),
+            one_row
+        );
+        seen.extend(one_row);
+    }
+    assert_eq!(seen.len(), 12, "{seen:?}");
+}
+
+/// One row through the quantizer and the int8 GEMV on `be`, with a residual or without.
+fn one_row(be: &VulkanBackend, dt: DType, in_f: usize, out_f: usize, res: bool) -> Vec<f32> {
+    let (blk, belems) = blk_shape(dt);
+    let mut w: Vec<u8> = (0..in_f * out_f / belems * blk)
+        .map(|i| ((i as u32).wrapping_mul(2654435761) >> 24) as u8)
+        .collect();
+    for (bi, b) in w.chunks_exact_mut(blk).enumerate() {
+        patch_scales(dt, bi, b);
+    }
+    let x: Vec<f32> = (0..in_f)
+        .map(|i| {
+            let mantissa = ((i * 7919 % 1009) as f32 - 504.0) / 311.0;
+            mantissa * 10f32.powi((i / 32 % 5) as i32 - 2)
+        })
+        .collect();
+    let r: Vec<f32> = (0..out_f)
+        .map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0)
+        .collect();
+    let act = |bytes: usize| be.alloc(bytes, BufferUsage::Activations).unwrap();
+    let wb = be
+        .alloc(w.len().next_multiple_of(4), BufferUsage::Weights)
+        .unwrap();
+    w.resize(w.len().next_multiple_of(4), 0);
+    be.upload(wb.as_ref(), &w).unwrap();
+    let (xb, rb, y) = (act(in_f * 4), act(out_f * 4), act(out_f * 4));
+    be.upload(xb.as_ref(), bytemuck::cast_slice(&x)).unwrap();
+    be.upload(rb.as_ref(), bytemuck::cast_slice(&r)).unwrap();
+    let (qa, dact, sact) = (act(in_f), act(in_f / 16), act(in_f / 16));
+    let rec = be.recorder().unwrap();
+    rec.quant_q8(
+        xb.as_ref(),
+        qa.as_ref(),
+        dact.as_ref(),
+        sact.as_ref(),
+        1,
+        in_f,
+    );
+    rec.linear_mmv_mrow(
+        dt,
+        wb.as_ref(),
+        0,
+        qa.as_ref(),
+        dact.as_ref(),
+        sact.as_ref(),
+        res.then_some(rb.as_ref()),
+        y.as_ref(),
+        1,
+        in_f,
+        out_f,
+    );
+    rec.finish().unwrap();
+    let mut out = vec![0f32; out_f];
+    be.download(y.as_ref(), bytemuck::cast_slice_mut(&mut out))
+        .unwrap();
+    out
 }

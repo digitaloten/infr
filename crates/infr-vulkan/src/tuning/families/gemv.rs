@@ -611,6 +611,21 @@ pub(super) const PARAMS: &[Param] = &[
     },
     Param {
         family: "mmv_mrow",
+        name: "m1_decode",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "a one-row dispatch (decode) of a Q4_K or Q6_K weight takes a build compiled for one \
+              row (native_mmv_mrow _m1) instead of the four-row one; the output is \
+              bit-identical. Other formats keep the four-row build; with kernels.vulkan.mmv_m4 \
+              off every format keeps the eight-row one",
+        rule: "false: measured on discrete Intel Xe1 under Mesa ANV only",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.mmv_m1_decode),
+        set: |t, _, v| t.mmv_m1_decode = v.flag(),
+    },
+    Param {
+        family: "mmv_mrow",
         name: "untiled_int8",
         kind: Kind::Variant,
         ty: Ty::Bool,

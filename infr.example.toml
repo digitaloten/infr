@@ -469,6 +469,9 @@ replay = true # false records no decode replay tape
 # integrated Intel Xe1 under Mesa ANV only (the NVIDIA MX550 row is held for an accuracy
 # margin).
 # "mmv_mrow.untiled_int8" = true
+# Whether one-row decode of a Q4_K or Q6_K weight takes the int8 GEMV built for one row
+# instead of four; the output is bit-identical. Default: false.
+# "mmv_mrow.m1_decode" = false
 # Non-coopmat dp4a K-quant prefill GEMM row floor (`m > dp4a_kq_min_rows`, 1..=4096).
 # "gemm.dp4a_kq_min_rows" = 64
 # Whether the non-coopmat tier's int8 prefill GEMMs of a weight format run on two

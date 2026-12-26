@@ -1796,6 +1796,17 @@ proving bit-identical wins across AMD RDNA2 iGPUs under AMD Windows and RADV,
 integrated Intel Xe1 under Mesa ANV, and NVIDIA MX550, while flat on discrete RX
 7900 XTX; [`perf/vulkan-q4k-packed-meta.md`](perf/vulkan-q4k-packed-meta.md)).
 
+`mmv_mrow.m1_decode` (default `false`) runs a one-row dispatch of a Q4_K or Q6_K
+weight, which decode is, on a build of the int8 GEMV compiled for one row
+(`native_mmv_mrow_*_m1`) instead of four, with either header read, either output
+layout and the fused residual. The lanes and the order of the sums are the same;
+`int8_mmv_matches_its_emulation` holds each one-row build to an f64 reference.
+Verify batches and prefill of two rows or more keep their builds, as do the
+other formats, and `INFR_MMV_M4=0` turns it off. Under Mesa ANV 26.3.3 on an Arc
+A750 the output is bit-identical to the four-row builds'; there the four-row
+Q6_K build spills registers (11 spills and 16 fills in the two-output layout)
+and the one-row build does not.
+
 `mmv_mrow.untiled_int8` keeps an int8 prefill phase int8 on a `Linear` the tiled
 tier cannot take. A weight whose `out_f` is not a multiple of 64 (Qwen3.5's
 `ssm_alpha` and `ssm_beta`, `out_f = 16`) has no tiled GEMM, and past the

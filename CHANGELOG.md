@@ -130,6 +130,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Faster decode attention on discrete Intel Arc Xe1 (DG2) cards under Mesa
   ANV**: Qwen3-0.6B, Qwen3-1.7B and Qwen3-8B decode up to 1.35 times faster,
   with output unchanged bit for bit.
+- **Opt-in one-row int8 decode GEMV for Q4_K and Q6_K
+  (`mmv_mrow.m1_decode`, default `false`)**: decode takes a build of
+  `native_mmv_mrow.comp` compiled for one row (`native_mmv_mrow_*_m1`) instead of
+  the four-row one, with the same output on the one card tested (Arc A750, Mesa
+  ANV).
 - **Vulkan EXL3 multi-row GEMV (`exl3_mmv_mrow_w{1,2,4}` for `m = 2..=8`)**:
   added `-DMROW` to `exl3_mmv.comp` so small multi-row EXL3 projections
   (`2..=8` rows) decode each trellis tile once per `(kt, strip)` and multiply
