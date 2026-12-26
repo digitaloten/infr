@@ -851,8 +851,8 @@ them; `gpu` and `gpu-ub32` are equal on the XTX and Raphael; the XTX is the RX
 there, the Raphael cells from its kernel inventory run in the all four-output
 layout, its default. The RX 9060 XT (RDNA4, RADV Mesa 26.3.1, 2026-12-23) cells
 are its gates at `1013c600`. Its before trees differ from that by more than this
-change, so its moves are not attributed to it alone: `81f8dc06` for gemma3 (the
-float tile's branch, never on main, with `gemm.kq_fma` on) and `d60f5658` for
+change, so its moves are not attributed to it alone: for gemma3 the float tile
+before it landed as `60b4e837a` (with `gemm.kq_fma` on) and `d60f5658` for
 ERNIE.
 
 | Cell                                | Device     | Before                  | After                   | Bound, before to after                        |
@@ -1551,9 +1551,9 @@ Started, the forward's own command buffer copies what each op's kernels read
 ahead of them and what they wrote behind them into host buffers, on the static
 recording and on the decode replay's (read back after each replay). A replay
 tape recorded with the tap in another state is recorded again. The graph gains
-no output, so fusion and kernel choice are the untapped run's. A fused pair
-(`Rope` or `QkNormRope` with its `WriteKv`, `Linear` with its `Add`) is one
-unit.
+no output, so fusion and kernel choice are the untapped run's. A fused run of
+ops (`Rope` or `QkNormRope` with its `WriteKv`, `Linear` with its `Add`, the MLA
+key write, a folded EXL3 projection) is one unit.
 
 The test then rebuilds each unit as a graph of its own and runs it twice on the
 CPU over the captured bytes: emulating, from the entry the gate's emulation
@@ -2321,7 +2321,10 @@ entries (every config) are removed: 25 entries are scoped to RDNA4 RADV (45 with
 the Bonsai-2 entries below) and the replay no longer carries the `lfm3-f16`
 runs. The 75 and 50 above are the sweep as it ran, before the row. The row's
 effect on those cells is measured in `docs/kernel-tuning.md`,
-`gemm.float_coopmat`.
+`gemm.float_coopmat`. The LFM3 Q4 cells the replay takes from the run of
+2026-12-26 instead of the sweep: `gpu` prompt 0 prefill, now F16-operand and
+Int8/b32; `gpu-ub32` prompt 0 prefill, not replayed because no entry matches it;
+and `gpu-ub32` prompt 1 prefill, added.
 
 **ERNIE, LFM3 and Qwen3.5 were run on the RX 7900 XTX and the Raphael iGPU on
 2026-12-13** (below, "linux-xtx"). The entries here stay scoped to RDNA4 RADV,
@@ -2440,21 +2443,19 @@ same 45 unexpected shadow cells. All 45 are `NotEmulated`, now known defects
   (`crates/infr-vulkan/src/init/capabilities.rs`, except the TP wrapper in
   `tp.rs`) and emits `Op::GatedRmsNorm`; the CPU sets it false
   (`crates/infr-cpu/src/lib.rs`) and emits `Op::QkNorm` + `Op::GatedAct`, so it
-  is device-independent. Evidence off this device:
-  [`mx550-bonsai2-decode-bound`](../backlog/mx550-bonsai2-decode-bound.md)
-  quotes the op-4 refusal for the `Q2_0` gate on the MX550 only, and the
-  office-infr sweep above counts the same `GraphShape`/`gated_rmsnorm` mismatch
-  on Xe1 and the MX550 without a per-model breakdown (nothing is recorded for
-  `PQ2_0` or `PTQ1_0` there). The entries stay per device, as the `qwen35-0.8b`
-  ones do. The `qwen35-0.8b` graph-mismatch entries' matcher ("filed no Linear
-  at Prefill op") does not pin the op; the Bonsai-2 ones pin "op 4", and the
-  `qwen35` ones are a candidate for the same tightening. `Q2_0` and `PQ2_0` run
-  `gpu`, `gpu-ub32`, `gpu-float`, `gpu-float-ub32`, `gpu-float-static` and
-  `gpu-kv-q8-float`; `PTQ1_0` runs `gpu`, `gpu-ub32` and `gpu-float-static`.
-  **Fixed (2026-12-19):** `GraphShape::gated_rmsnorm` now makes the emulated
-  reference build the GPU's fused `Op::GatedRmsNorm` graph, and the qwen35 and
-  Bonsai-2 `-graph-mismatch-` entries were removed (confirmation on a GPU
-  pending).
+  is device-independent. Evidence off this device: the `Q2_0` gate hit the op-4
+  refusal on the MX550, and the office-infr sweep above counts the same
+  `GraphShape`/`gated_rmsnorm` mismatch on Xe1 and the MX550 without a per-model
+  breakdown (nothing is recorded for `PQ2_0` or `PTQ1_0` there). The entries
+  stay per device, as the `qwen35-0.8b` ones do. The `qwen35-0.8b`
+  graph-mismatch entries' matcher ("filed no Linear at Prefill op") does not pin
+  the op; the Bonsai-2 ones pin "op 4", and the `qwen35` ones are a candidate
+  for the same tightening. `Q2_0` and `PQ2_0` run `gpu`, `gpu-ub32`,
+  `gpu-float`, `gpu-float-ub32`, `gpu-float-static` and `gpu-kv-q8-float`;
+  `PTQ1_0` runs `gpu`, `gpu-ub32` and `gpu-float-static`. **Fixed
+  (2026-12-19):** `GraphShape::gated_rmsnorm` now makes the emulated reference
+  build the GPU's fused `Op::GatedRmsNorm` graph, and the qwen35 and Bonsai-2
+  `-graph-mismatch-` entries were removed (confirmation on a GPU pending).
 - **5 are the ub32 tail conflict**
   ([`emulation-attention-gaps`](../backlog/emulation-attention-gaps.md)): "127
   conflicted ops in one run" on `gpu-ub32` prompt 1 of all three models and
@@ -2486,12 +2487,22 @@ RADV, phases still mix data types in many cells: prefill under `gpu` as well as
 under the `ub32` and float configurations, and decode too (Qwen3.5 `gpu` and
 `gpu-ub32` among them). Some cells match a mixed-phase entry and the others are
 logged as `UNEXPECTED`, which is advisory under the default gate mode
-([`rdna-mixed-phase-switch`](../backlog/rdna-mixed-phase-switch.md)).
-`lfm3-q4-gpu-prefill-mixed-3way-rdna4` is stale too and is kept
-([`shadow-gate-findings`](../backlog/shadow-gate-findings.md)). Under the AMD
-Windows driver more stale entries stay (decode mixes, an LFM3 prefill mix and a
-Gemma-3 `kl_max`), so the ERNIE Q4, Gemma-3, LFM3 Q4 and Qwen3-0.6B gates still
-fail there until they are resolved
+([`rdna-mixed-phase-switch`](../backlog/rdna-mixed-phase-switch.md)). LFM3 Q4
+`gpu` prompt 0 prefill mixes F16-operand
+(`native_gemm_warp_q6k_n128_ag_bm16_fa`) and Int8/b32
+(`native_mmv_mrow_q4k_m16_packed_meta`, `native_mmv_mrow_q6k_m16`) on the RX
+9060 XT under RADV (`25e1b4a2e`, 2026-12-26): against the emulated reference, KL
+max 3.586e-3 and mean 1.790e-3, 7 of 7 top-1 above the margin. That is inside
+the Int8 bound (1.224e-2 and 5.793e-3) and about 36 and 90 times outside the
+F16-operand floor (1.0e-4 and 2.0e-5, the fixed floor, not a computed bound). No
+F32 kernel runs there because `mmv_mrow.min_elems` defaults to 0, which gives
+the small Q4_K Linears the int8 multi-row GEMV: at `70cb7b8e`, setting only
+`mmv_mrow.min_elems=8388608` brings `native_q4k` back in a 12-token prefill,
+while the previous `mmv_mrow.min_m` (3) and `mmv_mw.min_elems` (2097152) do not.
+It is recorded as the known defect `lfm3-q4-gpu-prefill-mixed-f16-int8-rdna4`,
+not as a pass. Under the AMD Windows driver stale entries stay (decode mixes, an
+LFM3 prefill mix and a Gemma-3 `kl_max`), so the ERNIE Q4, Gemma-3, LFM3 Q4 and
+Qwen3-0.6B gates still fail there until they are resolved
 ([`mixed-precision-phases`](../backlog/mixed-precision-phases.md),
 [`shadow-gate-findings`](../backlog/shadow-gate-findings.md)). Exl3 runs are
 owed ([`precision-s2-gaps`](../backlog/precision-s2-gaps.md)).
@@ -2740,12 +2751,10 @@ the two entries removed
 12 on `Vulkan1` `gpu-ub32`). The office machine left its qwen35 cells unmatched,
 but the RX 9060 XT RADV entries (`qwen35-0.8b-*-graph-mismatch-rdna4`) set the
 precedent that the table takes them, one per configuration and device. Each
-still describes a graph-shape parity gap no device causes
-([`mx550-bonsai2-decode-bound`](../backlog/mx550-bonsai2-decode-bound.md)).
-**Fixed (2026-12-19):** `GraphShape::gated_rmsnorm` now makes the emulated
-reference build the GPU's fused `Op::GatedRmsNorm` graph, and the qwen35 and
-Bonsai-2 `-graph-mismatch-` entries were removed (confirmation on a GPU
-pending).
+still describes a graph-shape parity gap no device causes. **Fixed
+(2026-12-19):** `GraphShape::gated_rmsnorm` now makes the emulated reference
+build the GPU's fused `Op::GatedRmsNorm` graph, and the qwen35 and Bonsai-2
+`-graph-mismatch-` entries were removed (confirmation on a GPU pending).
 
 **EXL3 (`exl3-qwen3-0.6b-3.0bpw`) was skipped by the sweep**
 (`gpu_seam_tolerance_exl3_qwen3` ran 0.011 s there on `Vulkan0`, 0.019 s on
@@ -3244,6 +3253,12 @@ product. The product floors do not depend on the accumulator. A fresh tile per
 step would leave 3 accumulator floors a step and every product floor, and costs
 three more f32 adds per fragment per block.
 
+**Under AMD's Windows driver (2026-12-14).** At `9f42c778` the five
+fresh-accumulator tests (`attn_flash_few_rows_tests` and the two `fresh_acc`
+adapter tests) passed on the RX 9060 XT, AMD Windows 26.11.2, with nearly the
+same bias as under RADV: `attn_flash_sg` at 16,449 keys over 8 splits reads
+-3.08e-6 plain and -4.25e-7 fresh.
+
 ### `attn_flash.fresh_acc` at 16k on Qwen3-1.7B: a loss is not resolved from the split-count spread (2026-12-22)
 
 With the policy split count, `attn_flash.fresh_acc=true` reads further from the
@@ -3365,12 +3380,11 @@ A/B of `gemm.coopmat_fresh_acc`, whose speed table stays there).
   tuning too and not this row's, and the shadow verdicts of the two arms are
   identical (45 `UNEXPECTED` in each, the same cells, from the Bonsai2 and ub32
   conflicted-ops cells; the Bonsai2 op-4 refusal, "the emulated GPU run filed no
-  Linear at Prefill op 4", is not this card's:
-  [`mx550-bonsai2-decode-bound`](../backlog/mx550-bonsai2-decode-bound.md)
-  records it for `gpu_seam_tolerance_bonsai2` from the MX550 (NVIDIA) run, a
-  `GraphShape` / `gated_rmsnorm` mismatch (Vulkan emits `Op::GatedRmsNorm`, the
-  CPU `Op::QkNorm` + `Op::GatedAct`); the ub32 conflicted-ops cells are not
-  shown to be device-independent here).
+  Linear at Prefill op 4", is not this card's: the MX550 (NVIDIA) run of
+  `gpu_seam_tolerance_bonsai2` hit it too, a `GraphShape` / `gated_rmsnorm`
+  mismatch (Vulkan emits `Op::GatedRmsNorm`, the CPU `Op::QkNorm` +
+  `Op::GatedAct`); the ub32 conflicted-ops cells are not shown to be
+  device-independent here).
 - Per-cell comparison, every model except lfm3-f16: no `UNEXPECTED` line in
   either 26-test log, and identical shadow verdicts except the three `lfm3-q4`
   `gpu-float`, `gpu-float-ub32` and `gpu-float-static` prompt 0 first `kl_mean`
@@ -4993,18 +5007,18 @@ S3), Float alone, from `measure_gpu_tolerance` at the prompts' own ends, native
 lanes, tuning rows on, on Windows with the AMD proprietary driver: `Vulkan0` the
 RX 7900 XTX at its defaults and `Vulkan1` the integrated RDNA2 GPU. The RX 7900
 XTX set every Float worst value (KL 7.731e-6, `gpu`, prompt 2, prefill); the
-integrated GPU measured at most 2.6e-7. On **2026-12-10** (Bonsai perf slice A,
-[`bonsai-gpu-speed`](../backlog/bonsai-gpu-speed.md)), after `PQ2_0` gained the
-full int8 `dp4a` Vulkan tier (`mmv_mw.decode_int8@pq2_0 = true`,
-`native_mmv_pq2_warp`, `native_mmv_mrow`, `mmq`, `mmq_wide`, `i8cm`), `Int8` and
-`KvQ8` rows were added from `measure_gpu_tolerance` with `INFR_TOL_REFCACHE=on`
-on Linux across `Vulkan0` (Intel Xe1, Mesa 26.3.1 ANV) and `Vulkan1` (NVIDIA
-MX550, driver 620.85.02), leaving the `Float` row untouched. Every measured
-digit matched `Ternary-Bonsai-2-2B-Q2_0.gguf` (MX550 `gpu-ub32` decode prompt 2
-KL `9.2740e-3` at pos 183, mean `3.6126e-4`, cos `0.996907`, dev `7.7553e-3`,
-top1 32/32; Xe1 `gpu-ub32` KL `4.6388e-3`, `gpu` KL `4.2353e-4`; `KvQ8` worst KL
-`5.8430e-5` on Xe1, mean `3.7337e-6` and dev `2.0087e-3` on MX550), giving
-`Int8` `(1.9e-2, 7.3e-4, 0.9938, 1.2e-2, 1.00, 3)` and `KvQ8`
+integrated GPU measured at most 2.6e-7. On **2026-12-10** (`7af834405`), after
+`PQ2_0` gained the full int8 `dp4a` Vulkan tier
+(`mmv_mw.decode_int8@pq2_0 = true`, `native_mmv_pq2_warp`, `native_mmv_mrow`,
+`mmq`, `mmq_wide`, `i8cm`), `Int8` and `KvQ8` rows were added from
+`measure_gpu_tolerance` with `INFR_TOL_REFCACHE=on` on Linux across `Vulkan0`
+(Intel Xe1, Mesa 26.3.1 ANV) and `Vulkan1` (NVIDIA MX550, driver 620.85.02),
+leaving the `Float` row untouched. Every measured digit matched
+`Ternary-Bonsai-2-2B-Q2_0.gguf` (MX550 `gpu-ub32` decode prompt 2 KL `9.2740e-3`
+at pos 183, mean `3.6126e-4`, cos `0.996907`, dev `7.7553e-3`, top1 32/32; Xe1
+`gpu-ub32` KL `4.6388e-3`, `gpu` KL `4.2353e-4`; `KvQ8` worst KL `5.8430e-5` on
+Xe1, mean `3.7337e-6` and dev `2.0087e-3` on MX550), giving `Int8`
+`(1.9e-2, 7.3e-4, 0.9938, 1.2e-2, 1.00, 3)` and `KvQ8`
 `(1.2e-4, 7.5e-6, 0.99996, 3.1e-3, 1.00, 1)`. `gpu_seam_tolerance_bonsai2_pq2_0`
 now checks all six configurations (`gpu`, `gpu-ub32`, `gpu-float`,
 `gpu-float-ub32`, `gpu-float-static`, `gpu-kv-q8-float`) plus the greedy check
@@ -5067,44 +5081,56 @@ driver 620.85.02) and Intel Xe1 (`Vulkan0`, Mesa 26.3.1 ANV):
     pos 183); `gpu-ub32` `4.6388e-3` at pos 183 (mean `2.1254e-4`, vs `cpuprod`
     `1.3113e-3` at pos 181).
 
-**Ternary-Bonsai-2-2B's `PTQ1_0` row was set the same day** (`models/bonsai.md`
-S4), Float alone because no Vulkan int8 tier takes `PTQ1_0` yet, from the same
-runs on the same devices. The checkpoint is ternary at group 128, so the
-`PTQ1_0` file holds the `PQ2_0` file's weights: compared on 2026-12-06, every
-quantized tensor of the two files decodes (the fork's `to_float`) to the same
-f32 bits and every f32 tensor is byte-identical. And the float kernels
-accumulate the decoded values alike: the RX 7900 XTX gave the `PQ2_0` Float
-row's worst values to the last digit (KL 7.731e-6, `gpu`, prompt 2, prefill) and
-the integrated GPU at most 2.6e-7 again, so the Float row matches `PQ2_0`'s.
+The same cell, later (`Q2_0`, `gpu-ub32` prompt 2 decode). The RX 7900 XTX under
+RADV (Mesa 26.3.2) fails it too: KL 8.3623e-3 at position 183 (2026-12-22, run
+at `d74f845f`, which is not on `main`: its landed form `02f1d7cce` has another
+tree). Against the emulated reference, bound 1.0000e-2, both cards pass:
+4.1856e-3 on the MX550 (`9471140f`) and 3.5490e-3 on the RX 7900 XTX (commit and
+command not recorded). The owner decided on 2026-12-22 that the row is not
+widened, that `nvidia-mx550-mmv-q2-warp` stays, and that the old row stops
+binding on a card once that card is switched to the emulated gate
+([`mx550-bonsai2-decode-bound`](../backlog/mx550-bonsai2-decode-bound.md)).
+
+**Ternary-Bonsai-2-2B's `PTQ1_0` row was set 2026-12-06** (`models/bonsai.md`
+S4), Float alone (no Vulkan int8 tier took `PTQ1_0` then; one has since
+`beb3626cb`, and no `Int8` row is measured), from the same runs on the same
+devices. The checkpoint is ternary at group 128, so the `PTQ1_0` file holds the
+`PQ2_0` file's weights: compared on 2026-12-06, every quantized tensor of the
+two files decodes (the fork's `to_float`) to the same f32 bits and every f32
+tensor is byte-identical. And the float kernels accumulate the decoded values
+alike: the RX 7900 XTX gave the `PQ2_0` Float row's worst values to the last
+digit (KL 7.731e-6, `gpu`, prompt 2, prefill) and the integrated GPU at most
+2.6e-7 again, so the Float row matches `PQ2_0`'s.
 `gpu_seam_tolerance_bonsai2_ptq1_0` passes on both GPUs, its greedy check
 included (89 of 89 on the RX 7900 XTX after S2b's fix). No planted bug was run
 against this row.
 
-**Bonsai-1.7B's `Q1_0` row was set the same day** (`models/bonsai.md` S5), Float
-alone, as no Vulkan int8 tier takes `Q1_0`, from the same kind of runs on the
-same devices. The model is `qwen3` with YaRN rope scaling in its file, which
-infr did not apply when the row was measured: the CPU reference and the GPU runs
-both left it out, so the row holds the GPU to infr's CPU and says nothing about
-the distance to llama.cpp. infr applies it now, on the CPU reference and the GPU
-alike, and the row stands unchanged with it. Re-measured 2026-12-07
-(`measure_gpu_tolerance` with YaRN applied, release build of `7aa9925e`,
-reference cache refreshed for the model, RADV Mesa 26.3.1), the first run moved
-the worst GPU-against-reference values over the Float configurations up about
-fourfold on both GPUs. RX 7900 XTX: KL 1.5855e-5, mean 1.295e-6, cosine
-0.999992, logit deviation 1.0100e-3 (`gpu`, prompt 2, prefill), against the
-unapplied row's source figures KL 3.543e-6 and deviation 4.54e-4 and its bounds
-KL 7.1e-6 and deviation 6.9e-4, so `gpu_seam_tolerance_bonsai_q1_0` failed
-there. Raphael iGPU: KL 1.2164e-6, mean 1.50e-7, logit deviation 2.279e-4
-(`gpu`, prompt 2, decode), from 3.2e-7 unapplied, inside the row. No top-1 miss
-and no rank above 0 on either device; the first rows measure at most KL 5.18e-7
-(XTX). After the flash prefill took YaRN's score scale (same command, reference
-cache `on`), the XTX's worst is KL 4.1278e-6, mean 3.6657e-7, cosine 0.999995,
-logit deviation 4.1921e-4 (`gpu-ub32`, prompt 2, prefill; `gpu`'s own worst is
-KL 3.5577e-6, deviation 3.5029e-4), no top-1 miss, no rank above 0. That removes
-most of the XTX's rise, consistent with the non-flash route being its main cause
-there; a residual above the unapplied figure (3.543e-6) remains. The iGPU never
-takes flash, so this change cannot move it: its fourfold rise is unexplained.
-Both gates pass: `gpu_seam_tolerance_bonsai_q1_0` on `Vulkan0` and on `Vulkan1`
+**Bonsai-1.7B's `Q1_0` row was set 2026-12-06** (`models/bonsai.md` S5), Float
+alone (no Vulkan int8 tier took `Q1_0` then; one has since `80cec1c59`, and no
+`Int8` row is measured), from the same kind of runs on the same devices. The
+model is `qwen3` with YaRN rope scaling in its file, which infr did not apply
+when the row was measured: the CPU reference and the GPU runs both left it out,
+so the row holds the GPU to infr's CPU and says nothing about the distance to
+llama.cpp. infr applies it now, on the CPU reference and the GPU alike, and the
+row stands unchanged with it. Re-measured 2026-12-07 (`measure_gpu_tolerance`
+with YaRN applied, release build of `7aa9925e`, reference cache refreshed for
+the model, RADV Mesa 26.3.1), the first run moved the worst
+GPU-against-reference values over the Float configurations up about fourfold on
+both GPUs. RX 7900 XTX: KL 1.5855e-5, mean 1.295e-6, cosine 0.999992, logit
+deviation 1.0100e-3 (`gpu`, prompt 2, prefill), against the unapplied row's
+source figures KL 3.543e-6 and deviation 4.54e-4 and its bounds KL 7.1e-6 and
+deviation 6.9e-4, so `gpu_seam_tolerance_bonsai_q1_0` failed there. Raphael
+iGPU: KL 1.2164e-6, mean 1.50e-7, logit deviation 2.279e-4 (`gpu`, prompt 2,
+decode), from 3.2e-7 unapplied, inside the row. No top-1 miss and no rank above
+0 on either device; the first rows measure at most KL 5.18e-7 (XTX). After the
+flash prefill took YaRN's score scale (same command, reference cache `on`), the
+XTX's worst is KL 4.1278e-6, mean 3.6657e-7, cosine 0.999995, logit deviation
+4.1921e-4 (`gpu-ub32`, prompt 2, prefill; `gpu`'s own worst is KL 3.5577e-6,
+deviation 3.5029e-4), no top-1 miss, no rank above 0. That removes most of the
+XTX's rise, consistent with the non-flash route being its main cause there; a
+residual above the unapplied figure (3.543e-6) remains. The iGPU never takes
+flash, so this change cannot move it: its fourfold rise is unexplained. Both
+gates pass: `gpu_seam_tolerance_bonsai_q1_0` on `Vulkan0` and on `Vulkan1`
 (greedy check included), the row unchanged. Prism's qwen3 Bonsai-1.7B (`Q1_0`)
 and Ternary-Bonsai-1.7B / 8B (`Q2_0_g64`), YaRN factor 4, load with YaRN
 applied; no cached file was refused by the new rope checks.
@@ -6406,7 +6432,7 @@ of several rows and takes the tier too.
 **The RDNA4 RADV mrows row, ub3 to ub7 (2026-12-14).**
 [`rdna4-mrows-min-rows-row`](../backlog/rdna4-mrows-min-rows-row.md) keeps the
 row's status. The row, `radv-rdna4-mrows-min-rows` (`attn_mrows.min_rows = 3`),
-is held on `rdna4-linux/mrows-min-rows-3-wip` and is not in `table.toml`.
+was held back and is not in `table.toml`.
 
 **Accuracy at the row's row counts, what was run.** The gate's deep case
 (`gate_deep`, `gpu_deep_tolerance`) has no chunk-height knob, so it never takes
@@ -6463,9 +6489,8 @@ runs' `TOL` lines on 2026-12-14, and the reference times off their
 
 **The RDNA4 RADV flash few-rows row (2026-12-14 and 2026-12-15).**
 `attn_flash.min_rows=2`, `attn_flash.min_head_rows=16`,
-`attn_flash.gqa_fold=true`, held on `rdna4-linux/flash-few-rows`. RX 9060 XT
-(Mesa 26.3.1), `measure_gpu_tolerance`, Qwen3-0.6B, `gpu-float`,
-`INFR_TOL_ROWS=1`.
+`attn_flash.gqa_fold=true`, held back and not in `table.toml`. RX 9060 XT (Mesa
+26.3.1), `measure_gpu_tolerance`, Qwen3-0.6B, `gpu-float`, `INFR_TOL_ROWS=1`.
 
 - **16k, plain accumulate, height 5** (the height that dispatches
   `attn_flash_own_fold_bm16`): prefill KL 2.2407e-4 in both reps of one build,

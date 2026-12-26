@@ -200,6 +200,18 @@ Intel Xe1 `gemv.kq_fma` rows below); `gemm.kq_fma` is off everywhere unless set;
   65504 (an unnormalised down-projection input can get there) becomes inf.
   Unvalidated on hardware (compile-checked and `spirv-val`-validated;
   `moe_f16_coopvec_gemv_matches_host` is the parity test). Default: `false`.
+- Before reading a result of `gemv.coopvec` or `moe.coopvec`: each invocation
+  points `coopVecMatMulNV` at its own 16-row matrix tile with `RowMajor` layout,
+  not one shared matrix in `InferencingOptimal` layout (which needs a
+  `vkConvertCooperativeVectorMatrixNV` repack at load), so measure that layout
+  too before concluding coopvec does not pay. `probe_coopvec_combos` and the
+  `caps.coopvec_f16_f32` gate have only run their extension-absent path. Not
+  covered: quantized expert banks (coopvec takes f16, fp8 or int8 matrices, so a
+  Q8_0 or K-quant bank needs a repack or an int8 path), the paged pager arena
+  and the single-slot `linear_native_id`. RADV does not list
+  `VK_NV_cooperative_vector` (Mesa 26.1.4 in default and driconf modes; Mesa
+  26.3.3 on the RX 7900 XTX and Raphael, `vulkaninfo`), so AMD under RADV cannot
+  run them.
 - `moe.paged_decode_handoff` turns on the opt-in GPU-resident paged-MoE decode
   handoff. A small-m paged layer whose unrouted experts are not all resident
   records `moe_paged_hit` over the router's routed ids and the layer's frozen
@@ -224,6 +236,18 @@ Intel Xe1 `gemv.kq_fma` rows below); `gemm.kq_fma` is off everywhere unless set;
   (`native_gemm_f8cm_cm2_q8_0`, `native_gemm_f8cm_cm2_q8_0_n128`, built from
   `native_gemm_f8cm_q8_0.comp -DUSE_CM2`), gated on
   `caps.f8_coopmat && caps.coopmat2 && gemm_f8cm.enabled`. Default: `false`.
+- **Native FP4 (`E2M1`) cooperative-matrix GEMM for MXFP4 / NVFP4: blocked on
+  the shader toolchain** (checked 2026-12-06 and again 2026-12-15).
+  `GL_EXT_float_e2m1` (`GL_EXT_ocp_microscaling_types`) adds `floate2m1_t` but
+  forbids it in buffer and shared memory, has no conversion from wider floats
+  and says nothing about cooperative matrices; glslang (shaderc v2026.3 in
+  Vulkan SDK 1.4.357.0, and upstream `main` at `235879694a`) rejects
+  `coopmat<floate2m1_t, ...>` as an invalid basic type. A hand-built SPIR-V type
+  through `GL_EXT_spirv_intrinsics` was declined as unverifiable without
+  hardware. The only FP4 matrix change found upstream is SPIRV-Headers #648
+  (Intel's `SPV_INTEL_subgroup_matrix_multiply_accumulate`). What a kernel would
+  have to handle is in [`perf/playbook.md`](perf/playbook.md), "Why no 8-bit
+  operand swap wins".
 - `gemm.kq_fma` turns on the fp32 quantized-weight prefill GEMM
   (`native_gemm_kq_fma`: Q4_K/Q6_K weights whose `in_f` is a multiple of 256,
   and Q4_0/Q5_0/Q8_0/Q4_1/Q5_1/IQ4_NL weights whose `in_f` is a multiple of 32,
@@ -256,8 +280,9 @@ Intel Xe1 `gemv.kq_fma` rows below); `gemm.kq_fma` is off everywhere unless set;
   multi-row GEMV must match the m = 1 decode's. The `native_gemm_kq_fma` tile's
   sums of 32-element runs cost registers: on RADV the `q4k_t128` build went from
   128 to 192 VGPRs and from 3002 to 3065 instructions against one running sum
-  (`81f8dc06`, 2026-12-22), which matters most on GCN, where fewer waves then
-  fit. The two orders have not been timed against each other.
+  (2026-12-22, before the tile landed in `60b4e837a`), which matters most on
+  GCN, where fewer waves then fit. The two orders have not been timed against
+  each other.
 - `gemm.kq_fma_split_k` lets that GEMM split its k range across workgroups when
   its tiles alone would leave compute units idle, each slice a whole number of
   the format's blocks (256 elements for Q4_K/Q6_K, 32 for the rest);
@@ -1024,8 +1049,18 @@ driver (Qwen3-1.7B Q4_K_M pp512 7580.6 and 7504.5 to 11901.5 and 11869.9 t/s,
 two interleaved runs); the row matches Linux AMDGPU-PRO too, where nothing was
 measured. `amd-proprietary-rdna4-i8cm-kq-off` sets it back to `false` on RDNA4
 under that driver, because the speedup was measured on RDNA3 and RDNA4 runs the
-gfx12 build of the kernel, which nobody has timed or held to the tolerance gate.
-Under RADV no row sets it: it arms there but loses prefill (below).
+gfx12 build of the kernel. Under RADV no row sets it: it arms there but loses
+prefill (below).
+
+Recorded 2026-12-23 for `Q2_0` under the RDNA4 row's driver (RX 9060 XT, AMD
+Windows 26.11.2): this GEMM is much further from the CPU reference than the
+64x64 `native_gemm_q2_0` tile, and no faster than an f16 warp GEMM
+([`q2-warp-prefill-gemm`](backlog/q2-warp-prefill-gemm.md), not landed).
+Ternary-Bonsai-8B `Q2_0_g64`, a 1089-token prompt, 64x64 tile then this GEMM:
+prefill KL max 3.70e-5 and 1.54e-2, mean 9.28e-7 and 2.76e-4; decode KL mean
+9.87e-5 and 2.47e-4; top-1 equal. pp512 at depth 0 on the 8B ran 942 t/s with
+the 64x64 tile, 2507 with this GEMM and 2576 with the f16 warp GEMM. The other
+formats are unmeasured there.
 
 `gemm_i8cm_kq.l_fill_per_cu` (`0..=max`, default `2`) is the workgroups per
 compute unit the large tile's grid (`I8cmTile::L`, 128 tokens x 128 weight rows)
@@ -1682,6 +1717,41 @@ the 9..=16 band that misses an int8 gate falls through to the tiled GEMM:
   cross-tier win across integrated Intel Xe1 under Mesa ANV, integrated AMD
   RDNA2 under `AMD_PROPRIETARY` and Mesa RADV, NVIDIA MX550, and RX 7900 XTX
   under Mesa RADV).
+
+  On the RX 9060 XT (Mesa 26.3.1 RADV, LFM3-1.7B Q4_K_M), from `8388608` to `0`:
+
+  - Accuracy, one model, one prompt, one card (`70cb7b8e`,
+    `measure_gpu_tolerance`, config `gpu`, prompt 0 of 12 tokens, against the
+    f32 reference). Linears that ran in float at `8388608` run in int8 at `0`,
+    which is where the added distance comes from; the output stays inside the
+    Int8 bounds.
+
+    | Figure                         | `8388608` | `0`     |
+    | ------------------------------ | --------- | ------- |
+    | First positions, KL max        | 5.70e-3   | 2.43e-2 |
+    | Prefill, KL max                | 1.57e-3   | 2.83e-3 |
+    | Prefill, KL mean               | 7.43e-4   | 1.34e-3 |
+    | Decode, KL max                 | 4.86e-4   | 1.01e-3 |
+    | First positions, top-1 matches | 1 of 2    | 2 of 2  |
+
+    The top-1 miss at `8388608` is a near tie (0.138 nats).
+
+  - Prefill t/s (`25e1b4a2e`, `infr bench <model> -p P -n 0 -d D -r 20` under
+    `gatr perf`, mean of the last 10 reps; per cell one unmeasured `-r 3`
+    warm-up, then 4 runs per value in the order `0`, `8388608`, `8388608`, `0`,
+    `0`, `8388608`, `8388608`, `0`): `pp2` 333.83 to 330.88 (-0.9%), `pp4`
+    588.90 to 605.19 (+2.8%), `pp8` 914.31 to 1008.73 (+10.3%), `pp12` 1172.91
+    to 1253.77 (+6.9%), `pp16` 1378.12 to 1432.31 (+3.9%), `pp24` 1759.40 to
+    1758.22, `pp32` 2297.00 to 2295.24, `pp48` 3289.64 to 3300.32, `pp64`
+    4353.95 to 4355.27, `pp512` 9749.61 to 9700.77 (-0.5%); at depth 16384,
+    `pp12` 855.39 to 900.61 (+5.3%), `pp32` 2434.30 to 2434.82, `pp64` 3003.69
+    to 3011.57, `pp512` 7467.80 to 7463.34. Depth 32768 was not run.
+  - `pp2` is slower at `0`, and the arms do not overlap (330.13 to 331.74 t/s at
+    `0`, 332.64 to 334.97 at `8388608`).
+
+  On this card `0` wins only at 4 to 16 rows. The default stays `0`, since the
+  output is inside the Int8 bounds, and there is no row for this card.
+
 - `mmv_mrow.min_m` (`2..=16`) is the fewest token rows `m` that take the int8
   multi-row GEMV. Default: `2` (promoted cross-tier win across integrated Intel
   Xe1 under Mesa ANV, integrated AMD RDNA2 under `AMD_PROPRIETARY` and Mesa
@@ -1998,8 +2068,8 @@ split-K attention tier (`attn_partial_mrows_c256`) for small-m deep-KV prefills:
   `attn_partial_bda`, whose time grows with the row count (496 µs per layer at 2
   rows, 881 µs at 4), where 8 rows take `attn_flash_sg` at 240 µs per layer;
   `attn_flash.min_rows = 2` changed nothing there; the rows-batched tier takes
-  those shapes once `min_rows` admits them (an RDNA4 RADV row at `3` is held on
-  a branch, not in `table.toml`). On the RX 7900 XTX (RADV, Mesa 26.3.2) a
+  those shapes once `min_rows` admits them (an RDNA4 RADV row at `3` is held
+  back, not in `table.toml`). On the RX 7900 XTX (RADV, Mesa 26.3.2) a
   2026-12-20 A/B of `12`, `4`, `3` and `2` at pp2 and pp4 at d0, d16384 and
   d32768 on Qwen3-0.6B, 1.7B and 8B, per kernel path: at pp2 only `2` takes the
   batched path and it costs 21% to 49% at d16384 and d32768; at pp4 the batched
@@ -2209,6 +2279,45 @@ split-K attention tier (`attn_partial_mrows_c256`) for small-m deep-KV prefills:
 
   This backs `intel-xe-lp-anv-integrated-mrows-sg16`.
 
+Recorded 2026-12-14, `attn_mrows.min_rows` 12 (the default) against 3 on the RX
+9060 XT under AMD Windows 26.11.2: infr `633b548e`, llama.cpp `b3dceab`,
+`infr bench` and `llama-bench` `-r 2`, Qwen3 `Q4_K_M`, f16 KV, `min_kv` 8192,
+two runs per arm (in the order 12, 3, 3, 12 for pp3 and 12, 4, 3, 2, 2, 3, 4, 12
+for pp4), llama.cpp before and after. The load was not recorded. t/s:
+
+| Model | Cell       | 12            | 3             | llama.cpp     |
+| ----- | ---------- | ------------- | ------------- | ------------- |
+| 0.6B  | pp3@d16384 | 129.0 / 134.8 | 221.0 / 223.0 | 270.8 / 298.1 |
+| 0.6B  | pp4@d16384 | 142.8 / 142.8 | 293.7 / 290.8 | 383.1 / 396.7 |
+| 0.6B  | pp3@d32768 | 71.2 / 71.2   | 113.1 / 114.1 | 186.6 / 173.3 |
+| 0.6B  | pp4@d32768 | 74.4 / 74.9   | 148.0 / 148.6 | 237.4 / 241.9 |
+| 1.7B  | pp3@d16384 | 124.2 / 124.0 | 193.7 / 196.1 | 233.3 / 231.6 |
+| 1.7B  | pp4@d16384 | 132.9 / 133.5 | 255.0 / 255.8 | 280.4 / 298.3 |
+| 1.7B  | pp3@d32768 | 68.6 / 68.7   | 106.5 / 106.6 | 152.6 / 151.7 |
+| 1.7B  | pp4@d32768 | 72.0 / 71.9   | 138.0 / 138.3 | 193.0 / 197.3 |
+| 8B    | pp3@d16384 | 64.2 / 64.1   | 77.7 / 77.8   | 101.9 / 107.5 |
+| 8B    | pp4@d16384 | 69.2 / 69.6   | 100.8 / 101.1 | 133.4 / 137.0 |
+| 8B    | pp3@d32768 | 39.2 / 38.7   | 50.7 / 50.5   | 82.9 / 83.1   |
+| 8B    | pp4@d32768 | 41.2 / 41.2   | 66.0 / 65.8   | 107.7 / 107.8 |
+
+pp2 is unchanged at 3 (at `2` it gained on 0.6B and 1.7B at d16384 and d32768
+and not on 8B). At `min_rows = 3`, lowering `min_kv` from 8192 to 4096 at d4096
+(`-r 3`, t/s, two runs each; 2048 reads about the same as 4096):
+
+| Model | Cell | `min_kv` 8192 | `min_kv` 4096 |
+| ----- | ---- | ------------- | ------------- |
+| 0.6B  | pp3  | 498 / 483     | 596 / 594     |
+| 0.6B  | pp4  | 540 / 550     | 743 / 745     |
+| 1.7B  | pp3  | 383 / 385     | 433 / 427     |
+| 1.7B  | pp4  | 445 / 447     | 548 / 552     |
+| 8B    | pp3  | 131 / 130     | 136 / 136     |
+| 8B    | pp4  | 157 / 157     | 175 / 175     |
+
+At `min_rows = 2`, 8B pp2 at d4096 loses a little to the lower `min_kv` (85.5 /
+85.3 to 83.2 / 83.0). The row (`min_rows` 3, `min_kv` 4096) against the default
+takes pp8, pp16 and pp32 at d4096 up by 18% to 53% on the three models, and
+leaves pp512 at d4096 and those three at d8192 within 1.1%.
+
 `attn_flash.row_own` puts the cooperative-matrix flash prefill's O tile in
 loop-carried accumulators (`attn_flash_own`) instead of the shared `Os` slab.
 The online-softmax rescale goes through a 1 KB per-subgroup scratch, which drops
@@ -2366,7 +2475,18 @@ order, and masked keys weigh 0 rather than being erased by a later correction),
 within the same CPU-reference bound. Unvalidated on hardware: no device it has
 been built on has coopmat2, so it is compile-checked and `spirv-val`-validated
 only, and `attention_prefill_flash_coopmat2_matches_cpu` is the parity test for
-an NVIDIA Ada or Blackwell run. Default: off.
+an NVIDIA Ada or Blackwell run. Its routing in
+`Recorder::attention_prefill_flash` (the precedence and the tile pick) is
+exercised only by that ignored test; the unit test covers the gate function
+`flash_coopmat2_ok`, not the routing. Default: off.
+
+`attn_flash_reg.force_br64` is deliberately not a parameter (2026-12-06): the
+register-O flash prefill (`Recorder::attention_prefill_flash_reg`, tile picked
+by `flash_reg_br`) has no production caller, only the recorder's GPU tests, so a
+parameter would change nothing a user runs. Expose it in the change that routes
+a production prefill to `attn_flash_reg`. It also keeps a fixed `1/√hd` score
+scale, so it needs a scale input before anything routes a non-default scale to
+it.
 
 `attn_nonfa.qk_warp` and `attn_nonfa.pv_warp` (both default `true`) pick the
 8-warp builds of the non-flash cooperative-matrix attention prefill (prefills of
@@ -2390,6 +2510,77 @@ rows of 16 heads past 2,096,896 keys).
 single-pass tier (`mla.comp`'s `-DMLA_SG` builds) on a device that can pin
 `mla.sg_width`; off, it takes the scalar two-pass builds. The two are not
 bit-identical (the tier's online softmax sums in another order).
+
+`attn_decode.short_pipeline` (`off`, `hd128`, `hd256` or `all`; default `off`,
+`hd128` on a discrete Intel Xe1 under Mesa's ANV, measured on an Arc A750 only)
+names the head dims whose decode split-K attention holds half as many keys in
+registers at a time in its Q·K loop: two instead of four at head dim 128 with 2
+query heads a workgroup, one instead of two at head dim 256 (the
+`attn_decode_*_short` builds). Other shapes have no such build and keep theirs.
+It is for a GPU whose threads have few registers: at the 32 lanes these kernels
+pin, ANV gives an Intel Xe1 thread 128 of them. The output is bit-identical
+(`attn_decode_short_pipeline_is_bit_identical`, shown on an Arc A750 under ANV).
+At head dim 256 the short loop still advances by pairs of keys, because the tail
+loop that takes an odd last key keeps the driver from fusing its two dots and
+the main loop does not.
+
+Where a build spills decides whether this helps, not how much. Compiled by
+Mesa 26.3.3 ANV (`INTEL_DEBUG=cs` on an Arc A750), the two-head build at head
+dim 128 spills inside its Q·K loop (32 spills and 156 fills in all, 55 fills in
+that loop), and the short one nowhere. The head-dim-256 builds that decode
+replays spill 4:5 (4:6 with a window), none of it in the Q·K loop: the short
+loop has nothing to remove there and is 8 to 13% more instructions per key
+(ANV's listing of the loop, `sync` left out, over the keys one trip scores; 8%
+without a window, 13% with one), and gemma-3 decodes at 0.93 to 0.96 of its
+speed. A per-kernel profile at depth 4096 (commit `8c92028a`, 2026-12-26, 32
+tokens, `INFR_PROF_OPS=1` with `INFR_SEAM_REPLAY=0`, order off, short, short,
+off, one repetition each; the 1-minute load was 2.75 at the start, above the
+limit of 1) puts gemma-3-1b's loss in the windowed layers: 58.7 and 58.2 us a
+dispatch off against 85.2 and 85.2 us short (1.46 times slower), and 123.1 and
+124.0 us off against 126.1 and 124.9 us short for the global ones (1.02 times
+slower). Qwen3-0.6B's attention goes from 145.9 and 145.3 us to 93.9 and 93.7
+us. All kernels other than `attn_decode` together take less in the short arm,
+5.8 of 152 ms on Qwen3-0.6B and 5.5 of 218 ms on gemma-3-1b, spread over many
+kernels, unexplained. Code size does not explain the loss in the windowed
+layers. The likely reason, not tested, is that the short loop has the loads of
+one key in flight instead of two, which a dispatch over few keys cannot hide
+behind other threads. The one-head head-dim-128 build does not
+spill. With 4 heads a workgroup half the keys were not enough (147:568 to
+69:244), so there is no short build of it; `attn_split.decode_gqa_heads` is 2 by
+default, so a model with 4 query heads to a kv head, such as Qwen3-8B, runs the
+two-head build unless 4 is asked for.
+
+Decode on that A750 (`tg64`, 2026-12-26, commit `8c92028a` on the branch
+`measured/decode-short-pipeline`; order off, short, short, off after a discarded
+warm-up of both, 6 repetitions (4 from depth 16384), the first dropped for both
+tools; mean of two alternated runs an arm):
+
+| Model                | Head dim | Depth | Full loop t/s | Short loop t/s | short/full |
+| -------------------- | -------- | ----- | ------------- | -------------- | ---------- |
+| Qwen3-0.6B Q4_K_M    | 128      | 0     | 210.08        | 242.69         | 1.155      |
+| Qwen3-0.6B Q4_K_M    | 128      | 4096  | 128.59        | 158.05         | 1.229      |
+| Qwen3-0.6B Q4_K_M    | 128      | 16384 | 59.26         | 79.53          | 1.342      |
+| Qwen3-0.6B Q4_K_M    | 128      | 32768 | 33.33         | 44.90          | 1.347      |
+| Qwen3-1.7B Q4_K_M    | 128      | 0     | 120.81        | 132.22         | 1.094      |
+| Qwen3-1.7B Q4_K_M    | 128      | 4096  | 88.83         | 103.40         | 1.164      |
+| Qwen3-1.7B Q4_K_M    | 128      | 16384 | 48.75         | 62.29          | 1.278      |
+| Qwen3-1.7B Q4_K_M    | 128      | 32768 | 30.10         | 39.14          | 1.300      |
+| Qwen3-8B Q4_K_M      | 128      | 0     | 44.99         | 47.73          | 1.061      |
+| Qwen3-8B Q4_K_M      | 128      | 4096  | 33.13         | 37.09          | 1.120      |
+| Qwen3-8B Q4_K_M      | 128      | 16384 | 19.16         | 23.73          | 1.238      |
+| gemma-3-1b-it Q4_K_M | 256      | 0     | 155.17        | 148.63         | 0.958      |
+| gemma-3-1b-it Q4_K_M | 256      | 4096  | 130.69        | 121.01         | 0.926      |
+| gemma-3-1b-it Q4_K_M | 256      | 16384 | 111.85        | 103.79         | 0.928      |
+| gemma-3-1b-it Q4_K_M | 256      | 32768 | 105.54        | 98.23          | 0.931      |
+
+Qwen3-8B: at d16384 the runs of both arms kept 0.54 GiB of the 2.29 GiB f16 KV
+cache in system memory, since it does not fit beside the weights in 8 GB;
+d32768 was not run (memory). The row
+`intel-xe1-discrete-decode-short-pipeline` turns `hd128` on for the class, not
+only for that card: the output is the same bits, and the spill comes from the
+128 registers and the compiler the class shares. An integrated Xe1 has the same
+128 registers a thread and may gain as well, but it has not been timed, so its
+default stays off; no other device has been timed either.
 
 `attn_split.decode_gqa_heads` (`auto`, 1, 2, 4, or a ladder) is how many query
 heads of one KV group a workgroup of the decode split-K attention
@@ -2493,8 +2684,9 @@ with and without the residual:
   the row loop stays unrolled. It has not been timed there.
 
 **The other drivers** (2026-12-22, `d60f5658` or the builds of `4a7b1800`
-against `99864cb4`; on the RX 7900 XTX, `f105a818` against `25009fa7`; the
-`sg_gemv` cases pass on each, at every width the GPU can pin):
+against the width change as it was before it landed as `d94c9ca43`; on the RX
+7900 XTX, `f105a818` without and with that change; the `sg_gemv` cases pass on
+each, at every width the GPU can pin):
 
 | GPU, driver                     | Default width                                                                                            | Native 64 under `INFR_FORCE_WAVE64=1` against the emulated 32                                              |
 | ------------------------------- | -------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -2940,12 +3132,12 @@ row where it wins:
   dispatch cost"), and its prefill pays the fma GEMM on top of the rotations:
   the fix costs 0.72x of the coopmat route at pp512, narrowing to 0.88x at
   d16384. Native stays the default on every Vulkan device and no tuning row
-  turns `exl3.native` off, even where a card measures it slower; these are the
-  figures the open work in [`exl3-native-speed`](backlog/exl3-native-speed.md)
-  has to win back. Not measured: d32768 (skipped on the Xe1 for its time budget,
-  as a d16384 cell already takes minutes per run on the iGPU; not run on the RX
-  7900 XTX), the RX 9060 XT, and the MX550's dense arm (the dense model does not
-  fit its 2 GiB).
+  turns `exl3.native` off (orchestrator, 2026-12-08), even where a card measures
+  it slower; these are the figures the open work in
+  [`exl3-native-speed`](backlog/exl3-native-speed.md) has to win back. Not
+  measured: d32768 (skipped on the Xe1 for its time budget, as a d16384 cell
+  already takes minutes per run on the iGPU; not run on the RX 7900 XTX), the RX
+  9060 XT, and the MX550's dense arm (the dense model does not fit its 2 GiB).
 
 - `exl3.prefill_coopmat` (default `false` everywhere) lets the native path's
   multi-row linear take the f16 cooperative-matrix GEMM on a device that has it
@@ -2958,10 +3150,10 @@ row where it wins:
   rows take the per-row GEMV instead, slower. It reaches only this linear: no
   other model's GEMM choice changes. On the RX 7900 XTX (Vulkan0, RADV) with it
   on, `gpu_seam_tolerance_exl3_qwen3` fails at prefill position 0 and with it
-  off passes ([`exl3-vulkan-left`](backlog/exl3-vulkan-left.md)). Its cost in
-  prefill speed on the RX 7900 XTX is the native coopmat column above (the fma
-  route costs 0.72x of it at pp512, 0.88x at d16384); the RX 9060 XT is not
-  measured here.
+  off passes ([`internals/model-formats.md`](internals/model-formats.md), "On
+  Vulkan"). Its cost in prefill speed on the RX 7900 XTX is the native coopmat
+  column above (the fma route costs 0.72x of it at pp512, 0.88x at d16384); the
+  RX 9060 XT is not measured here.
 - `exl3_dequant.tiles` (`2`, `4` or `8`, default `4`) is the 16x16 trellis tiles
   per workgroup of `exl3_dequant`, one 32-lane fragment each, so 64, 128 or 256
   invocations (the `exl3_dequant_t{2,4,8}` builds).
@@ -2980,7 +3172,18 @@ row where it wins:
   projection's forward and inverse Hadamard rotations into `exl3_mmv_had_w*` and
   `exl3_reduce_had` (two dispatches instead of up to four, bit-identical). Off
   runs `hadamard`, `exl3_mmv_w*`, `splitk_reduce` (while `split_k > 1`) and
-  `hadamard` separately. Recorded 2026-12-10, when `exl3_mmv.fuse_had` landed:
+  `hadamard` separately.
+
+  In the folded kernels each `exl3_mmv_had` workgroup rotates the 128-blocks of
+  its k range itself, so every workgroup of a split repeats the same rotation
+  (the price of no extra dispatch and no intermediate write). A range that is
+  not a whole number of 128-blocks rotates the blocks it overlaps and reads only
+  its own tiles, so any `exl3_mmv.split_k` stays bit-identical
+  (`the_rotated_gemv_is_the_four_dispatches_bit_for_bit`). The blocks per
+  shared-memory pass (`EXL3_HAD_CHUNK` in `exl3_mmv.comp`) is a fixed constant,
+  not tuned.
+
+  Recorded 2026-12-10, when `exl3_mmv.fuse_had` landed:
 
   **The fold loses on slow/bandwidth-bound GPUs and wins on RX 7900 XTX; gated
   behind `exl3_mmv.fuse_had` (done 2026-12-10).** First measured on office-infr

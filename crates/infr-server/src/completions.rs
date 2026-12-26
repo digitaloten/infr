@@ -8,6 +8,8 @@ use super::*;
 /// text only, because the raw path hands the backend a string.
 const TOKEN_ARRAY: &str = "token-array prompts are not supported; send the prompt as text";
 
+const ROUTE: &str = "/v1/completions";
+
 /// The request field a raw completion's prompt comes from, which its prompt errors name.
 const INPUT: &str = "prompt";
 
@@ -15,15 +17,15 @@ const INPUT: &str = "prompt";
 /// chat route — `user` among them, which OpenAI clients send routinely.
 #[derive(Debug, Deserialize)]
 pub struct CompletionRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_is_default")]
     model: String,
     #[serde(default)]
     prompt: serde_json::Value,
     #[serde(default)]
     suffix: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_is_default")]
     stream: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_is_default")]
     echo: bool,
     /// Read through the chat route's `whole_number`, so `1.0` is `1` and a bad value names `n`.
     #[serde(default)]
@@ -121,6 +123,12 @@ impl CompletionRequest {
             top_logprobs,
             stream_options: self.stream_options.clone(),
             response_format: None,
+            functions: None,
+            function_call: None,
+            modalities: None,
+            audio: None,
+            web_search_options: None,
+            moderation: None,
         }
     }
 
@@ -243,22 +251,24 @@ pub async fn completions_handler(
         // A body the extractor refused keeps the status that says why (413 for an oversize body,
         // 415 for a missing JSON content type); everything else is the `400` an OpenAI client
         // expects, not axum's `422`.
-        Err(e) => return body_rejection(e),
+        Err(e) => return openai_response(&refuse_body(&state, ROUTE, e)),
     };
+    let refused =
+        |e: ParamError| openai_response(&refuse(&state, ROUTE, &req.model, e.param, e.message));
     let prompt = match req.validate().and_then(|()| req.prompt_text()) {
         Ok(p) => p,
-        Err(e) => return param_error(Some(e.param), e.message),
+        Err(e) => return refused(e),
     };
     let mut params = match GenParams::from_request(&req.sampling_shape()) {
         Ok(p) => p,
-        Err(e) => return param_error(Some(e.param), e.message),
+        Err(e) => return refused(e),
     };
     params.max_tokens = clamp_max_tokens(params.max_tokens, max_reply_tokens(&state.cfg));
     params.tenant = request_tenant(&state.cfg, &headers);
 
     let entry = state.route(&req.model);
     if let Err(e) = check_against_model(&params, &entry) {
-        return param_error(Some(e.param), e.message);
+        return refused(e);
     }
     let ctx = ReqCtx {
         id: next_req_id(),
@@ -287,7 +297,7 @@ pub async fn completions_handler(
             .await;
             match joined {
                 Ok(parts) => parts,
-                Err(resp) => return *resp,
+                Err(failure) => return openai_response(&failure),
             }
         }
     };
@@ -307,7 +317,7 @@ pub async fn completions_handler(
     log_request_start(
         ctx.id,
         RequestStart {
-            route: "/v1/completions",
+            route: ROUTE,
             model: &ctx.model_id,
             messages: 1,
             prompt_chars: prompt.len(),
@@ -318,12 +328,8 @@ pub async fn completions_handler(
     );
     if let Some(e) = refused {
         ctx.stats.fold_failure();
-        tracing::warn!(
-            req = ctx.id,
-            error = %format_args!("{e:#}"),
-            "request refused before generation"
-        );
-        return error_response(&e, INPUT);
+        log_unprepared(ctx.id, INPUT, &e);
+        return openai_response(&Failure::from_error(&e, INPUT));
     }
 
     let echo = req.echo;
@@ -362,7 +368,7 @@ async fn non_streaming(
     .await;
     let ((text, logprobs, outcome, tally), deadline_hit) = match ran {
         Ok(ran) => ran,
-        Err(resp) => return *resp,
+        Err(failure) => return openai_response(&failure),
     };
     let ReqCtx {
         id: req_id,

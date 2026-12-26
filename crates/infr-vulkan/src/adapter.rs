@@ -30,6 +30,7 @@ mod paged_handoff;
 mod paged_moe;
 mod paged_stream;
 mod replay;
+mod tap_fusions;
 #[cfg(test)]
 #[path = "adapter/adapter_tests.rs"]
 mod tests;
@@ -56,6 +57,7 @@ use paged_handoff::*;
 use paged_moe::*;
 use paged_stream::*;
 use replay::*;
+use tap_fusions::TapFusions;
 
 /// Vulkan-specific compiled plan. Carries the cloned graph (like the old `GraphPlan`) plus, for an
 /// eligible single-token decode graph, a lazily-built record-once replay (see [`DecodeReplay`]). An
@@ -448,6 +450,9 @@ pub(in crate::adapter) enum ScratchKey {
 /// transient VRAM from O(n_layer) to O(1) buffers per tag.
 pub(in crate::adapter) struct ScratchPool {
     fallback: HashMap<(&'static str, usize), Box<dyn Buffer>>,
+    /// Padded GEMM destinations by size (see [`ScratchPool::take_padded`]); `None` while one is
+    /// taken out.
+    padded: HashMap<usize, Option<Box<dyn Buffer>>>,
     arena_slots: Vec<Box<dyn Buffer>>,
     planned: HashMap<(usize, &'static str, usize), usize>,
     current_op: usize,
@@ -460,6 +465,7 @@ impl ScratchPool {
     pub(in crate::adapter) fn unplanned() -> Self {
         Self {
             fallback: HashMap::new(),
+            padded: HashMap::new(),
             arena_slots: Vec::new(),
             planned: HashMap::new(),
             current_op: 0,
@@ -476,6 +482,7 @@ impl ScratchPool {
     ) -> Self {
         Self {
             fallback: HashMap::new(),
+            padded: HashMap::new(),
             arena_slots,
             planned,
             current_op: 0,
@@ -490,11 +497,39 @@ impl ScratchPool {
         self.current_op = op_idx;
     }
 
-    /// Drain all owned buffers (both fallback allocations and arena sub-views) into `transient`
-    /// so they outlive submitted segments until fences complete.
+    /// Drain all owned buffers (fallback allocations, padded destinations and arena sub-views)
+    /// into `transient` so they outlive submitted segments until fences complete.
     pub(in crate::adapter) fn drain_into(self, transient: &mut Vec<Box<dyn Buffer>>) {
         transient.extend(self.fallback.into_values());
+        transient.extend(self.padded.into_values().flatten());
         transient.extend(self.arena_slots);
+    }
+
+    /// Take out the padded GEMM destination of `bytes`, from `alloc` on first use; hand it back
+    /// with [`put_padded`](Self::put_padded). Asking again while it is out is refused: one buffer
+    /// cannot hold two results. It is never planned in the arena, so it stays one buffer across
+    /// ops, from a GEMM's write to the copy back.
+    pub(in crate::adapter) fn take_padded<F>(
+        &mut self,
+        bytes: usize,
+        alloc: F,
+    ) -> Result<Box<dyn Buffer>>
+    where
+        F: FnOnce(usize) -> Result<Box<dyn Buffer>>,
+    {
+        if let Some(slot) = self.padded.get_mut(&bytes) {
+            return slot
+                .take()
+                .ok_or_else(|| be("vulkan adapter: the padded GEMM destination is already taken"));
+        }
+        let buf = alloc(bytes)?;
+        self.padded.insert(bytes, None);
+        Ok(buf)
+    }
+
+    /// Return a buffer from [`take_padded`](Self::take_padded) for the next op to reuse.
+    pub(in crate::adapter) fn put_padded(&mut self, bytes: usize, buf: Box<dyn Buffer>) {
+        self.padded.insert(bytes, Some(buf));
     }
 
     /// Allocate or reuse a buffer in `fallback` with an explicit `usage`, bypassing `planned`
@@ -779,30 +814,6 @@ pub(in crate::adapter) fn fused_shared_expert_add_map(
     plan: &infr_core::fusion::FusionPlan,
 ) -> HashMap<usize, FusedMoeAdd> {
     fused_add_map(&plan.shared_expert_add, &plan.shared_expert_add_dst_is_a)
-}
-
-/// Whether `op_idx` is the absorbing op of a planned pair, and whether the first op's output
-/// stays live as a written output of the fused unit (`Add + RmsNorm` keeps the residual output).
-pub(in crate::adapter) fn op_tap_folded(
-    op_idx: usize,
-    fused_kv_write: &HashMap<usize, infr_core::fusion::KvWrite>,
-    fused_add: &HashMap<usize, (TensorId, TensorId)>,
-    fused_add_rms_norm: &HashMap<usize, usize>,
-    fused_rmsnorm_act_quant: &HashMap<usize, usize>,
-    fused_moe_add: &HashMap<usize, FusedMoeAdd>,
-    fused_shared_expert_add: &HashMap<usize, FusedMoeAdd>,
-) -> Option<bool> {
-    if fused_add_rms_norm.contains_key(&op_idx) || fused_rmsnorm_act_quant.contains_key(&op_idx) {
-        Some(true)
-    } else if fused_kv_write.contains_key(&op_idx)
-        || fused_add.contains_key(&op_idx)
-        || fused_moe_add.contains_key(&op_idx)
-        || fused_shared_expert_add.contains_key(&op_idx)
-    {
-        Some(false)
-    } else {
-        None
-    }
 }
 
 /// What one `lower_op` call works on besides the op itself: the arms share it.

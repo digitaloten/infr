@@ -5,6 +5,11 @@
 Read this first when picking up the project. Replace it, do not append to it,
 whenever the queue changes.
 
+**Open batch** (since `17e7cf1b0`): the GPU test faults, `mistral4`, the fusion
+memory fixes, Mistral chat, the server's golden replies, the plan names and the
+tests' card choice. Last commit with a green CPU gate: `fc03887eb`. The GPU half
+of the full gate (kernel tests on every card, tolerance) is owed at its end.
+
 **Priority (owner, 2026-12-26).** Accuracy defects first, then the model
 families, in the order of "Post-perf model priority order" in
 [`docs/plan/README.md`](../plan/README.md), then the remaining speed gaps. A
@@ -41,6 +46,12 @@ free machine takes its highest item.
    on and what its S4 still owes; plan 16's S1, the rest of its S3, and S4 to
    S6.
 
+**After the v0.11.0 work:** [`q2-warp-prefill-gemm`](q2-warp-prefill-gemm.md).
+
+**Beside the model work** (owner, 2026-12-26):
+[plan 59](../plan/59-serve-api.md), the OpenAI and Anthropic APIs in
+`infr serve`, on mxaddict-pc.
+
 **Queues, in order.**
 
 - **mxaddict-pc** (RX 7900 XTX and Raphael; orchestrator):
@@ -53,8 +64,9 @@ free machine takes its highest item.
   first); [`f16-gemv-structure`](f16-gemv-structure.md) S3;
   [`tunable-shape-cells-behind`](tunable-shape-cells-behind.md). When booted
   into Windows ([`windows-boot-checks`](windows-boot-checks.md)):
-  [`deep-igpu-float-rerun`](deep-igpu-float-rerun.md) and the two AMD Windows
-  device pages (last full sweeps older than the RADV ones).
+  [`deep-igpu-float-rerun`](deep-igpu-float-rerun.md),
+  [`i8cm-kq-per-format`](i8cm-kq-per-format.md)'s RDNA3 measurement and the two
+  AMD Windows device pages (last full sweeps older than the RADV ones).
 - **infr-linux-intel-xe1-mx550** (Intel and NVIDIA kernels, and plan 23): S9 for
   its two GPUs; [`xe1-mx550-beat-llama`](xe1-mx550-beat-llama.md) (Slices 16 to
   18); [`qwen35-mixed-decode`](qwen35-mixed-decode.md) and
@@ -62,7 +74,12 @@ free machine takes its highest item.
   S9); [`experimental-int8-kq-warp`](experimental-int8-kq-warp.md);
   [`xe1-verify-subgroup-width`](xe1-verify-subgroup-width.md);
   [`int8-tests-other-cards`](int8-tests-other-cards.md).
-- **infr-windows-9060xt:** `mla-sg-batch-order` with `attn-decode-identity-amd`;
+- **infr-windows-9060xt** (offline since 2026-12-26, no return date):
+  [`amdwin-gates-owed`](amdwin-gates-owed.md) and
+  [`amdwin-big-moe-gates`](amdwin-big-moe-gates.md);
+  [`amdwin-int8-decode-drift`](amdwin-int8-decode-drift.md);
+  [`amdwin-rx9060xt-tuning-recheck`](amdwin-rx9060xt-tuning-recheck.md);
+  `mla-sg-batch-order` with `attn-decode-identity-amd`;
   `amdwin-deep-float-decode`; [`bonsai-gpu-speed`](bonsai-gpu-speed.md)
   (re-measure PTQ1_0 and Q1_0 against the fork, record the gaps on its device
   page, then warp builds);

@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **The `tekken` and `pixtral` pre-tokenizers split as llama.cpp does**, not as
+  the regex in Mistral's `tokenizer.json`: only ASCII letters have a case, so a
+  run such as `ПриветМир` or `éAb` stays one pre-token. Ids are unchanged on the
+  Ministral 3 vocabulary; a vocabulary with merges across such a boundary now
+  gets llama.cpp's ids.
 - **`gemm.kq_fma`'s tile sums differently.** `native_gemm_kq_fma` sums each
   32-element run from zero and adds the run sums in order, where one running sum
   went over `k` in each split-K slice. This reaches the existing Q4_0, Q4_K and
@@ -18,10 +23,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Breaking
 
+- **A `tokenizer.json` beside a GGUF is refused** when its decoder cannot be
+  streamed as it reads. A `ByteLevel` decoder may only be followed by `Fuse`;
+  `ByteFallback` may only follow a `Replace` of `▁` by a space, and may only be
+  followed by `Fuse` and then a `Strip` of one leading space.
 - **`Op::RmsNormAdd` gained `scale: f32`** (`dst = (dst + rmsnorm(x) *
   weight) * scale`); `scale == 1.0` leaves the arithmetic unchanged.
 - **`Op::MoeSharedExpertAdd::gate` is now `Option<TensorId>`**: `Some` is
   qwen35moe's sigmoid gate and `None` is Llama4's plain `moe + shexp` sum.
+- **`infr_server::ContextLengthExceeded` holds the counts, not a message.** Its
+  `message` field is replaced by `input`, `maximum`, `prompt_tokens` and `reply`
+  (the new `infr_server::RequestedReply`); `to_string()` gives the text a client
+  is told. The constructors are unchanged.
 - **`infr_server` builds on axum 0.8.** `build_router` returns an axum 0.8
   `Router`, so an embedder that mounts it must take axum 0.8 as well. axum 0.8
   drops `axum-core`'s `async-trait` dependency and adds a generic `Listener` for
@@ -57,6 +70,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `infr_llama::tolerance::known_defects::RunEnv` and `DeviceScope::Targeted`
   each gain `integrated` and `device_id`. Code that builds these by field, or
   matches `Targeted` without `..`, needs the new fields.
+- **`/v1/chat/completions` refuses what it cannot give** instead of answering
+  as if it were not there: `functions`, `function_call` (other than `"none"`),
+  `modalities` with `"audio"`, `audio`, `web_search_options` and `moderation`
+  answer `400` with `unsupported parameter` and the field's name, as do a
+  message with role `function` or a `function_call`. A message role other than
+  `system`, `developer`, `user`, `assistant` or `tool` answers `400` naming
+  `messages[i].role`.
+- **`infr_server` types gained fields.** `ChatRequest` has `functions`,
+  `function_call`, `modalities`, `audio`, `web_search_options` and
+  `moderation`, `ChatMessageDto` has `function_call`, and `ModelCard` has
+  `created` and `context_length`.
 
 ### Added
 
@@ -103,6 +127,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   dead `Copy` of the raw K projection), and collapses Llama4's
   `Rope → QkNorm → WriteKv` chain into one kernel; fused writes stay
   bit-identical to the unfused paths.
+- **Faster decode attention on discrete Intel Arc Xe1 (DG2) cards under Mesa
+  ANV**: Qwen3-0.6B, Qwen3-1.7B and Qwen3-8B decode up to 1.35 times faster,
+  with output unchanged bit for bit.
 - **Vulkan EXL3 multi-row GEMV (`exl3_mmv_mrow_w{1,2,4}` for `m = 2..=8`)**:
   added `-DMROW` to `exl3_mmv.comp` so small multi-row EXL3 projections
   (`2..=8` rows) decode each trellis tile once per `(kt, strip)` and multiply
@@ -196,6 +223,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`native_gemm_mmq_*`), wide low-register tiles (`native_gemm_mmq_wide_*`),
   and int8 cooperative-matrix K-quant prefill GEMMs (`native_gemm_i8cm_*`) for
   these formats.
+- **`GET /v1/models/{id}`** returns one model's card, or `404`
+  `model_not_found`. An `org/repo:quant` id needs no escaping.
+- **Model cards carry `created`** (when the server started) **and
+  `context_length`**, the tokens one request may use, prompt and reply together.
+  `infr_server::ChatGenerator` gained `context_length`, `None` by default.
 
 ### Changed
 
@@ -338,6 +370,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`native_q4k_rm2_reg`, with its residual build) had shared slots for subgroups
   of 16 lanes or more only, and would have written past them on a driver that
   ran it at 8. It pins no width, so it now has a slot for each.
+- **Streamed detokenization does work linear in the reply's length** (the
+  server, `infr run` and diffusion replies). A character goes out as soon as its
+  last byte arrives, even from a token that also starts the next one, and bytes
+  that can no longer make a character go out as U+FFFD while the reply still
+  runs. A reply that ends inside a character keeps the characters already
+  complete, and a U+FFFD the model wrote itself is sent at once.
+- **Metal KV cache bounds**: a decode position taken from the bound positions
+  buffer is checked against the KV cache and score bias before anything is
+  submitted, and a position outside them (or a negative one) is refused with an
+  error. A KV write past the writers' 32-bit element index is refused too, and
+  `Op::TopkMask` no longer fills its whole key range from one thread per row.
+- **`tokenizer.ggml.pre = "tekken-num3"` is supported.** Such files fell back to
+  the GPT-2 regex with a warning and could tokenize differently from llama.cpp;
+  they now split digit runs in groups of three from the right.
 - **BitNet per-token 8-bit activation rounding (`Op::ActQuant`)**: BitNet
   (`bitnet`, `bitnet-b1.58`) now rounds the input of every ternary linear layer
   to 8 bits per token scaled by its max absolute value (`ActQuant` in Hugging
@@ -380,6 +426,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   keeps `\n</parameter>` followed by an undeclared `<parameter=NAME>` inside the
   value instead of closing it early (adding `ToolSchemas::has_params` and
   `ToolSchemas::declares_param`).
+- `infr serve` accepts `null` for `stream`, `echo`,
+  `stream_options.include_usage` and `model`, and a request without `model` is
+  answered by the default model.
+- A request refused for a bad field is now in the log and in the request and
+  error counts. A field fault found while preparing a request logs the field as
+  `param` in place of the error's text, which can quote the request.
+- The time to first token is counted from the first piece of reply of any kind,
+  and a reply with no text no longer logs a decode speed.
 
 ## [0.10.0] - 2026-12-24
 

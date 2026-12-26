@@ -30,8 +30,8 @@
 //! raising `-np` can never OOM a device that `-np 1` fit. (It is NOT the same footprint — when the
 //! trained window is below the fit, `-np 4` does allocate more total KV than `-np 1`; what it
 //! cannot do is exceed the budget. The visible cost is the per-request window shrinking.) An
-//! explicit `--ctx C` is used verbatim per slot, and the Vulkan alloc-time budget guard is left to
-//! fail it cleanly if `N * C` truly doesn't fit.
+//! explicit `--ctx C` is per slot: the part of `N * C` that does not fit in device memory spills to
+//! system RAM under `kv.overflow`, and where it cannot spill, the start is refused.
 //!
 //! Slots are forked EAGERLY at startup (weights are shared through `Arc<SeamWeights>`; a fork costs
 //! only its own KV + IO buffers). That means a VRAM refusal happens at boot with a clear message,
@@ -575,7 +575,6 @@ impl ParallelSeam {
         // generation ceiling is a default, not a demand. An over-long PROMPT still errors cleanly
         // in the runner.
         let budget = crate::seam::model::reply_budget(max_new, self.max_ctx, prompt_tokens.len());
-        let mut acc: Vec<u32> = Vec::new();
         let mut printed = crate::StreamOffsets::default();
         // Resolve `ubatch_rows` against THIS engine's pins for the decode (warm calls
         // must agree with the buffers placement sized). Concurrent requests share the one cell.
@@ -589,27 +588,13 @@ impl ParallelSeam {
             self.model.per_layer_embd(),
             &prompt_tokens,
             budget,
-            |id| {
-                crate::stream_token(
-                    self.model.tokenizer(),
-                    &mut acc,
-                    &mut printed,
-                    id,
-                    &mut on_piece,
-                )
-            },
+            |id| crate::stream_token(self.model.tokenizer(), &mut printed, id, &mut on_piece),
             &mut guard.kv,
             self.max_ctx,
             constraint,
             Some(req),
         )?;
-        crate::finish_stream(
-            self.model.tokenizer(),
-            &acc,
-            &mut printed,
-            crate::tail_flush(Some(req)),
-            &mut on_piece,
-        );
+        crate::finish_stream(&mut printed, crate::tail_flush(Some(req)), &mut on_piece);
         stats.ctx_full = crate::ran_out_of_context(max_new, budget, &stats);
         Ok(stats)
     }

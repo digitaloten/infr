@@ -674,14 +674,14 @@ all `stages`. Old spellings were dropped cleanly and are simply no longer read.
 **`[serve]`** — `api_keys` (`INFR_API_KEYS`; the bearer tokens the API accepts,
 one per client — a comma-separated list in the environment and `--set`, a list
 in the file; unset, **empty** or only empty entries means no auth. It gates
-`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/metrics` and
-`/status`, never `/health`), `prefix_cache_per_key` (below), `max_reply_tokens`,
-`request_timeout_secs` (per-request wall-clock deadline in seconds; `0`, the
-default, means no deadline — a deadline truncates a legitimate slow reply, so it
-is opt-in), and `stats_interval_secs` (`INFR_SERVE_STATS_SECS` — how often the
-server logs its throughput line, default `5`; `0` switches the line off).
-Per-request sampling is not here — it stays on the request. Four more keys shape
-the HTTP surface:
+`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/models/{id}`,
+`/metrics` and `/status`, never `/health`), `prefix_cache_per_key` (below),
+`max_reply_tokens`, `request_timeout_secs` (per-request wall-clock deadline in
+seconds; `0`, the default, means no deadline — a deadline truncates a legitimate
+slow reply, so it is opt-in), and `stats_interval_secs` (`INFR_SERVE_STATS_SECS`
+— how often the server logs its throughput line, default `5`; `0` switches the
+line off). Per-request sampling is not here — it stays on the request. Four more
+keys shape the HTTP surface:
 
 | key                    | env                               | what it does                                                                                                                                 |
 | ---------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -932,6 +932,12 @@ naming the arch and the key, type or factor:
 deepseek2 / deepseek32 now take their factor where llama.cpp does
 (`rope.scaling.factor`, else `rope.scale_linear`, zero as none), so the refusal
 and the parse read the same value.
+
+The owner's rule (2026-12-06): refuse flat out any rope format infr does not
+apply, and support every format real models of the listed architectures use. For
+the DeepSeek YaRN keys llama.cpp now reads for every arch, the decision is to
+follow the reference (orchestrator, 2026-12-24); it is not built yet
+([`rope-scaling-left`](backlog/rope-scaling-left.md)).
 
 **`[chat]`** — chat prompt rendering (`infr run`, `infr serve`). One knob:
 `template_file` (`INFR_CHAT_TEMPLATE_FILE`, `--chat-template-file <PATH>`,

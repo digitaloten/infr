@@ -244,6 +244,12 @@ MoE decode tapes (the device expert path resolves all data dependence on-GPU),
 and so does the llama arch (`Op::Rope` reads the bound positions buffer,
 replay-safe by construction).
 
+A live position, replayed or taken by the static walk, is a value in a buffer
+that nothing on the GPU bounds, so the driver reads it before it submits
+anything and refuses one that is negative or, with the steps of a chain after
+it, past a KV cache or a score bias (`policy::check_decode_position`). A graph
+whose rope ops name different positions tensors is not taped.
+
 **The tape is a per-backend cache matched on a fingerprint of the op sequence
 and the bound buffers' allocation uids, and it is invalidated on `compile()`.**
 It was once matched on buffer addresses, which collide across independent
@@ -343,7 +349,10 @@ them is cacheable:
   (`src/pcache.rs`): an `MTLBinaryArchive` is seeded at backend init from
   `~/.cache/infr/metal-pipelines-<device>.bin`, passed as
   `MTLComputePipelineDescriptor.binaryArchives` at every creation, extended as
-  new kernels appear, and re-serialized (debounced, and on drop).
+  new kernels appear, and re-serialized (debounced, and on drop). One archive is
+  serialized at a time in a process: when several are, `serializeToURL:` can
+  fail with "cannot pack" or crash the process. Apple documents no threading
+  rule for it.
 
 The archive grows lazily during a run, so the lifecycle is Vulkan's
 (`infr-vulkan/src/pcache.rs`); the bytes go through the shared
@@ -457,7 +466,8 @@ device-free halves are unit tests: `src/pcache_blob.rs` (payload framing, key
 composition, device token — run on any OS by `tests/pcache_blob.rs`, which
 includes the module by path, as `tests/policy.rs` does for `src/policy.rs`,
 `src/exec/float_shapes.rs` and `src/exec/moe_grouped.rs`) and `src/pcache.rs`
-(save debounce, temp-path shapes).
+(save debounce, temp-path shapes). One more there needs a GPU: it serializes
+archives from several threads at once.
 
 ### CI runner device facts
 
