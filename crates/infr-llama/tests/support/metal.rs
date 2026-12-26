@@ -1,9 +1,10 @@
-//! Metal against the CPU reference: a measurement. The tolerance table has no Metal rows, so
-//! nothing here is held to a bound.
+//! Metal against the CPU reference: the gate, which holds it to the tolerance table's rows, and
+//! the measurement, which holds it to none.
 
-use super::forced;
+use super::forced::{self, hostroom};
 use infr_llama::EngineConfig;
 use infr_llama::seam::{ForcedLogits, ForcedOn};
+use infr_llama::tolerance::PathClass;
 use infr_llama::tolerance::gate::kv_types;
 
 /// The largest KL and largest mean KL of `test` from `reference` over the prefill and the decode
@@ -18,6 +19,84 @@ fn worst_kl(reference: &ForcedLogits, test: &ForcedLogits) -> (f64, f64) {
 /// name.
 fn reads_a_q8_cache(run: &ForcedLogits) -> bool {
     run.kernels.iter().any(|k| k.contains("q8kv"))
+}
+
+/// The gate on Metal ([`forced::gate_on`]): the f16 KV cache against the model's Float row, and
+/// the `q8_0` one against its KvQ8 row where it has one. `room` says whether the host has the
+/// memory for the case, which is Metal's memory too. Without it the case skips, or fails where
+/// `INFR_TEST_REQUIRE_MODELS` requires models, so that a run which must check something cannot
+/// pass without it.
+fn gate(key: &str, room: impl FnOnce(&forced::Case) -> Result<(), String>) {
+    forced::gate_on(key, ForcedOn::Metal, |case| {
+        if let Err(why) = room(case) {
+            assert!(
+                !infr_testkit::RequireModels::from_env().fails_missing_required(),
+                "{key} {why}, and INFR_TEST_REQUIRE_MODELS requires it"
+            );
+            infr_testkit::note_skip(&format!("{key} {why}"));
+            return None;
+        }
+        Some("Metal".to_string())
+    });
+}
+
+/// [`gate`] of a cached model.
+fn gate_cached(key: &str) {
+    gate(key, |case| hostroom::host_room(true, case.bytes));
+}
+
+/// [`gate`] of a model made on the spot, a load of a few megabytes, which asks for no room: the
+/// rule's margin alone, a quarter of the host's memory, can be more than a Mac in use reports.
+fn gate_synthetic(key: &str) {
+    gate(key, |_| Ok(()));
+}
+
+#[test]
+#[ignore = "requires a Metal GPU"]
+fn metal_seam_tolerance_synthetic_f32() {
+    gate_synthetic("synthetic-f32");
+}
+
+#[test]
+#[ignore = "requires a Metal GPU"]
+fn metal_seam_tolerance_synthetic_f16() {
+    gate_synthetic("synthetic-f16");
+}
+
+#[test]
+#[ignore = "needs Qwen3-0.6B Q4_K_M and a Metal GPU"]
+fn metal_seam_tolerance_qwen3() {
+    gate_cached("qwen3-0.6b");
+}
+
+#[test]
+#[ignore = "needs Qwen3.5-0.8B Q4_K_M and a Metal GPU"]
+fn metal_seam_tolerance_qwen35() {
+    gate_cached("qwen35-0.8b");
+}
+
+/// The red path on Metal: the model with one weight tensor scaled, against the unmodified model's
+/// CPU reference, must cross the Float row.
+#[test]
+#[ignore = "requires a Metal GPU"]
+fn metal_seam_tolerance_goes_red_on_a_scaled_weight() {
+    let _guard = forced::watchdog("the red-path case on Metal", forced::GATE_TIMEOUT);
+    let clean = forced::open_case("synthetic-f32").expect("synthetic model");
+    let scaled =
+        forced::open_case_scaled("synthetic-f32", Some((super::RED_TENSOR, super::RED_SCALE)))
+            .expect("synthetic model");
+    let red = forced::evaluate(
+        "synthetic-f32",
+        &clean,
+        &scaled,
+        ForcedOn::Metal,
+        &[("metal", PathClass::Float)],
+    );
+    eprintln!("the scaled model's failures:\n  {}", red.join("\n  "));
+    assert!(
+        red.iter().any(|f| f.contains("KL")),
+        "the scaled model passed the gate on Metal: {red:?}"
+    );
 }
 
 /// Metal with an f16 and with a `q8_0` KV cache against the CPU reference with the same cache, on

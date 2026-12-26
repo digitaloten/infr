@@ -2,10 +2,10 @@
 
 **Status:** unified Mac/Metal plan (2026-12-26; folds in former Plan 50 and
 Metal op-fusion parity). Part 1 (CI parity): approved 2026-12-13; S0 and S1 done
-(`docs/backends/metal.md`), S4 done but for its test; S2 and S3 next. Parts 2
-(op fusions) and 3 (Apple Silicon kernel speed & segmented benchmarks): not
-started (Part 3 bench-runner prep is CI-verifiable; kernel speed slices wait on
-real Apple Silicon hardware).
+(`docs/backends/metal.md`), S2 done but for its CI leg, S4 done but for its
+test; S3 next. Parts 2 (op fusions) and 3 (Apple Silicon kernel speed &
+segmented benchmarks): not started (Part 3 bench-runner prep is CI-verifiable;
+kernel speed slices wait on real Apple Silicon hardware).
 
 Source: a read-only survey of the Metal backend against Vulkan, read from the
 code at 23a7096c, plus CI run 49049926541 (job `test-macos`). Every code claim
@@ -151,49 +151,30 @@ Done (`f96a26e8`): `docs/backends/metal.md`, "Tests".
 ### S2 — the whole-model arm, dense
 
 - **Does:** a Metal arm in the teacher-forced tolerance comparison, scoring
-  against the CPU reference, for dense models only (MoE waits for S9). The run
-  and its measurement are done: `ForcedOn::Metal`, `forced_run_metal` with the
-  dispatched kernels, `measure_metal_tolerance` and a red proof of it on a
-  scaled weight (`crates/infr-llama/tests/support/metal.rs`). They hold Metal to
-  no bound. The gate is left:
-  - `check_cached` (`tolerance/gate/verdict.rs`) hard-codes `ForcedOn::Vulkan`
-    today; it takes `on`. `tests/support/forced.rs` gets Metal's counterpart of
-    `resident_device_for`. The Vulkan-only parts each get a decision:
-    `check_cached`'s `greedy()` calls `SeamModel::greedy_tail_vulkan`, so Metal
-    gets a greedy-tail arm or the greedy rows are skipped as `not_exercised`
-    (the slice names which, and a skip is red on a filtered run);
-    `forced_ctx_vulkan`'s context probe and `checked_device` (host-room and
-    resident-VRAM checks on a Vulkan device) get a Metal counterpart reading the
-    runner's working-set figure (`docs/backends/metal.md`), or a `not_exercised`
-    skip; `settle` only formats a verdict and needs no change. Precision stays
-    `None` until S8.
-  - Which bounds hold on Metal is the maintainer's decision: the table's rows
-    come from other GPUs.
-  - Run lists `metal` (the Float row) and `metal-kv-q8` (the KvQ8 row); no Int8
-    rows. Of S2's models, only Qwen3-0.6B has a KvQ8 row (`TABLE` and
-    `DEEP_TABLE`); Qwen3.5-0.8B has Float and Int8 rows only, and the synthetic
-    models Float only, so `metal-kv-q8` runs on Qwen3-0.6B alone.
-  - Tests in `crates/infr-llama/tests/gpu_tolerance.rs`, each
-    `#[cfg(target_os = "macos")] #[ignore]`:
-    `metal_seam_tolerance_synthetic_f32`, `_synthetic_f16`, `_qwen3` and
-    `_qwen35`, and a red proof,
-    `metal_seam_tolerance_goes_red_on_a_scaled_weight`.
+  against the CPU reference, for dense models only (MoE waits for S9). The run,
+  its measurement and the gate are done (`docs/testing/gpu-tolerance.md`, "On
+  Metal"): `gate::check_cached` takes the backend, the runs `metal` and
+  `metal-kv-q8` are held to the table's Float and KvQ8 rows, and the
+  `metal_seam_tolerance_*` tests cover the models below, with a red proof. Left:
+  - the CI leg;
+  - a greedy-tail arm for Metal, whose chained and replayed decode the greedy
+    check does not hold to the per-token path;
+  - a deep gate, for which only Qwen3-0.6B has a deep KvQ8 row.
 - **Models:** the synthetic f32 and f16 models, then Qwen3-0.6B Q4_K_M and
   Qwen3.5-0.8B Q4_K_M, which the macOS cache already holds and which have
   `forced::MODELS` cases and Float rows in `tolerance/table.rs` (the KvQ8 row is
   Qwen3-0.6B's alone). Not on CI: Qwen3-1.7B (size) and a real MoE.
 - **Blockers named:** the shadow gate's emulated mode is vacuous without a
-  precision report, so S2 forces the table-with-shadow mode or fails on "not
-  exercised", and once plan 23 S9 retires the table Metal has no gate until S8
-  lands (an open question below). Build and memory cost are unmeasured: run with
-  `--test-threads=1` and record the runner's peak RSS in the dispatch workflow's
-  step summary.
+  precision report, so once plan 23 S9 retires the table Metal has no gate until
+  S8 lands (an open question below). Build and memory cost are unmeasured: run
+  with `--test-threads=1` and record the runner's peak RSS in the dispatch
+  workflow's step summary.
 - **Runner caps:** the `attnvec_*` kernels at head widths 64 and 128 are SHORT
   on the runner, so a model with heads that wide takes the fallback for decode
   attention on CI, and `attnsplit32_*` (SHORT too) falls back to the 8-wide
   `attnsplit_*`. The route assertion says which kernel ran; the SHORT kernels
   wait on the SHORT-kernel line under "Blocked on a Mac".
-- **Verified by:** red proof above; the leg then runs on every `main` push in
+- **Verified by:** the red proof; the CI leg then runs on every `main` push in
   `ci.yml`'s macOS job (owner decision).
 
 ### S3 — per-op coverage

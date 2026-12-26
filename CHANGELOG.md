@@ -93,9 +93,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   needs it.
 - **`infr_llama::seam::ForcedOn` has a new variant, `Metal`.** Code that matches
   it without `_` needs the new arm. Off macOS a run on it is an error.
+- **`infr_llama::tolerance::gate::check_cached` takes the backend**, a
+  `ForcedOn`, after the case under test. Pass `ForcedOn::Vulkan` for what it did
+  before.
 
 ### Added
 
+- **The tolerance gate runs on Metal.** The `metal_seam_tolerance_*` tests hold
+  the synthetic models, Qwen3-0.6B and Qwen3.5-0.8B to the table's Float rows,
+  and Qwen3-0.6B's `q8_0` KV cache to its KvQ8 row
+  (`docs/testing/gpu-tolerance.md`, "On Metal").
 - **`measure_metal_tolerance` measures Metal's logits against the CPU
   reference** on a Mac, with an f16 and a `q8_0` KV cache
   (`docs/testing/gpu-tolerance.md`). It holds Metal to no bound.

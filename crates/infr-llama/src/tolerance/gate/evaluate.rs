@@ -511,6 +511,11 @@ impl Evaluator<'_> {
             self.findings.not_exercised.push(line);
         }
         state.int8_off |= without_int8_kernels(self.cmp.on, class, &g);
+        if let Some(why) = metal_ran_other_kernels(self.cmp.on, reference_kv, &g) {
+            self.findings
+                .failures
+                .push(format!("{name} prompt {pi}: {why}"));
+        }
         self.report_precision(at, &g, outcome, state);
         self.judge_routing(at, &g, outcome)?;
         let s = match try_score(
@@ -934,6 +939,24 @@ pub(super) fn tail_without_boundary(name: &str, pi: usize, g: &ForcedLogits) -> 
             .rev()
             .collect::<Vec<_>>()
     ))
+}
+
+/// Why a Metal run `g` did not run what its row is for: it names no kernel at all, or it was asked
+/// for a `q8_0` KV cache and no kernel that reads one ran (each has `q8kv` in its name), because the
+/// model's rows do not fit the format's blocks and both sides kept f16. `None` on another backend.
+pub(super) fn metal_ran_other_kernels(
+    on: ForcedOn,
+    reference_kv: Option<(&str, &str)>,
+    g: &ForcedLogits,
+) -> Option<&'static str> {
+    if on != ForcedOn::Metal {
+        return None;
+    }
+    if g.kernels.is_empty() {
+        return Some("the run names no kernel");
+    }
+    (reference_kv == Some(("q8_0", "q8_0")) && !g.kernels.iter().any(|k| k.contains("q8kv")))
+        .then_some("the run kept an f16 KV cache where a q8_0 one was asked for")
 }
 
 /// Whether run `g` of `class` on `on` scored no int8-activation kernel, so that its Int8 row was

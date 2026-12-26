@@ -275,6 +275,7 @@ the change that closes it; `git log` is the history. Rules: `AGENTS.md`,
 - [Metal's benches have no segmented runner](metal-bench-runner.md)
 - [Metal: command-buffer errors and waits are untested](metal-command-buffer-errors.md)
 - [DiffusionGemma has never run on an Apple GPU](metal-diffusion-gemma-unvalidated.md)
+- [The Metal tolerance gate skips on an 18 GB Mac that has the room](metal-gate-host-memory.md)
 - [Metal's `q8_0` KV cache flips a near tie the CPU does not](metal-kv-q8-near-tie.md)
 - [Q4_1, Q5_0 and Q5_1 KV caches take the f16 prepass on Metal](metal-kv-quant-prepass.md)
 - [Metal's only numbers are from July, with no device page](metal-perf-sweep.md)

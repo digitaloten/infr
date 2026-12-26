@@ -80,6 +80,24 @@ pub fn runs_for(table: &str) -> Option<Vec<(&'static str, PathClass)>> {
     Some(runs)
 }
 
+/// [`runs_for`] on Metal, each run a [`METAL_CONFIGS`] name: the f16 KV cache against the Float
+/// row, and the `q8_0` one against the KvQ8 row of a model that has one. Metal computes every
+/// activation in float, so it has no run for an Int8 row. `None` for a model with no row, and for
+/// a routed-expert one, whose forced routing Metal does not run.
+///
+/// [`METAL_CONFIGS`]: super::METAL_CONFIGS
+pub fn metal_runs_for(table: &str) -> Option<Vec<(&'static str, PathClass)>> {
+    let float = lookup(table, Float)?;
+    if float.route_near_tie.is_some() {
+        return None;
+    }
+    let mut runs = vec![("metal", Float)];
+    if lookup(table, KvQ8).is_some() {
+        runs.push(("metal-kv-q8", KvQ8));
+    }
+    Some(runs)
+}
+
 /// The classes that still run under an opt-in YaRN: float compute on a float KV cache. YaRN's
 /// attention gain amplifies the error of the quantized paths (int8 activations in
 /// [`PathClass::Int8`], the q8 KV cache in [`PathClass::KvQ8`]) past rows calibrated without it,
