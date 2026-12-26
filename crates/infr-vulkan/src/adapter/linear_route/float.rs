@@ -1,5 +1,6 @@
 //! `Op::Linear` on an F16 or F32 weight.
 
+use super::float_cm8::float_cm8_ok;
 use super::nc_gemm::nc_prefill_gemm;
 use super::nc_tier::{NcTier, gemm_route_caps, nc_gemm_choice};
 use super::tiled::with_padded_dst;
@@ -25,6 +26,8 @@ use super::*;
 ///    DiffusionGemma SC soft-embedding, m=256, k=262144, n=2816: 58 ms/step on the BN=64
 ///    `native_gemm_f16` tile at ~6.5 TFLOPS against llama.cpp's 14.1 ms; the F16 decode is exact,
 ///    see native_decode.glsl FMT_F16), else the coopmat `matmul_proj`.
+///  • f16 prefill of any shape on a device whose f16 coopmat tile is 8x8x16, with `gemm.float_cm8`
+///    and `gemm.float_coopmat` on ([`float_cm8_ok`]): the SIMD8 `matmul_float_cm8_at`.
 ///  • any float prefill without coopmat, or with `gemm.float_coopmat` off: the non-coopmat fma
 ///    warptile (`nc_gemm_choice`).
 ///  • everything else: the f32 GEMV (`native_gemv_f32` family) or the f16 fallback GEMV
@@ -112,6 +115,14 @@ pub(in crate::adapter) fn float_linear(
         coopmat,
     );
     let is_gemm = is_f16 && gemm_ok && route_caps.is_none() && be_.caps().f16_coopmat();
+    let cm8_ok = float_cm8_ok(
+        be_.caps(),
+        &be_.cfg().kernels.vulkan,
+        be_.tuning(),
+        route_caps.as_ref(),
+        dt,
+        (m, in_f, out_f),
+    );
     let nc = nc_gemm_choice(
         NcTier::with_caps(be_, &route_caps),
         graph,
@@ -124,7 +135,7 @@ pub(in crate::adapter) fn float_linear(
     );
     // The tiled GEMMs decode a 64-row weight tile that cannot be split into single input rows, so a
     // `>= 2^32`-element weight fails loudly there rather than wrap (issue #77).
-    if (is_gemm || nc.is_some())
+    if (is_gemm || cm8_ok || nc.is_some())
         && crate::recorder::bda_weight_breaches(dt, in_f, out_f, &be_.cfg().kernels.vulkan)
     {
         return Err(be(format!(
@@ -133,6 +144,12 @@ pub(in crate::adapter) fn float_linear(
              the per-row GEMV (issue #77). This is a multi-row lm_head (speculative verify / \
              all-position logits) on a big-vocab model."
         )));
+    }
+    if cm8_ok {
+        return with_padded_dst(be_, graph, rec, dst, y, m, out_f, transient, |out| {
+            rec.matmul_float_cm8_at(dt, xb, w_addr, 0, out, m, in_f, out_f);
+            Ok(())
+        });
     }
     if is_gemm {
         // Same padded-dst dance as every other tiled GEMM (`with_padded_dst`).

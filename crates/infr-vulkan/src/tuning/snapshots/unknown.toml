@@ -1,6 +1,6 @@
 device = "Unknown GPU (Other, driver unreported)"
 match = "vendor=other arch=Other driver=unreported integrated=false device_id=0x0001 cu=0 subgroup=32-32 driver_version=0x0"
-hash = "f751da46"
+hash = "4881df96"
 rows = []
 
 [params]
@@ -181,6 +181,8 @@ rows = []
 "gemm.quant_coopmat" = { value = "true", source = "default" }
 "gemm.coopmat_fresh_acc" = { value = "false", source = "default" }
 "gemm.cm8" = { value = "false", source = "default" }
+"gemm.float_cm8" = { value = "false", source = "default" }
+"gemm.float_cm8_min_grid" = { value = "64", source = "default" }
 "gemm.mmq_lo@q4_k" = { value = "false", source = "default" }
 "gemm.mmq_lo@q6_k" = { value = "false", source = "default" }
 "gemm.mmq_lo@q2_k" = { value = "false", source = "default" }

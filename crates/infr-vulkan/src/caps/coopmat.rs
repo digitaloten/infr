@@ -39,8 +39,8 @@ pub fn select_coopmat_shape(
 /// shapes, `None` unless the tier is `usable` (f16 and coopmat not masked off, not wave64). Either
 /// opt-in allows [`COOPMAT_TILE_8`], each only where the device pins the width its builds run at:
 ///
-/// * `cm8_sg8`, a parameter whose builds pin 8, where the device `pins_8`: DG2's 8x8x16 XMX
-///   (`dpas.8x8`) is SIMD8-native;
+/// * `cm8_sg8`, a parameter whose builds pin 8 (`gemm.float_cm8`), where the device `pins_8`: DG2's
+///   8x8x16 XMX (`dpas.8x8`) is SIMD8-native;
 /// * `gemm_cm8` (`gemm.cm8`, the quantized `native_gemm_warp` `_cm8` builds) where it `pins_16`:
 ///   those run 128 threads as 8 warps of 16 lanes and reuse the kernel's 8-warp index math.
 ///
@@ -60,6 +60,13 @@ pub fn select_f16_coopmat_shape(
 ) -> Option<(u32, u32, u32)> {
     let allow_8x8 = (cm8_sg8 && pins_8) || (gemm_cm8 && pins_16);
     select_coopmat_shape(trusted_f16_shapes, allow_8x8).filter(|_| usable)
+}
+
+/// Whether the bf16 tile may be [`COOPMAT_TILE_8`] under the settled tuning `tuned`:
+/// `gemm.float_cm8` alone, whose bf16 GEMM is the only kernel at that shape. `gemm.cm8` has no bf16
+/// build, so it must not turn the bf16 cooperative-matrix feature on.
+pub fn bf16_coopmat_8x8_allowed(tuned: &crate::tuning::Tuning) -> bool {
+    tuned.gemm_float_cm8
 }
 
 /// Extension-added `VkComponentTypeKHR` raw values (ash 0.38 predates these variants, so match by
@@ -170,8 +177,10 @@ pub enum CoopmatTrust {
     /// two cases below.
     Enumerated,
     /// The 16x16x16 tier is refused; only [`COOPMAT_TILE_8`] may be selected, and that shape
-    /// already requires the default-off `gemm.cm8` tuning parameter whose own documentation carries
-    /// this hardware's regression warning. Intel pre-Xe2 discrete (Arc A770 and friends).
+    /// already requires one of the default-off tuning parameters `gemm.float_cm8` (F16 and BF16
+    /// weights, at the SIMD8 this hardware's XMX is native to) and `gemm.cm8` (quantized weights,
+    /// at a pinned 16), whose own documentation carries this hardware's regression warning. Intel
+    /// pre-Xe2 discrete (Arc A770 and friends).
     Tile8Only(&'static str),
     /// Refuse cooperative matrix outright: this driver reports the unit on hardware that does not
     /// have it.
@@ -218,7 +227,8 @@ pub fn coopmat_trust(p: &DeviceProbe, arch: DeviceArch) -> CoopmatTrust {
                     "Intel pre-Xe2: cooperative matrix is a documented performance regression on \
                      this generation (llama.cpp allows it only on Xe2+, or an integrated Xe1 on \
                      the Windows proprietary driver), so only the 8x8x16 tile stays reachable and \
-                     only under gemm.cm8=true",
+                     only under gemm.float_cm8=true (F16 and BF16 weights) or gemm.cm8=true \
+                     (quantized weights)",
                 )
             }
         }

@@ -11,6 +11,8 @@ use infr_core::tensor::TensorDesc;
 mod act_arena;
 #[path = "adapter_tests/attn_choice.rs"]
 mod attn_choice;
+#[path = "adapter_tests/float_cm8.rs"]
+mod float_cm8;
 #[path = "adapter_tests/fusion.rs"]
 mod fusion;
 #[path = "adapter_tests/gemm_choice.rs"]

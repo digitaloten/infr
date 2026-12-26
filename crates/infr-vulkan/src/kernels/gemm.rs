@@ -761,8 +761,9 @@ pub fn native_gemm_warp_n128_kernel_name(dtype: infr_core::DType) -> Option<&'st
 
 /// 8x8x16-fragment `_cm8` warptile variants (Intel Arc/ANV XMX; `-DCM_M=8 -DCM_N=8` on the
 /// NARROW_N+BM32 tile, 128 threads / pinned subgroup 16) — dispatched ONLY when the device's
-/// selected f16 coopmat shape is 8x8x16 (`caps.f16_coopmat_8x8()`, which itself requires the
-/// `gemm.cm8` tuning parameter; see `caps::select_f16_coopmat_shape`). Name+SPIR-V so
+/// selected f16 coopmat shape is 8x8x16 (`caps.f16_coopmat_8x8()`) and the `gemm.cm8` tuning
+/// parameter is on: `gemm.float_cm8` selects the same tile for the float GEMMs alone
+/// ([`native_gemm_float_cm8_spv`]; see `caps::select_f16_coopmat_shape`). Name+SPIR-V so
 /// `kernel_sg` caches distinct pipelines. Hot k-quants + Q8_0 only; `None` routes the shape to the
 /// nc_mmq/nc_fma non-coopmat tier (the Arc default).
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
@@ -815,6 +816,38 @@ pub fn native_gemm_warp_cm8_res_build_spv(
         Q8_0 => v!("native_gemm_warp_q8_0_cm8_res"),
         _ => return None,
     })
+}
+
+/// The 8x8x16 float prefill GEMMs (Intel DG2/Alchemist XMX): the `-DCM8` builds of
+/// `native_gemm_warp_f16.comp`, one fixed 64x64 tile at a pinned subgroup of 8 that takes any `m`,
+/// `n` and `k` and reads the weight by address. Dispatched under the `gemm.float_cm8` tuning
+/// parameter only, on a device whose f16 (`caps.f16_coopmat_8x8()`) or bf16
+/// (`caps.bf16_coopmat_8x8()`) tile is 8x8x16. `None` for every other weight format. `wide_reads`
+/// takes the `-DWIDE_READS` build, which needs `k % 8 == 0` and an even weight offset.
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub fn native_gemm_float_cm8_spv(
+    dtype: infr_core::DType,
+    wide_reads: bool,
+) -> Option<(&'static str, &'static [u32])> {
+    macro_rules! v {
+        ($name:literal) => {{
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            (
+                $name,
+                S.get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice(),
+            )
+        }};
+    }
+    match (dtype, wide_reads) {
+        (infr_core::DType::F16, false) => Some(v!("native_gemm_warp_f16_cm8")),
+        (infr_core::DType::F16, true) => Some(v!("native_gemm_warp_f16_cm8_wr")),
+        (infr_core::DType::Bf16, false) => Some(v!("native_gemm_warp_bf16_cm8")),
+        (infr_core::DType::Bf16, true) => Some(v!("native_gemm_warp_bf16_cm8_wr")),
+        _ => None,
+    }
 }
 
 /// A_GLOBAL warptile variants: A pre-converted to f16 by the caller and coopMatLoad'd straight

@@ -101,8 +101,7 @@ fn with_twins(builds: &[(&'static str, shaders::Entry)]) -> Vec<(&'static str, B
             // (`-DFRESH_ACC`, suffix `_fa`, picked by `gemm.coopmat_fresh_acc` through
             // `native_gemm_fresh_acc_name` / the f16 projection `_fa` getters): each BK k-tile
             // accumulates from zero and is added into the running accumulators in f32. The default
-            // builds stay byte-identical. `_cm8` and `_bf16cm` (resident-only, opt-in tiles) get
-            // none.
+            // builds stay byte-identical. `_cm8` and `_bf16cm` (opt-in tiles) get none.
             const FRESH_ACC_FORMATS: &[&str] = &[
                 "-DFMT_F16",
                 "-DFMT_BF16",
@@ -113,7 +112,8 @@ fn with_twins(builds: &[(&'static str, shaders::Entry)]) -> Vec<(&'static str, B
                 "-DFMT_Q6K",
             ];
             let fresh_acc = match src_stem {
-                "native_gemm_f16" | "native_gemm_warp_f16" => true,
+                "native_gemm_f16" => true,
+                "native_gemm_warp_f16" => !f.iter().any(|d| d == "-DCM8"),
                 "native_gemm_warp" => {
                     f.iter().any(|d| FRESH_ACC_FORMATS.contains(&d.as_str()))
                         && !f.iter().any(|d| d == "-DBF16CM" || d == "-DCM_M=8")

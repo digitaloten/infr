@@ -447,6 +447,8 @@ pub static TABLE: &[Row] = &[
         stems: &[
             Stem::Exact("native_gemm_warp_f16"),
             Stem::Exact("native_gemm_warp_f16_fa"),
+            Stem::Exact("native_gemm_warp_f16_cm8"),
+            Stem::Exact("native_gemm_warp_f16_cm8_wr"),
         ],
         unit: Some(ComputeUnit::Coopmat),
         allowed: F16_EXACT,
@@ -512,7 +514,11 @@ pub static TABLE: &[Row] = &[
         reason: Some("no per-kernel case yet (docs/backlog/per-kernel-gemv-gemm-cases.md)"),
     },
     Row {
-        stems: &[Stem::Prefix("native_gemm_warp_bf16cm")],
+        stems: &[
+            Stem::Prefix("native_gemm_warp_bf16cm"),
+            Stem::Exact("native_gemm_warp_bf16_cm8"),
+            Stem::Exact("native_gemm_warp_bf16_cm8_wr"),
+        ],
         unit: Some(ComputeUnit::Coopmat),
         allowed: BF16_OPERAND,
         narrow: &[],

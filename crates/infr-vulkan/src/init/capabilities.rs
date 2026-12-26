@@ -90,13 +90,14 @@ pub(super) fn probe_support(
     // to ONE chosen (M,N,K) tile by `select_coopmat_shape`'s preference order: 16x16x16 first
     // (the shape every production coopmat shader is built for — every `coopmat<...,16,16,...>`
     // declaration across native_gemm*/attn_*/deltanet_prep), then
-    // 8x8x16 (Intel Arc/ANV XMX — ONLY under the `gemm.cm8` tuning parameter, and only the
-    // `native_gemm_warp` `_cm8` builds exist at that shape; the pick itself waits for the
-    // tuning set, below). Component types alone are NOT sufficient — an Intel A770 (Mesa
-    // ANV) advertises f16×f16→f32 only at M=8,N=8,K=16; creating our 16x16x16 pipeline on
-    // such a device silently fails vkCreateComputePipelines (the segfault bug — the result
-    // wasn't checked, see `create_compute_pipeline` below). Requiring the shape match here
-    // makes an unsupported device fall back to the non-coopmat ladder instead of crashing.
+    // 8x8x16 (Intel Arc/ANV XMX — ONLY under the `gemm.cm8` or `gemm.float_cm8` tuning parameter,
+    // and only the `_cm8` builds of `native_gemm_warp` and `native_gemm_warp_f16` exist at that
+    // shape; the pick itself waits for the tuning set, below). Component types alone are NOT
+    // sufficient — an Intel A770 (Mesa ANV) advertises f16×f16→f32 only at M=8,N=8,K=16; creating
+    // our 16x16x16 pipeline on such a device silently fails vkCreateComputePipelines (the segfault
+    // bug — the result wasn't checked, see `create_compute_pipeline` below). Requiring the shape
+    // match here makes an unsupported device fall back to the non-coopmat ladder instead of
+    // crashing.
     // Derived from the enumeration, not assumed from the ext bit. `has_coop_matrix` (any
     // usable f16 shape) keeps its downstream role (ext-enable, feature chain).
     let (device_probe, device_arch, driver_label, coopmat_trust) = judge_driver(
@@ -214,7 +215,8 @@ pub(super) fn probe_support(
         matrix_units: f16_shape(false, false) == Some(infr_core::COOPMAT_TILE_16),
         dot_accelerated: device_probe.dot4x8_signed_accelerated,
     };
-    let (tuned, tuning_report, coopmat_f16) = resolve_tuning(&facts, cfg, f16_shape, pins_16)?;
+    let (tuned, tuning_report, coopmat_f16) =
+        resolve_tuning(&facts, cfg, f16_shape, pins_8, pins_16)?;
     let CoopmatSubTiers {
         has_coop_matrix,
         coopmat_f8,
@@ -222,7 +224,14 @@ pub(super) fn probe_support(
         has_f4_coopmat,
         coopmat_bf16,
         coopmat_i8,
-    } = select_coopmat_sub_tiers(&coopmat_configs, trusted, present, &post_ash, coopmat_f16);
+    } = select_coopmat_sub_tiers(
+        &coopmat_configs,
+        trusted,
+        present,
+        &post_ash,
+        coopmat_f16,
+        crate::caps::bf16_coopmat_8x8_allowed(&tuned),
+    );
     // Scalar/dot post-ash capabilities (independent of coopmat, so masking coopmat off still
     // keeps scalar/dot bf16 and f8 enabled when supported by the device).
     let has_bf16 = has_bf16_ext && post_ash.bf16_type;
@@ -415,22 +424,21 @@ type ResolvedTuning = (
     Option<(u32, u32, u32)>,
 );
 
-/// Resolve the tuning for `facts`, then the f16 tile under its `gemm.cm8`, noting where that asks
-/// for what the device cannot give.
+/// Resolve the tuning for `facts`, then the f16 tile under its `gemm.cm8` and `gemm.float_cm8`,
+/// noting where either asks for what the device cannot give.
 fn resolve_tuning(
     facts: &tuning::DeviceFacts,
     cfg: &Config,
     f16_shape: impl Fn(bool, bool) -> Option<(u32, u32, u32)>,
+    pins_8: bool,
     pins_16: bool,
 ) -> Result<ResolvedTuning> {
     let tuning::resolve::Resolved {
         tuning: mut tuned,
         report: mut tuning_report,
     } = tuning::resolve::resolve(facts, cfg).map_err(be)?;
-    // No parameter with builds that pin 8 yet.
-    let cm8_sg8 = false;
-    let coopmat_f16 = f16_shape(tuned.gemm_cm8, cm8_sg8);
-    // `gemm.cm8` is a tester's A/B switch, so say whether it engaged: on a 16x16x16 device,
+    let coopmat_f16 = f16_shape(tuned.gemm_cm8, tuned.gemm_float_cm8);
+    // Each is a tester's A/B switch, so say whether it engaged: on a 16x16x16 device,
     // or one with no usable 8x8x16 f16 tile, it changes nothing and the kernel set is the
     // default one.
     match crate::caps::settle_cm8(&mut tuned.gemm_cm8, coopmat_f16, 16, pins_16) {
@@ -442,6 +450,18 @@ fn resolve_tuning(
         Err(why) => {
             tracing::warn!("[infr] gemm.cm8 has no effect: {why} — kernel set unchanged");
             tuning_report.note("gemm.cm8", why);
+        }
+    }
+    match crate::caps::settle_cm8(&mut tuned.gemm_float_cm8, coopmat_f16, 8, pins_8) {
+        Ok(false) => {}
+        Ok(true) => tracing::info!(
+            "[infr] gemm.float_cm8: 8x8x16 f16 coopmat selected — native_gemm_warp_f16_cm8 \
+             prefill tier live, and native_gemm_warp_bf16_cm8 where the device has a bf16 tile \
+             (other coopmat families stay on their non-coopmat fallbacks)"
+        ),
+        Err(why) => {
+            tracing::warn!("[infr] gemm.float_cm8 has no effect: {why} — kernel set unchanged");
+            tuning_report.note("gemm.float_cm8", why);
         }
     }
     Ok((tuned, tuning_report, coopmat_f16))

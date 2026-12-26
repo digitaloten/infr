@@ -119,6 +119,16 @@ fn collect_float_linear(
         env.tuning.gemm_quant_coopmat,
         coopmat,
     );
+    if float_cm8_ok(
+        env.caps,
+        env.vk,
+        env.tuning,
+        route_caps.as_ref(),
+        dt,
+        (m, in_f, out_f),
+    ) {
+        return; // `matmul_float_cm8_at` pools nothing
+    }
     let is_gemm = is_f16 && gemm_ok && route_caps.is_none() && env.caps.f16_coopmat();
     if is_gemm && !crate::recorder::bda_weight_breaches(dt, in_f, out_f, env.vk) {
         let splits = split_k_plan_for(env.tuning, env.caps.compute_units, m, in_f, out_f);
@@ -257,6 +267,14 @@ fn collect_quant_linear(
 
     let gemm_ok = m > 1 && out_f.is_multiple_of(64) && in_f.is_multiple_of(32);
     let cm8_ok = gemm_ok && resident_buf && quant_cm8_ok(env.caps, env.tuning, dt, in_f, out_f);
+    let bf16_cm8_ok = float_cm8_ok(
+        env.caps,
+        env.vk,
+        env.tuning,
+        route_caps.as_ref(),
+        dt,
+        (m, in_f, out_f),
+    );
     let is_gemm = cm8_ok
         || (gemm_ok
             && route_caps.is_none()
@@ -268,7 +286,10 @@ fn collect_quant_linear(
         return;
     }
 
-    // 4. Coopmat tiled GEMM (`coopmat_gemm`).
+    // 4. Coopmat tiled GEMM (`coopmat_gemm`); its bf16 8x8x16 arm pools nothing.
+    if bf16_cm8_ok {
+        return;
+    }
     if is_gemm {
         collect_coopmat_gemm(
             b,

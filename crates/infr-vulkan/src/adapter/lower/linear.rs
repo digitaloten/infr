@@ -576,7 +576,16 @@ fn fused_prefill_gemm(
             true,
         );
         let gemm_ok = out_f.is_multiple_of(64) && in_f.is_multiple_of(32);
-        if gemm_ok && route_caps.is_none() && be_.caps().f16_coopmat() {
+        if (gemm_ok && route_caps.is_none() && be_.caps().f16_coopmat())
+            || float_cm8_ok(
+                be_.caps(),
+                &be_.cfg().kernels.vulkan,
+                be_.tuning(),
+                route_caps.as_ref(),
+                dt,
+                (m, in_f, out_f),
+            )
+        {
             return Ok(false);
         }
         let nc_tier = NcTier::with_caps(be_, &route_caps);
@@ -617,6 +626,17 @@ fn fused_prefill_gemm(
         gemm_ok && route_caps.is_none() && be_.caps().f16_coopmat() && native_dense_supported(dt);
     let cm8_ok =
         gemm_ok && wbuf.is_some() && quant_cm8_ok(be_.caps(), be_.tuning(), dt, in_f, out_f);
+    // The 8x8x16 bf16 tile has no residual build: the pair stays unfused.
+    if float_cm8_ok(
+        be_.caps(),
+        &be_.cfg().kernels.vulkan,
+        be_.tuning(),
+        route_caps.as_ref(),
+        dt,
+        (m, in_f, out_f),
+    ) {
+        return Ok(false);
+    }
     if coopmat_gemm || cm8_ok {
         let call = LinearCall {
             be_,

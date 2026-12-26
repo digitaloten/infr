@@ -1550,14 +1550,52 @@ K-quant Linears take the multi-row GEMV bands first (`mrow_arm`, ahead of
 decode throughput was not measured.
 
 `gemm.cm8` (default `false`) selects the 8x8x16 f16 cooperative-matrix tile, and
-with it the `native_gemm_warp` `_cm8` prefill GEMM, on a device whose only
-trusted f16 tile it is and that can pin a subgroup of 16 (Intel Arc / ANV XMX).
-The device probe reads it when it picks the f16 tile, after the tuning set is
+with it the `native_gemm_warp` `_cm8` prefill GEMM for Q4_K, Q6_K and Q8_0
+weights, on a device whose only trusted f16 tile it is and that can pin a
+subgroup of 16 (Intel Arc / ANV XMX). The 16 is what those builds' 8-warp index
+math needs; the matrix unit itself (`dpas.8x8` on DG2) is SIMD8-native. The
+device probe reads it when it picks the f16 tile, after the tuning set is
 resolved; where the device has the 16x16x16 tile, or no usable 8x8x16 one, it
 changes nothing, and both its line in `infr tune show` and the startup log say
 why. Every other cooperative-matrix kernel is built only at 16x16x16 and stays
 on its non-coopmat fallback on an 8x8x16 device. Cooperative matrix on Intel
 pre-Xe2 is a documented regression in llama.cpp, so it stays off everywhere.
+
+`gemm.float_cm8` (default `false`) selects the same 8x8x16 tile for F16 and BF16
+weights alone: `native_gemm_warp_f16_cm8` and `native_gemm_warp_bf16_cm8`, the
+`-DCM8` builds of `native_gemm_warp_f16.comp`, on a device whose only trusted
+f16 tile it is and that can pin a subgroup of 8, the width DG2's XMX runs at.
+The BF16 one also needs an 8x8x16 bf16 tile and `VK_KHR_shader_bfloat16`;
+without them a BF16 weight stays on the fma GEMM. One fixed 64x64 tile (16
+subgroups, each owning a 16x16 output) takes any row count above one and any
+input and output width, reads the weight by address, so a streamed weight takes
+it too, and writes nothing outside the output. The small multi-row GEMVs still
+come first (up to 16 rows). An EXL3 prefill Linear dequantized to F16 takes it
+too where `exl3.prefill_coopmat` is on. `gemm.float_coopmat` off sends the
+Linears back to the fma GEMM. A weight past the u32 addressing cap
+(`kernels.vulkan.bda_chunk_elems` and `bda_chunk_bytes`) keeps the route it has
+with the parameter off. It is independent of `gemm.cm8`: each routes only
+its own weights, and each is turned off, with the reason in `infr tune show` and
+the startup log, where the device has the 16x16x16 tile, no usable 8x8x16 one,
+or cannot pin that parameter's subgroup. No table row sets it.
+
+The kernel's staging reads decide its speed. Where `k` is a multiple of 8 and
+the weight offset even, the `_wr` builds (`-DWIDE_READS`) read four activations
+and eight weights at a time; the other shapes keep the build that reads one
+element a lane and waits for it, 24 times for every 32 of `k`, which was slower
+than the fma GEMM (`pp512` 5,880 against 7,250 t/s with every Linear on it).
+With the `_wr` builds and no floor, on an Arc A750 (Mesa ANV 26.3.3,
+2026-12-26), ERNIE-4.5-0.3B F16 goes from 7,227 to 10,764 t/s at `pp512`, 6,636
+to 9,510 at `pp2048`, 1,260 to 1,303 at `pp512@d16384` and 573 to 609 at
+`pp512@d32768`. The command was
+`infr bench unsloth/ERNIE-4.5-0.3B-PT-GGUF:F16 --dev Vulkan0 -p <P> -n 0 -d <depth> -r <reps>`
+with `INFR_TUNE=gemm.float_cm8=false` and `=true` (arms A and B): five
+repetitions a run in the order A B B A without depth, one run of three an arm at
+depth. `gemm.float_cm8_min_grid` (`0..=65536`, default `64`) is
+the fewest 64x64 tiles for which a Linear takes the kernel. In the profiles of
+those runs a grid of 32 tiles lost (110 against 77 us a Linear, `m` 512,
+1024x256), one of 64 tied (120 against 125), and every grid from 128 to 1,536
+won, by 1.41 to 2.09 times.
 
 Recorded 2026-08-11, when the cooperative-matrix driver rules landed
 (`95fa3cea`):
@@ -1570,7 +1608,7 @@ FILTER over the enumerated coopmat shape list. Both rules are transcriptions of
 llama.cpp's `ggml_vk_khr_cooperative_matrix_support` / `get_device_architecture`
 (read at pin 030ebb5): AMD proprietary + AMDVLK are believed only on RDNA3+, and
 Intel pre-Xe2 loses the 16x16x16 tier while keeping the 8x8x16 tile that already
-sits behind `gemm.cm8=true`.
+sits behind `gemm.cm8=true` and `gemm.float_cm8=true`.
 
 **Considered and declined:** generalizing the known-answer validation (option 3
 of the former B-HWDET-DRIVERID backlog entry, `docs/backlog.md` at `27c911a0`)

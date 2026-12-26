@@ -97,6 +97,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   dead `Copy` of the raw K projection), and collapses Llama4's
   `Rope → QkNorm → WriteKv` chain into one kernel; fused writes stay
   bit-identical to the unfused paths.
+- **Opt-in F16/BF16 matrix prefill GEMMs for Intel Arc Alchemist
+  (`gemm.float_cm8`, default `false`)**: `native_gemm_warp_f16_cm8` and
+  `native_gemm_warp_bf16_cm8` run float-weight prefill on the 8x8x16
+  cooperative-matrix tile at a subgroup of 8, for any row count above one and
+  any width, on grids of at least `gemm.float_cm8_min_grid` tiles (default
+  `64`). Quantized weights never follow it. Added
+  `infr_core::Capabilities::bf16_coopmat_8x8`.
 - **Vulkan EXL3 multi-row GEMV (`exl3_mmv_mrow_w{1,2,4}` for `m = 2..=8`)**:
   added `-DMROW` to `exl3_mmv.comp` so small multi-row EXL3 projections
   (`2..=8` rows) decode each trellis tile once per `(kt, strip)` and multiply

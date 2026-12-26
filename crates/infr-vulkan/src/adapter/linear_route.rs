@@ -7,6 +7,7 @@ use super::*;
 mod coopmat_gemm;
 mod f32_prefill;
 mod float;
+mod float_cm8;
 mod kq_fma;
 mod mrow;
 mod nc_gemm;
@@ -77,6 +78,7 @@ impl<'a, 'r, W> LinearCall<'a, 'r, W> {
 pub(super) use coopmat_gemm::{coopmat_gemm_fused, quant_cm8_ok};
 pub(super) use f32_prefill::mrow_tier_of;
 pub(super) use float::{f16_fused_add_native_ok, f16_native_gemv_choice, float_linear};
+pub(super) use float_cm8::float_cm8_ok;
 pub(super) use mrow::{MrowArm, mrow_arm, untiled_int8_chunk};
 pub(super) use nc_gemm::{dp4a_kq_ok, mmq_wide_ok, nc_prefill_gemm};
 pub(super) use nc_tier::{NcGemm, NcTier, gemm_route_caps, nc_gemm_choice};

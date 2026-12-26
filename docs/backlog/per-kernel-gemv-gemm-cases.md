@@ -23,9 +23,10 @@
   `native_gemm_ab_f16` and `native_gemm_warp_ab_f16`, which no recorder dispatch
   declares ([`precision-tags-undeclared`](precision-tags-undeclared.md)).
 - GEMM builds no case reaches: the F16-operand coopmat pair
-  (`native_gemm_warp_f16`, `native_gemm_warp_f16_fa`), the dense quantized and
-  bf16 builds of `native_gemm_*`, `native_gemm_warp_bf16cm`, the warp quantized
-  and bf16 builds. `precision_table/table.rs` lists the stems.
+  (`native_gemm_warp_f16`, `native_gemm_warp_f16_fa`), the 8x8x16 float tiles
+  (`native_gemm_warp_f16_cm8`, `native_gemm_warp_bf16_cm8` and their `_wr` twins), the dense quantized
+  and bf16 builds of `native_gemm_*`, `native_gemm_warp_bf16cm`, the warp
+  quantized and bf16 builds. `precision_table/table.rs` lists the stems.
 - A case checks that exactly one dispatch carrying math has the expected stem,
   but not that the output buffer it reads came from that dispatch; a
   `prec: None` dispatch (a split-K reduce) is not tied to the output.
