@@ -49,7 +49,8 @@ A conversion that loses precision is never done silently at load.
 `Gguf::open` takes the directory, single-file or sharded
 (`model.safetensors.index.json`). Each safetensors file is mapped as one shard,
 so the graph builders, the pager's disk tier and the weight watch read it
-unchanged, and `tensor_bytes` stays a mapped slice.
+unchanged, and `tensor_bytes` stays a mapped slice. Pickle weights
+(`pytorch_model.bin` and the like) are refused.
 
 - **Metadata and names:** `infr-gguf`'s `hf/` maps `config.json` onto the GGUF
   keys and HF tensor names onto GGUF names, per arch, following llama.cpp's
@@ -199,9 +200,11 @@ about 1.4 GiB of the model above and do not fit a 2 GiB card with a context.
   refuses a graph that reads a trellis outside its rotations, and a weight that
   is not a dense transformer projection is refused at load.
 - **Execution** (`adapter/exl3_linear.rs`). One row takes `exl3_mmv`, a trellis
-  GEMV (folding the rotations in when `exl3_mmv.fuse_had` is enabled). More rows
-  `exl3_dequant` into a scratch of exact fp16 `W_hat` (provisioned by `compile`,
-  freed with the backend) and then the f16 GEMM.
+  GEMV (folding the rotations in when `exl3_mmv.fuse_had` is enabled). Two to
+  `EXL3_MROW_MAX` rows take the multi-row trellis GEMV (`exl3_mmv_mrow`). Larger
+  batches `exl3_dequant` into a scratch of exact fp16 `W_hat` (provisioned by
+  `compile`, freed with the backend) and then run the f16 GEMM. The trellis is
+  read by device address, so `maxStorageBufferRange` does not limit it.
 - **The prefill GEMM is the fma one.** A cooperative-matrix GEMM rounds the
   activations to f16, which fails the row at prefill position 0 on the RX 7900
   XTX (the first token's massive activation, spread by the `suh` rotation: KL

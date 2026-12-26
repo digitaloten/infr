@@ -41,6 +41,7 @@ the change that closes it; `git log` is the history. Rules: `AGENTS.md`,
 
 ## Work queue
 
+- [Parked branch: `wrap/plan52-s1-mistral4` (`mistral4` support)](parked-plan52-s1-mistral4.md)
 - [Priority order and per-machine queues](work-queue.md)
 - [Bonsai-2 Q2_0's `gpu-ub32` decode is past its old row on the MX550 and the RX 7900 XTX under RADV](mx550-bonsai2-decode-bound.md)
 - [Optimize the Vulkan and Metal kernels for every Bonsai format](bonsai-gpu-speed.md)
@@ -51,9 +52,6 @@ the change that closes it; `git log` is the history. Rules: `AGENTS.md`,
 - [Keeping more activation memory may speed up prefill under WDDM](activation-retain-wddm.md)
 - [Fuse the int8 activation quantize into its producer](int8-quantize-fusion.md)
 - [Read the WDDM video-memory budget from DXGI](wddm-video-memory-budget.md)
-- [Final end-of-wave perf sweep](final-perf-sweep.md)
-- [Update the kryptic.sh infr project page](kryptic-sh-infr-page.md)
-- [Shorten and modernize `README.md` layout](readme-modern-layout.md)
 
 ## Tolerance and accuracy
 
@@ -69,11 +67,11 @@ the change that closes it; `git log` is the history. Rules: `AGENTS.md`,
 - [What the emulated attention reference leaves](emulation-attention-gaps.md)
 - [Reproduce the GPU's reduction orders in the emulated reference](emulation-reduction-orders.md)
 - [ERNIE-21B's shipped decode differs from its forced-float run on the XTX](ernie-moe-float-bits.md)
+- [RDNA3's float flash prefill at 32k: the `fresh_acc` + fold spread is not run](flash-fold-fresh-acc-spread.md)
 - [gemma-3's int8 rows on the non-coopmat dp4a tier: what the two-code fix leaves](gemma3-dp4a-int8-left.md)
 - [Three ops the GPU computes by another formula than the CPU reference](gpu-cpu-formula-splits.md)
 - [The order floor cannot cover the int8 GEMV's own valid lane layouts](int8-floor-lane-layouts.md)
 - [No int8 order is declared under AMD's Windows driver](int8-reading-amdwin.md)
-- [Known-defect scopes are wider than the tuning rows they describe](known-defect-device-id-scope.md)
 - [A numeric known defect excuses every prompt of its config](known-defect-prompt-scope.md)
 - [llama.cpp rotates every quantized KV cache; infr rotates none on main](kv-hadamard-rotation.md)
 - [Should a quantized KV cache take the per-row `kl_max` floor?](kv8-order-floor.md)
@@ -100,6 +98,7 @@ the change that closes it; `git log` is the history. Rules: `AGENTS.md`,
 - [The reference cache overflows its cap, and a bound edit empties it](reference-cache-cap.md)
 - [What the CPU-reference cache does not cover yet](reference-cache-uncovered.md)
 - [What the CPU reference still reads from infr-vulkan](reference-cache-vulkan-residue.md)
+- [The wide Q8 rmsnorm fusion changes `y` bits below `rmsnorm.wide_min_dim`](rmsnorm-q8-wide-sum-order.md)
 - [The shader scan cannot tell an f32 kernel from data movement](shader-scan-fma-blind.md)
 - [Shadow-gate findings: the entries and runs still owed](shadow-gate-findings.md)
 - [Make UNEXPECTED shadow verdicts binding in `forced::settle`](shadow-gate-switch-over.md)
@@ -137,7 +136,7 @@ the change that closes it; `git log` is the history. Rules: `AGENTS.md`,
 - [The batched-MoE expert GEMM grid is refused past the x limit, not split](expert-gemm-grid-limit.md)
 - [Two attention-at-depth kernels never built](flash-prefill-kv-staging.md)
 - [What the score-scale input to the flash kernels left](flash-score-scale-left.md)
-- [The float prefill tile's five new formats are written, not finished](float-prefill-tile-formats.md)
+- [The float prefill tile's five new formats: one gate miss and the order A/B](float-prefill-tile-formats.md)
 - [Shapes that need a new kernel build before they can be tuned](kernel-shapes-needing-builds.md)
 - [`gemm.kq_fma` stays off until it passes the float rows and the prefill is f32 throughout](kq-fma-gemm-default.md)
 - [What `gemm.kq_fma` costs a 12-token prefill is half recorded](kq-fma-short-prefill-cost.md)
@@ -165,6 +164,7 @@ the change that closes it; `git log` is the history. Rules: `AGENTS.md`,
 - [Review findings on the PR 105 to 107 follow-ups, not yet fixed](pr-followup-review-findings.md)
 - [What the packed Q4_K header load left](q4k-packed-metadata-left.md)
 - [Qwen35 resume and the ring guard: what is left](qwen35-resume-ring-guard.md)
+- [Qwen3.6-35B prefill trails llama.cpp on the RX 7900 XTX](qwen36-deep-prefill-xtx.md)
 - [Two buffers of a `Recorder` call can be swapped unnoticed](recorder-arg-structs.md)
 - [Open design: tie the buffers a recording names to its submission](recorder-buffer-borrows.md)
 - [A paged MoE model could run its one replay plan statically](replay-only-static.md)
@@ -328,6 +328,7 @@ the change that closes it; `git log` is the history. Rules: `AGENTS.md`,
 - [What the explicit `--ctx N` fit ladder still does not cover](explicit-ctx-ladder-gaps.md)
 - [The first weight opens a whole BDA block](first-weight-bda-block.md)
 - [What float dense streaming left](float-dense-streaming-left.md)
+- [Head-128 models without a window can hold more split-K scratch than the reserve charges](head128-no-window-reserve-gaps.md)
 - [Model downloads: what is unmeasured and untested](hub-download-left.md)
 - [`infr tune check`: untested on Windows, and plan 10 section 3.5 naming](hub-file-name-without-fetch.md)
 - [Never run: the cache tripwire on NFS, cgroup headroom in a container](kernel-cache-and-cgroup-unverified.md)
@@ -371,6 +372,7 @@ the change that closes it; `git log` is the history. Rules: `AGENTS.md`,
 
 ## Build, CI and tests
 
+- [The arena-estimate test mirrors the attention router instead of calling it](arena-estimate-router-mirror.md)
 - [Assertions weaker than the tests' names](assertions-weaker-than-names.md)
 - [Write a hub doc for the Vulkan and CPU backends](backend-doc-hubs.md)
 - [The Actions cache is over its limit](ci-cache-over-limit.md)
