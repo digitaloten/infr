@@ -2847,6 +2847,19 @@ and `"1@0;2@1"` on integrated Intel Xe1 under Mesa ANV
 (`nvidia-mx550-decode-gqa-ladder`), taking `1` while the layer fits cache and
 `2` past it, without `auto`'s `4@4` step, which loses on those two devices.
 
+`attn_split.combine_fast` (`false` or `true`, default `false`) gives the
+replayed split-K decode another second pass, `attn_combine_live_fast` and
+`attn_combine_live_fast_q8` (the `-DCOMBINE_FAST` builds of
+`attn_combine.comp`). The workgroup is one 32-lane subgroup, so a `subgroupMax`
+takes the place of two shared arrays and a barrier (a third of the shared memory
+is left), a head whose size is a multiple of 32 gets a workgroup for every 32
+dims, and the partials are laid out by the most chunks a token can count
+(`attn_chunk::replay_stride`) instead of by the recorded capacity. The output is
+bit-identical on the Arc A750 under ANV (Mesa 26.3.3); another driver may fuse a
+multiply-add in one build and not in the other, so the test
+(`attn_combine_live_builds_match_their_emulation`) holds both to a computed
+bound instead. Static decode and prefill keep their combine. No row turns it on.
+
 `attn_split.rows_x` (`false` or `true`, default `false`) switches static small-m
 (`rows > 1`) split-K attention pass 1 (`attn_partial.comp`) to the row-major
 `-DROWS_X` grid `(rows * group, n_chunks, nkv)` (where `group = nh / nkv`),

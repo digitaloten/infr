@@ -1,10 +1,12 @@
 attention
 attn_combine
 attn_combine_live
+attn_combine_live_fast
 attn_flash_combine
 attn_live
 attn_pv_reduce
 
+attn_combine_live_fast_q8
 attn_combine_live_q8
 attn_combine_q8
   3 call exact_div
