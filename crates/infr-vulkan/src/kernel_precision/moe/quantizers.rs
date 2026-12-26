@@ -124,7 +124,7 @@ pub fn block_scale(v: &[f32], hi: bool) -> f32 {
 
 /// A quantizer run's stored outputs against the emulation of each row `rows[s]`: the codes, the
 /// scales (with the split mark) and the remainders bit for bit, the sums to their bound.
-pub(super) fn judge_quant(rows: &[&[f32]], got: &Stored, k: usize, hi: bool) -> Judged {
+pub fn judge_quant(rows: &[&[f32]], got: &Stored, k: usize, hi: bool) -> Judged {
     let nblk = k / BLOCK;
     let quant = if hi { Q8_OUTLIER } else { Q8_PLAIN };
     let (mut want, mut mag, mut sums) = (Vec::new(), Vec::new(), Vec::new());

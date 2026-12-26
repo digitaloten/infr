@@ -53,6 +53,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   card tested, the output is the same, and Qwen3-0.6B, Qwen3-1.7B and gemma-3-1b
   `Q4_K_M` decode 1.01 to 1.07 times as fast. Weights in other formats keep
   their kernels and their speed.
+- **Vulkan tuning parameter `attn_split.combine_fast`** (default `false`): a
+  shorter second pass for decode attention, bit-identical on the Arc A750 under
+  ANV (Mesa 26.3.3). No device has it on yet.
 
 ### Changed
 

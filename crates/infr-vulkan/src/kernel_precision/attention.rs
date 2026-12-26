@@ -87,10 +87,11 @@
 //! latent attention runs both of its tiers where the subgroup tier's width can be pinned. Every
 //! case pins the tuning parameters that pick its kernel and says which it must dispatch.
 //!
-//! Two modules hold what the case list cannot. [`decode`] runs the `attn_decode` builds
+//! Three modules hold what the case list cannot. [`decode`] runs the `attn_decode` builds
 //! themselves, and the `attn_partial` builds decode takes with the family off, through the
-//! recorder, against `attn_partial`'s shape. [`sum_order`] holds `mla_sg` to adding its two
-//! running sums in one order, which no reference is needed for.
+//! recorder, against `attn_partial`'s shape. [`combine`] runs the replayed combines the same way,
+//! at growing lengths of one recording. [`sum_order`] holds `mla_sg` to adding its two running
+//! sums in one order, which no reference is needed for.
 //!
 //! **Planted faults** ([`a_planted_dropped_p_rounding_exceeds_the_bound`],
 //! [`decode`]'s `a_planted_wrong_ring_row_exceeds_the_bound`,
@@ -100,7 +101,7 @@
 //! [`a_planted_mrows_wrong_p_precision_exceeds_the_bound`]) run real kernels and score them
 //! against a reference the fault would have to match; none edits a shader.
 
-use super::{CoopmatUnit, Lcg, check_dispatch};
+use super::{CoopmatUnit, Lcg, assert_built_stems_are_cased, check_dispatch};
 use crate::VulkanBackend;
 use crate::precision_table::{TABLE, row_of};
 use crate::recorder::flash_routed_build;
@@ -118,6 +119,7 @@ use infr_testkit::bound::{self, Score};
 use std::sync::Arc;
 
 mod cases;
+mod combine;
 mod decode;
 mod floor;
 mod inputs;
