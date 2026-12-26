@@ -9074,6 +9074,8 @@ INFR_UPDATE_OFFSETS=1 INFR_TOL_REFCACHE=on gatr job -- \
   which refuses it by name today. What the gate needs is plan 39's S2. One Mac's
   `q8_0` figures are in
   [Metal](../backends/metal.md#quantized-kv-caches-infr_kv_type_k--infr_kv_type_v).
+  The other settings of `measure_gpu_tolerance`, `INFR_TOL_PROMPTS`,
+  `INFR_TOL_ONLY` and `INFR_TOL_UBATCH` among them, do nothing there.
 
   ```bash
   INFR_TOL_MODELS=qwen3-0.6b cargo nextest run -p infr-llama --release \

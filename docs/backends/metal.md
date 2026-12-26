@@ -624,13 +624,13 @@ INFR_TEST_REQUIRE_MODELS=1 cargo nextest run -p infr-llama --locked \
 
 The latest run (replace it, do not add rows):
 
-| Fact                    | Value                                                 |
-| ----------------------- | ----------------------------------------------------- |
-| machine, system         | Apple M3 Pro, 18 GB; macOS 26.7.1; Rust 1.101.0       |
-| commit, date            | `25e1b4a2`, 2026-12-26                                |
-| workspace tests, clippy | 3,786 passed, 0 failed, 1,249 ignored (`-j 6`); clean |
-| `infr-metal` suite      | 389 passed, 0 failed, no `not exercised` line         |
-| real-model Metal tests  | 6 passed, 0 failed                                    |
+| Fact                    | Value                                                                                             |
+| ----------------------- | ------------------------------------------------------------------------------------------------- |
+| machine, system         | Apple M3 Pro, 18 GB; macOS 26.7.1; Rust 1.101.0                                                   |
+| commit, date            | `3f3ff526`, the head of pull request 197, on the contributor's fork, not in this repo; 2026-12-27 |
+| workspace tests, clippy | 3,965 passed, 0 failed, 1,274 ignored (`-j 6`); clean                                             |
+| `infr-metal` suite      | 400 passed, 0 failed, no `not exercised` line                                                     |
+| real-model Metal tests  | 6 passed, 0 failed                                                                                |
 
 Report a failure as an issue, with the command and its output.
 

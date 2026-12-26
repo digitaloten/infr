@@ -487,7 +487,7 @@ pub const NOT_MIGRATED: &[(&str, &str)] = &[
     ),
     (
         "INFR_TOL_MODELS",
-        "tolerance gate: the models `measure_gpu_tolerance` scores (infr-llama/tests/gpu_tolerance.rs).",
+        "tolerance gate: the models `measure_gpu_tolerance` and, on a Mac, `measure_metal_tolerance` score (infr-llama/tests/gpu_tolerance.rs).",
     ),
     (
         "INFR_TOL_ONLY",
@@ -523,7 +523,7 @@ pub const NOT_MIGRATED: &[(&str, &str)] = &[
     ),
     (
         "INFR_TOL_DEPTH",
-        "tolerance gate: runs (`gate_deep`) and measures (`measure`) the deep case at this depth (infr-llama/tests/support/forced.rs).",
+        "tolerance gate: runs (`gate_deep`) and measures (`measure`, on a Mac `measure_metal_tolerance`) the deep case at this depth (infr-llama/tests/support/forced.rs).",
     ),
     (
         "INFR_TOL_DEEP_EMULATE",
