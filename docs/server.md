@@ -13,10 +13,52 @@ An `infr serve` and `curl` example is in the README's
 
 Works as a drop-in backend for OpenAI-API clients (hrdr, opencode, etc.). Tool
 calling renders the model's own `tokenizer.chat_template` (Qwen, Llama-3.x,
-Gemma tool dialects supported). A reply is parsed for tool calls against the
-tools the request declares: a markerless JSON object (Llama-3.x) is a call only
-when its `name` is a declared tool, and a Qwen3.5/3.6 XML parameter the tool's
-schema declares a `string` stays the literal text instead of being read as JSON.
+Gemma tool dialects and [Mistral's](#mistrals-format) supported). A reply is
+parsed for tool calls against the tools the request declares: a markerless JSON
+object (Llama-3.x) is a call only when its `name` is a declared tool, and a
+Qwen3.5/3.6 XML parameter the tool's schema declares a `string` stays the
+literal text instead of being read as JSON.
+
+### Mistral's format
+
+A model is read as Mistral's when its chat template writes `[TOOL_CALLS]` and
+`[ARGS]` and its vocabulary has both (`OutputFormat::detect`): Ministral 3, and
+templates with `[CALL_ID]` such as Mistral Small 3.2's. Every other model is
+read as before, whatever tokens its vocabulary has, a template that writes
+`[TOOL_CALLS]` followed by a JSON array included: a forced call is primed with
+`<tool_call>` there.
+
+The markers are control tokens. Where a vocabulary has `[TOOL_CALLS]` and
+`[ARGS]`, streaming decodes `[TOOL_CALLS]`, `[ARGS]`, `[CALL_ID]`, `[THINK]` and
+`[/THINK]` each to a Unicode noncharacter (U+FDD0 to U+FDD4,
+`infr_chat::Marker`), which no other token can put in the stream, so a marker's
+spelling written as text is never read as a marker.
+
+What is removed from output:
+
+- U+FDD0 to U+FDD4 written as text are removed from every streamed reply, of any
+  model, and from client `stop` sequences.
+- The marker characters themselves are left out of replies, of `/v1/completions`
+  and of piped `infr run` output. Every other control token stays out of the
+  reply as before.
+
+For a Mistral-format model, `ChatStream` reads from the first marker on by the
+markers alone; the text before it is read as any model's. A call is whole when
+its arguments' JSON object closes; one that never completes, or is not one, is
+content.
+
+A forced call is primed with `[TOOL_CALLS]` and constrained to a declared name,
+`[ARGS]` and an object (with `[CALL_ID]` and nine characters before `[ARGS]`
+where the template writes one). A tool with an empty name or one holding a
+reserved noncharacter (U+FDD0 to U+FDD4), or parameters that admit no object,
+answers `400` naming `tools`. `tool_choice: "auto"` without `response_format`
+builds no grammar, so it refuses nothing for `parameters`. A `response_format`
+reply that calls tools opens each call with `[TOOL_CALLS]`. The history's
+`reasoning_content` becomes a `thinking` content block for a template that
+renders those.
+
+The `mistral3` architecture does not load yet, so this applies to these
+templates on a supported architecture.
 
 ## Chat templates
 
@@ -204,9 +246,27 @@ A request a generation route refuses (a bad or unsupported field, a body that
 does not parse, an over-long prompt) counts as a failed request and leaves one
 `request refused before generation` warning. For a field at fault the line names
 it and never quotes the request. A request the key or `Host` check turns away is
-not counted. The time to first token ends at the first piece of reply of any
-kind, a tool call included; since calls are usually handed over as generation
-ends, it is close to the whole duration for a reply of calls only.
+not counted.
+
+A generation request counts once in `infr_requests_total`, as `result="ok"`,
+`"error"` or `"cancelled"`. It is cancelled when its client leaves before the
+reply is finished, streamed or not, whether it was still waiting, prefilling or
+generating. It leaves one `request cancelled` line, which carries the error
+where the generation failed after its client left (a non-streaming request logs
+that in a line of its own). It adds nothing to the token counters or the latency
+histograms, though the pieces already generated stay in the periodic stats
+line's `gen_tokens`; that line counts it in `completed` and in `cancelled`.
+
+The time to first token runs from the start of generation, once a slot is held,
+to the first generated token, on both generation routes and whether or not the
+reply is streamed, whatever the token is part of: reasoning, text or a tool
+call, forced or not. So a reply of tool calls only, which the client gets as
+generation ends, does not count that time as its wait for a first token, and its
+completion line reports a decode speed (diffusion aside, below). An
+end-of-sequence token that is the whole reply is not timed, and the whole
+duration stands for it. Diffusion models generate a block at a time, so their
+first token is timed when the first block is done, and their completion line
+reports no decode speed (`decode_tps=0.0`).
 
 `GET /metrics` serves Prometheus counters, histograms and gauges
 (`infr_requests_total`, `infr_prompt_tokens_total`,
@@ -297,6 +357,47 @@ are ignored.
 (`sampling.max_new`), not llama.cpp's "until the context is full": an unbounded
 reply is what the default budget exists to prevent (see the `max_tokens` field's
 doc comment in `crates/infr-server/src/request.rs`).
+
+## How a reply ended
+
+`finish_reason` is `stop`, `length` or `tool_calls`. A `length` reply used up
+its budget (`max_tokens`, or the request deadline) or filled the context. When
+the context was full before the budget was used, the choice also carries
+`"context_full": true`, on a whole reply and on the finishing chunk of a stream,
+on both generation routes:
+
+```json
+{
+  "index": 0,
+  "message": { "role": "assistant", "content": "…" },
+  "finish_reason": "length",
+  "context_full": true
+}
+```
+
+It is left off otherwise, so a budget that ends exactly on the last token the
+context holds is a plain `length`. A reply with tool calls finishes as
+`tool_calls` and never carries it.
+
+On `/v1/chat/completions`, `usage`, whole or streamed, counts the tokens that
+were inside the reply's reasoning, the markers that open and close it left out:
+
+```json
+{
+  "prompt_tokens": 7,
+  "completion_tokens": 5,
+  "total_tokens": 12,
+  "prompt_tokens_details": { "cached_tokens": 2 },
+  "completion_tokens_details": { "reasoning_tokens": 3 }
+}
+```
+
+`completion_tokens_details` is left off a reply without reasoning, and off every
+`/v1/completions` reply, which is raw text. The count covers reasoning marked by
+`<think>` (a block the template opened included, and one the limit cut off), by
+Mistral's `[THINK]` tokens and by channel markers. A stop sequence that fires
+inside the reasoning is cut off the reply, and its tokens count; so do those of
+one that is itself the closing marker (`</think>`).
 
 ## Control-token text in messages
 
@@ -394,11 +495,12 @@ back.
 A forced `tool_choice` is rendered with thinking off, whatever `sampling.think`
 or `--think` says, so no reasoning comes back with the call. A `response_format`
 reply is rendered the same way, because its grammar constrains the whole reply
-and does not model the reasoning markers. A forced prompt ends in the
-`<tool_call>` opener, which on a template that prefills `<think>` would sit
-inside an unclosed reasoning block. Declined: letting the model reason first and
-constraining only what follows, as llama.cpp's server does, because that needs a
-per-template reasoning parser this crate does not have.
+and does not model the reasoning markers. A forced prompt ends in the format's
+call opener (`<tool_call>`, or [Mistral's](#mistrals-format) `[TOOL_CALLS]`),
+which on a template that prefills `<think>` would sit inside an unclosed
+reasoning block. Declined: letting the model reason first and constraining only
+what follows, as llama.cpp's server does, because that needs a per-template
+reasoning parser this crate does not have.
 
 A constrained reply whose grammar gets stuck, allowing no token while not
 accepting, is not a normal stop: a forced tool call and a `response_format`

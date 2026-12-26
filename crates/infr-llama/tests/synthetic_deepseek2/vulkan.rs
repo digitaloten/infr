@@ -79,12 +79,13 @@ fn grouped_q8_experts_model(n_ff_exp: usize) -> SyntheticModel {
 /// Prefill batches all but the last token, so its largest chunk is one row past the expert GEMMs'
 /// BM=64 row tile, and at `n_ff_exp` 32 one row past the small-m chunk cap
 /// (`infr_core::tensor::MOE_SMALL_M_CHUNK_MAX_ROWS`): a second chunk.
-const Q8_EXPERTS_MAX_PROMPT: usize = infr_core::tensor::MOE_SMALL_M_CHUNK_MAX_ROWS + 2;
+pub const Q8_EXPERTS_MAX_PROMPT: usize = infr_core::tensor::MOE_SMALL_M_CHUNK_MAX_ROWS + 2;
 
-/// The bound on Vulkan's logits against the CPU's on [`grouped_q8_experts_model`], as a fraction
-/// of the CPU logits' RMS: the two round the quantized experts' activations differently, a few
-/// percent apart (measured); NaN, or a column of the expert FFN left unwritten, is not.
-const Q8_EXPERTS_MAX_REL: f32 = 0.15;
+/// The bound on Vulkan's logits against the CPU's on models with `Q8_0` expert banks
+/// ([`grouped_q8_experts_model`], `mistral4`'s fused bank), as a fraction of the CPU logits' RMS:
+/// the two round the quantized experts' activations differently, a few percent apart (measured);
+/// NaN, or a column of the expert FFN left unwritten, is not.
+pub const Q8_EXPERTS_MAX_REL: f32 = 0.15;
 
 /// Tighter bound against CPU `reference()` mode (`kernels.cpu.reference = true`, f32 dequant
 /// without int8 activation rounding) at `n_ff_exp = 32`, where Vulkan stays on the small-m
@@ -116,7 +117,7 @@ fn gpu_synthetic_deepseek2_q8_experts_prefill_matches_cpu() {
         let mut worst = 0f32;
         let mut worst_ref = 0f32;
         for len in 1..=Q8_EXPERTS_MAX_PROMPT {
-            let prompt = ml3_prompt(len);
+            let prompt = oracle_prompt(len);
             let gpu = model
                 .prefill_logits_vulkan(&prompt)
                 .expect("vulkan prefill");
@@ -177,7 +178,7 @@ fn gpu_synthetic_deepseek2_q8_experts_long_prompt_matches_cpu() {
         &grouped_q8_experts_model(Q8_EXPERTS_NARROW_FF),
     );
     let model = load(&tmp);
-    let prompt = ml3_prompt(Q8_EXPERTS_LONG_PROMPT);
+    let prompt = oracle_prompt(Q8_EXPERTS_LONG_PROMPT);
     let gpu = model
         .prefill_logits_vulkan(&prompt)
         .expect("vulkan prefill");
@@ -214,7 +215,7 @@ fn gpu_synthetic_deepseek2_q8_experts_paged_matches_cpu() {
         &grouped_q8_experts_model(Q8_EXPERTS_NARROW_FF),
     );
     let model = load(&tmp);
-    let prompt = ml3_prompt(Q8_EXPERTS_MAX_PROMPT);
+    let prompt = oracle_prompt(Q8_EXPERTS_MAX_PROMPT);
     let tail = model
         .greedy_tail_vulkan(
             |c| c.paging.cache = Some(infr_core::SizeSpec::Bytes(Q8_EXPERTS_PAGER_BYTES)),

@@ -736,8 +736,8 @@ mistake for load. Its `prefill_tps`/`decode_tps` are the whole server's tokens
 divided by the WALL time of that one interval — not cumulative, and not the same
 number as the per-request `prefill_tps`/`decode_tps` on the `request done` line,
 which are that one request's own speeds (`prompt_tokens / TTFT` and
-`gen_tokens / (total - TTFT)`). Request logging carries **counts only, never
-prompt text**.
+`gen_tokens / (total - TTFT)`; a diffusion model's line has `decode_tps=0.0`).
+Request logging carries **counts only, never prompt text**.
 
 **`[hub]`** — model acquisition (`infr pull`, and the auto-pull `infr run` /
 `infr serve` do when a model is missing). One knob: `pull_jobs`
@@ -884,7 +884,7 @@ size of every family):
 | llama, llama4                                              | `llama3` scaling, converted to `rope_freqs.weight`        | applied       |
 | gemma4, lfm3                                               | partial rope as `rope_freqs.weight`, sliding-window theta | applied       |
 | qwen35 / qwen35moe                                         | interleaved sections, no scaling                          | text correct  |
-| deepseek2 / 32 / 4                                         | `yarn` (V4 on compressed layers only)                     | applied       |
+| deepseek2 / 32 / 4, mistral4                               | `yarn` (V4 on compressed layers only)                     | applied       |
 | smollm3, ernie4_5, qwen2, official qwen3, bitnet, deepseek | none (bitnet: `linear` factor 1)                          | nothing to do |
 
 Refused at load (`refuse_unapplied_rope` in
@@ -896,17 +896,21 @@ naming the arch and the key, type or factor:
   an absent, zero or unit factor (`rope.scaling.factor`, else
   `rope.scale_linear`) scales nothing, so bitnet's `linear` 1 loads. `yarn` is
   applied on qwen2 / qwen3 / qwen3moe (`yarn::Yarn::declared`) and refused on
-  every other arch but deepseek2 / deepseek32 / deepseek4, and so is a `yarn`
-  whose `rope.scaling.yarn_ext_factor` is 0 (plain `linear` to llama.cpp) or
-  whose rope is narrower than the head (the magnitude reaches the attention
-  score, exact only when the rope covers the head). deepseek2 / deepseek32 apply
-  `yarn` only, so a `linear` factor there is refused too; it would need the
-  angle divisor and `deepseek2.cpp`'s score scale:
-  `attn_factor_org = attn_factor·(1 + 0.1·ln f)`,
+  every other arch but deepseek2 / mistral4 / deepseek32 / deepseek4, and on the
+  qwen archs so is a `yarn` whose `rope.scaling.yarn_ext_factor` is 0 (plain
+  `linear` to llama.cpp) or whose rope is narrower than the head (the magnitude
+  reaches the attention score, exact only when the rope covers the head).
+  deepseek2 / mistral4 / deepseek32 apply `yarn` only, so a `linear` factor
+  there is refused too; it would need the angle divisor and `deepseek2.cpp`'s
+  score scale: `attn_factor_org = attn_factor·(1 + 0.1·ln f)`,
   `mscale = attn_factor_org·(1 + 0.1·log_mul·ln f)` and
   `kq_scale = mscale² / √d`, where infr's non-YaRN `mla_scale` is
   `rope_attn_factor² / √d`. deepseek4 keeps its own check (none, linear and yarn
   on its compressed tiers);
+- on deepseek2 / mistral4 / deepseek32, unless the type is `none`, a factor that
+  is not a finite positive number with a finite reciprocal; and, with or without
+  YaRN, a rope magnitude or MLA score scale that overflows f32 (from
+  `rope.scaling.attn_factor` alone, say);
 - `linear` scaling with a `rope.scaling.yarn_ext_factor` above 0 (llama.cpp then
   ramps the angles and scales their magnitude as YaRN does), or with a
   `rope.scaling.yarn_attn_factor` other than 1 (llama.cpp scales every rope's
@@ -914,8 +918,9 @@ naming the arch and the key, type or factor:
   file;
 - `longrope`, a type llama.cpp does not know, and the `rope_factors_long` /
   `rope_factors_short` tensors, on any arch;
-- `rope.scaling.attn_factor` other than 1 outside deepseek2 / 32 / 4 and the
-  YaRN archs above (llama.cpp multiplies every rope's cos and sin by it);
+- `rope.scaling.attn_factor` other than 1 outside deepseek2 / 32 / 4, mistral4
+  and the YaRN archs above (llama.cpp multiplies every rope's cos and sin by
+  it);
 - `rope.dimension_count_swa` other than the rope dimension outside gemma4 (the
   only arch infr reads it for; `get_rope_params` ropes sliding-window layers
   over it).
@@ -931,7 +936,11 @@ naming the arch and the key, type or factor:
 
 deepseek2 / deepseek32 now take their factor where llama.cpp does
 (`rope.scaling.factor`, else `rope.scale_linear`, zero as none), so the refusal
-and the parse read the same value.
+and the parse read the same value. mistral4 parses as deepseek2 does, and it
+reads the file's `rope.scaling.yarn_beta_fast` / `yarn_beta_slow`,
+`yarn_ext_factor` and `yarn_attn_factor` as llama.cpp does: the last applies
+only when the extrapolation factor is 0. On the deepseek arch strings infr uses
+the fixed defaults ([rope scaling left](backlog/rope-scaling-left.md)).
 
 The owner's rule (2026-12-06): refuse flat out any rope format infr does not
 apply, and support every format real models of the listed architectures use. For

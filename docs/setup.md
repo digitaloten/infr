@@ -20,9 +20,7 @@ What has been verified where:
   the fork it came from tested an earlier version on an RX 580.
 - **macOS:** the `macos-15` CI runner builds the workspace and runs
   `cargo test -p infr-metal`; [backends/metal.md](backends/metal.md) records
-  measurements from an M3 Pro. A comment in `.github/workflows/ci.yml` says no
-  one on the project has a Metal device, so how those numbers were taken is
-  unverified here.
+  measurements and a test run from an M3 Pro.
 
 CI builds, lints and unit-tests on `ubuntu-26.04`, `macos-15` and `windows-2025`
 (one job per OS), and runs one end-to-end CPU generation on Windows
@@ -253,9 +251,16 @@ cargo test --release -p infr-vulkan -p infr-llama -- --include-ignored --test-th
 are much faster with `--release`. `--test-threads 1` keeps the GPU tests from
 contending for one device's memory.
 
-Dev and test builds keep line tables only: a backtrace names files and lines,
-but a debugger shows no variables. For those, build with
-`CARGO_PROFILE_DEV_DEBUG=full` set.
+Dev and test builds keep line tables for the workspace's crates and no debug
+info for dependencies: a backtrace names files and lines in infr's frames but
+only the function for code compiled inside a dependency. A debugger shows no
+variables. For variables in infr's crates, build with
+`CARGO_PROFILE_DEV_DEBUG=full` set. It does not reach dependencies: for those
+too, also pass the override for one command:
+
+```bash
+CARGO_PROFILE_DEV_DEBUG=full cargo test --config 'profile.dev.package."*".debug="full"'
+```
 
 Three ignored `infr-vulkan` library tests open more than one device (`multi.rs`,
 `pipeline.rs` and `adapter/adapter_tests/moe_paged_ep.rs` call
