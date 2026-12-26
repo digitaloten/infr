@@ -888,6 +888,10 @@ pub(crate) struct Tuning {
     /// `(rows * group, n_chunks, nkv)` (`-DROWS_X` builds of `attn_partial.comp`, bit-identical
     /// to the default grid order) so every reader of one `(kvh, chunk)` K/V slice runs together.
     pub attn_split_rows_x: bool,
+    /// `attn_split.combine_fast`: the replayed split-K decode runs the `-DCOMBINE_FAST` combine, on
+    /// scratch buffers laid out by `attn_chunk::replay_stride`. Bit-identical to the plain one on the
+    /// Arc A750 under ANV (Mesa 26.3.3).
+    pub attn_combine_fast: bool,
     /// `attn_mrows.*`: the rows-batched split-K attention tier (`attn_partial_mrows_c256`).
     pub attn_mrows_mode: AttnMrowsMode,
     pub attn_mrows_min_rows: usize,
