@@ -62,6 +62,17 @@ pub(super) fn attn_combine_ntile(hd: usize, q8: bool) -> u32 {
     }
 }
 
+/// Head-dim tile count for `attn_combine_live_fast[_q8]`: one 32-lane workgroup per 32-dim block
+/// whenever `hd % 32 == 0` (2 at hd=64, 4 at hd=128, 8 at hd=256, 16 at hd=512), else
+/// [`attn_combine_ntile`].
+pub(super) fn attn_combine_fast_ntile(hd: usize, q8: bool) -> u32 {
+    if hd > 0 && hd.is_multiple_of(32) {
+        (hd / 32) as u32
+    } else {
+        attn_combine_ntile(hd, q8)
+    }
+}
+
 /// The widest head `attn_partial.comp` takes: its query and V partials are unrolled for this many
 /// dims and no more.
 pub const ATTN_SPLIT_MAX_HD: usize = 512;

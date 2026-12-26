@@ -114,6 +114,7 @@ pub static TABLE: &[Row] = &[
     Row {
         stems: &[
             Stem::Exact("attn_combine_live"),
+            Stem::Exact("attn_combine_live_fast"),
             Stem::Exact("attn_pv_reduce"),
             Stem::Exact("attn_temp"),
         ],
@@ -129,6 +130,7 @@ pub static TABLE: &[Row] = &[
     },
     Row {
         stems: &[
+            Stem::Exact("attn_combine_live_fast_q8"),
             Stem::Exact("attn_combine_live_q8"),
             Stem::Exact("attn_combine_q8"),
         ],

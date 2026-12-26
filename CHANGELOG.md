@@ -110,6 +110,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Faster decode attention on discrete Intel Arc Xe1 (DG2) cards under Mesa
   ANV**: Qwen3-0.6B, Qwen3-1.7B and Qwen3-8B decode up to 1.35 times faster,
   with output unchanged bit for bit.
+- **Vulkan tuning parameter `attn_split.combine_fast`** (default `false`): a
+  shorter second pass for decode attention, bit-identical on the Arc A750 under
+  ANV (Mesa 26.3.3). No device has it on yet.
 - **Vulkan EXL3 multi-row GEMV (`exl3_mmv_mrow_w{1,2,4}` for `m = 2..=8`)**:
   added `-DMROW` to `exl3_mmv.comp` so small multi-row EXL3 projections
   (`2..=8` rows) decode each trellis tile once per `(kt, strip)` and multiply

@@ -5,6 +5,8 @@ use super::*;
 use infr_core::{Backend, backend::BufferUsage};
 
 // A file a `#[path]` loads looks for its modules beside itself, so each names its own.
+#[path = "recorder_tests/attention_combine.rs"]
+mod attention_combine;
 #[path = "recorder_tests/attention_flash.rs"]
 mod attention_flash;
 #[path = "recorder_tests/attention_kv.rs"]

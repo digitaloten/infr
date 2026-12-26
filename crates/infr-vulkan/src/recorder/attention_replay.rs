@@ -455,12 +455,17 @@ impl<'a> Recorder<'a> {
             plen as u32,
             crate::kernels::ATTN_DECODE_DSW,
         );
+        // The grid the prologue can write is held to the device's limit here, at the most live
+        // chunks a `kv_len` within the recorded capacity (`n_chunks * chunk`) gives it.
+        let combine_fast = self.be.tuning().attn_combine_fast;
+        let bound = crate::attn_chunk::live_chunk_bound(chunk, n_chunks);
+        let p_stride = crate::attn_chunk::replay_stride(combine_fast, chunk, n_chunks);
         let mut p1 = [0u8; 60];
         p1[4..8].copy_from_slice(&(nh as u32).to_ne_bytes());
         p1[8..12].copy_from_slice(&(nkv as u32).to_ne_bytes());
         p1[12..16].copy_from_slice(&(hd as u32).to_ne_bytes());
         p1[16..20].copy_from_slice(&(chunk as u32).to_ne_bytes());
-        p1[20..24].copy_from_slice(&(n_chunks as u32).to_ne_bytes());
+        p1[20..24].copy_from_slice(&(p_stride as u32).to_ne_bytes());
         p1[24..28].copy_from_slice(&(window as u32).to_ne_bytes());
         p1[28..32].copy_from_slice(&scale.to_ne_bytes());
         p1[32..36].copy_from_slice(&(cap as u32).to_ne_bytes());
@@ -470,10 +475,8 @@ impl<'a> Recorder<'a> {
             p1[52..56].copy_from_slice(&(v_addr as u32).to_ne_bytes());
             p1[56..60].copy_from_slice(&((v_addr >> 32) as u32).to_ne_bytes());
         }
-        // The grid the prologue can write is held to the device's limit here, at the most live
-        // chunks a `kv_len` within the recorded capacity (`n_chunks * chunk`) gives it.
         let per_chunk = nh / fast.map_or(1, |(_, _, gqa)| gqa);
-        let most = (per_chunk * crate::attn_chunk::live_chunk_bound(chunk, n_chunks)) as u32;
+        let most = (per_chunk * bound) as u32;
         if let Err(why) = self.be.kernel_limits().check_grid(p1name, [most, 1, 1]) {
             self.fail(infr_core::error::backend(why));
             return;
@@ -498,11 +501,15 @@ impl<'a> Recorder<'a> {
         unsafe { self.dispatch_indirect(k1, &bound, 3, &p1[..plen], indirect, at) };
 
         // pass 2: combine over the live chunks
-        let ntile = attn_combine_ntile(hd, q8_out.is_some());
+        let ntile = if combine_fast {
+            attn_combine_fast_ntile(hd, q8_out.is_some())
+        } else {
+            attn_combine_ntile(hd, q8_out.is_some())
+        };
         // attn_combine.comp splits hd as `hdt = hd/ntile`; a non-divisor ntile drops the top
         // hd-ntile*hdt dims (left uninitialized). ntile is 4 only when hd%4==0 (or 4/2/1 with
-        // hdt%32==0 for `-DQ8`), else 1, so hd%ntile==0 always holds — this pins that invariant
-        // at the call site (never fires for shipped hd).
+        // hdt%32==0 for `-DQ8`, or hd/32 under `combine_fast`), else 1, so hd%ntile==0 always
+        // holds — this pins that invariant at the call site (never fires for shipped hd).
         debug_assert!(
             hd.is_multiple_of(ntile as usize),
             "attn_combine: hd ({hd}) must be a multiple of ntile ({ntile}); hdt=hd/ntile would drop dims"
@@ -510,7 +517,7 @@ impl<'a> Recorder<'a> {
         let mut p2 = [0u8; 16];
         p2[0..4].copy_from_slice(&(nh as u32).to_ne_bytes());
         p2[4..8].copy_from_slice(&(hd as u32).to_ne_bytes());
-        p2[8..12].copy_from_slice(&(n_chunks as u32).to_ne_bytes());
+        p2[8..12].copy_from_slice(&(p_stride as u32).to_ne_bytes());
         p2[12..16].copy_from_slice(&ntile.to_ne_bytes());
         if let Some([qa, dact, sact]) = q8_out {
             self.attn_combine_live_q8(
@@ -522,12 +529,22 @@ impl<'a> Recorder<'a> {
                 &p2,
             );
         } else {
-            let k2 = self.be.kernel(
-                "attn_combine_live",
-                crate::kernels::attn_combine_live_spv(),
-                5,
-                16,
-            );
+            let k2 = if combine_fast {
+                self.be.kernel_sg(
+                    "attn_combine_live_fast",
+                    crate::kernels::attn_combine_live_fast_spv(),
+                    5,
+                    16,
+                    32,
+                )
+            } else {
+                self.be.kernel(
+                    "attn_combine_live",
+                    crate::kernels::attn_combine_live_spv(),
+                    5,
+                    16,
+                )
+            };
             self.neutral();
             self.dispatch(
                 k2,
@@ -560,13 +577,18 @@ impl<'a> Recorder<'a> {
             hd > 0 && (hd / ntile as usize).is_multiple_of(32),
             "attn_combine_live_q8: tile width hd/ntile ({hd}/{ntile}) must be a positive multiple of 32"
         );
-        let k2 = self.be.kernel_sg(
-            "attn_combine_live_q8",
-            crate::kernels::attn_combine_live_q8_spv(),
-            8,
-            16,
-            32,
-        );
+        let (name, spv) = if self.be.tuning().attn_combine_fast {
+            (
+                "attn_combine_live_fast_q8",
+                crate::kernels::attn_combine_live_fast_q8_spv(),
+            )
+        } else {
+            (
+                "attn_combine_live_q8",
+                crate::kernels::attn_combine_live_q8_spv(),
+            )
+        };
+        let k2 = self.be.kernel_sg(name, spv, 8, 16, 32);
         self.rounds(Rounds::ActInt8(Q8_PLAIN));
         self.dispatch(
             k2,
