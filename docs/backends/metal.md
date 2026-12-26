@@ -219,6 +219,28 @@ turbo2/3/4 destroy small models outright (garbage on a 0.6B on every backend —
 they need a model with margin to spend). Write quantization is byte-identical
 between the CPU reference and every `writekv_*` kernel.
 
+Metal's `q8_0` KV is about as far from the CPU reference as the format's own
+error, or closer. Mean KL in nats from position 2 on, prefill / decode, at
+`25e1b4a2` on an Apple M3 Pro (macOS 26.7.1), every arm fed the f16 reference's
+greedy tokens:
+
+| Model (Q4_K_M) | Metal `q8_0` to reference `q8_0` | reference `q8_0` to reference f16 | production CPU `q8_0` to reference `q8_0` |
+| -------------- | -------------------------------- | --------------------------------- | ----------------------------------------- |
+| Llama-3.2-1B   | 6.0e-4 / 2.2e-4                  | 7.6e-4 / 3.3e-4                   | 4.7e-3 / 1.5e-3                           |
+| Qwen3-0.6B     | 1.1e-3 / 7.8e-4                  | 3.8e-2 / 3.3e-2                   | 1.3e-2 / 8.5e-3                           |
+
+The prompts were one chat turn of about 100 tokens and the first 100, 500 and
+2,000 tokens of `deep_context.txt`, with 32 decode steps; of the longer two only
+the last 128 prompt rows were scored. The Metal arm was a throwaway, and no
+bound is set or claimed. With f16 KV Metal's prefill is 140 to 230 times closer
+(4e-6 to 5e-6). That gap is rounding: the reference against itself, each value
+moved by up to 1e-6 of itself before it is quantized, already differs by 3.0e-4
+to 1.2e-3 in prefill. A near tie can therefore go either way: on one prompt
+(Llama-3.2-1B Q8_0, a chat dated 4 July 2026) the reference prefers a word by
+0.141 nats with f16 KV and by 0.029 with `q8_0`, and Metal takes the other one.
+The production CPU path kept the reference's word there, although its int8
+activations leave it farther from the reference overall.
+
 ## Decode latency: wide small-op kernels + the replay tape
 
 The GPU-counter profiler's first reading found gemma decode spending 20% of its
