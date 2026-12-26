@@ -185,6 +185,7 @@ fn report() -> PrecisionReport {
         acc: Acc::F32,
         q_scaled: true,
         kv_tile: Some(64),
+        kv_tile_aligned: true,
     };
     let tag = |index, role, prec| DispatchTag {
         phase: Phase::Prefill,
