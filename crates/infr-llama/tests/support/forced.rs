@@ -1081,7 +1081,7 @@ pub fn open_or_skip(key: &str) -> Option<Case> {
 
 /// `case`, the lookup of the model of `key`: with none, a failure where
 /// `INFR_TEST_REQUIRE_MODELS` requires models, else a printed `skip:` line.
-fn required_case(case: Option<Case>, key: &str) -> Option<Case> {
+pub fn required_case(case: Option<Case>, key: &str) -> Option<Case> {
     let policy = infr_testkit::RequireModels::from_env();
     if case.is_none() {
         // A key's model comes from the HF cache or from a directory a variable names.
@@ -1372,7 +1372,7 @@ pub fn gate_deep_depth(setting: Option<&str>) -> Result<usize, String> {
 
 /// Read `INFR_TOL_DEPTH` from the process environment: `None` when unset, `Some(value)` when set,
 /// panicking on a non-UTF-8 value.
-fn env_tol_depth_raw() -> Option<String> {
+pub fn env_tol_depth_raw() -> Option<String> {
     match std::env::var("INFR_TOL_DEPTH") {
         Ok(v) => Some(v),
         Err(std::env::VarError::NotPresent) => None,
