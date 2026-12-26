@@ -219,6 +219,65 @@ turbo2/3/4 destroy small models outright (garbage on a 0.6B on every backend —
 they need a model with margin to spend). Write quantization is byte-identical
 between the CPU reference and every `writekv_*` kernel.
 
+**Metal's `q8_0` cache costs no accuracy beyond the format's own**, as far as
+measured: two models, up to 2,065 tokens. Mean KL in nats from the CPU reference
+with the same cache, prefill / decode:
+
+| Model (Q4_K_M) | Prompt tokens | f16 cache       | `q8_0` cache    |
+| -------------- | ------------- | --------------- | --------------- |
+| Llama-3.2-1B   | 12            | 1.9e-6 / 1.9e-7 | 8.7e-5 / 6.3e-5 |
+| Llama-3.2-1B   | 34            | 2.5e-6 / 1.2e-6 | 1.8e-4 / 2.0e-4 |
+| Llama-3.2-1B   | 180           | 2.3e-6 / 1.2e-6 | 2.9e-4 / 4.8e-4 |
+| Llama-3.2-1B   | 2,065         | 2.8e-6 / 7.9e-7 | 6.9e-4 / 3.2e-4 |
+| Qwen3-0.6B     | 12            | 2.2e-6 / 6.0e-7 | 7.1e-4 / 4.4e-4 |
+| Qwen3-0.6B     | 34            | 1.8e-6 / 1.2e-6 | 3.2e-4 / 4.7e-4 |
+| Qwen3-0.6B     | 180           | 3.5e-6 / 2.3e-6 | 8.9e-4 / 8.8e-4 |
+| Qwen3-0.6B     | 2,065         | 3.4e-6 / 9.3e-6 | 1.4e-3 / 2.2e-3 |
+
+At `91bb4b97` on an Apple M3 Pro, macOS 26.7.1, with 32 decode steps; the first
+two positions are left out, and of the longest prompt the last 128 prompt rows
+were scored. The command below repeats it, and with `INFR_TOL_DEPTH=2000` the
+longest prompt. That one asks for about 8.5 GB of free memory on an 18 GB Mac
+and is skipped without it.
+
+```bash
+INFR_TOL_MODELS=qwen3-0.6b,llama32-1b cargo test -p infr-llama --locked \
+  --test gpu_tolerance -- --include-ignored --nocapture \
+  --exact metal::measure_metal_tolerance
+```
+
+Measured, not gated: the tolerance table has no Metal rows. Up to 180 tokens
+every line is inside the table's `Float` and `KvQ8` rows for these models. At
+2,065 tokens:
+
+- Qwen3-0.6B is inside its deep rows, the ones for long prompts, which were set
+  at 16,384 tokens.
+- Its f16 decode line exceeds the short-prompt row, which was not made for this
+  length.
+- Llama-3.2-1B has no deep row. Its `q8_0` prefill line falls below the
+  short-prompt row in cosine only: 0.990115, against at least 0.9915.
+
+Rounding alone moves Llama-3.2-1B that far. On the same prompt the reference
+with a `q8_0` cache was run against itself, each value moved by up to 1e-6 of
+itself before it is quantized, once in each direction (at `b9fda472`, prefill):
+
+| Against the `q8_0` reference       | Mean KL | Largest KL | Lowest cosine |
+| ---------------------------------- | ------- | ---------- | ------------- |
+| itself, values moved one way       | 6.9e-4  | 1.2e-2     | 0.9886        |
+| itself, values moved the other way | 5.5e-4  | 6.2e-3     | 0.9958        |
+| Metal                              | 6.9e-4  | 1.0e-2     | 0.9901        |
+| production CPU                     | 2.9e-3  | 1.4e-2     | 0.9907        |
+
+What the format itself costs comes from a separate experiment at `25e1b4a2`, on
+other prompts of up to 2,000 tokens: the reference with a `q8_0` cache against
+itself with an f16 one is 7.6e-4 / 3.3e-4 on Llama-3.2-1B and 3.8e-2 / 3.3e-2 on
+Qwen3-0.6B, where Metal was 6.0e-4 / 2.2e-4 and 1.1e-3 / 7.8e-4 from the
+reference with `q8_0`.
+
+Rounding also decides a near tie. On one prompt (Llama-3.2-1B Q8_0, a chat dated
+4 July 2026) the reference prefers a word by 0.141 nats with an f16 cache and by
+0.029 with `q8_0`, and Metal takes the other one.
+
 ## Decode latency: wide small-op kernels + the replay tape
 
 The GPU-counter profiler's first reading found gemma decode spending 20% of its
