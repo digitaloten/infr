@@ -1,6 +1,6 @@
 //! `Op::Linear` on a native quantized weight.
 
-use super::coopmat_gemm::coopmat_gemm;
+use super::coopmat_gemm::{coopmat_gemm, quant_cm8_ok};
 use super::f32_prefill::mrow_tier_of;
 use super::mrow::{MrowArm, mrow_arm, untiled_int8_chunk};
 use super::nc_gemm::{dp4a_kq_ok, nc_prefill_gemm};
@@ -141,19 +141,16 @@ pub(in crate::adapter) fn quant_linear(
     // on `rows`, so they are a drop-in, just without any weight-reuse-across-rows win).
     // Bit-identical to before when caps are all true.
     // ── 8x8x16 coopmat prefill GEMM tier (Intel Arc/ANV XMX; `caps.f16_coopmat_8x8()` is
-    // true only when the device enumerates the 8x8x16 f16 shape AND `gemm.cm8` is on —
-    // NEVER on RADV, which enumerates 16x16x16 and keeps the full tier below untouched).
-    // Only `native_gemm_warp`'s `_cm8` builds exist at this shape: one fixed
+    // true only when the device enumerates the 8x8x16 f16 shape AND a parameter with `_cm8`
+    // builds is on — NEVER on RADV, which enumerates 16x16x16 and keeps the full tier below
+    // untouched). `quant_cm8_ok` therefore reads `gemm.cm8` too, the parameter of this tier.
+    // `native_gemm_warp`'s `_cm8` builds are the only quantized GEMMs at this shape: one fixed
     // NARROW_N+BM32 tile (BN=128, BK=64 → n%128, k%64) over the hot k-quants + Q8_0.
     // Anything it can't cover (dtype without a `_cm8` build, non-dividing shape) keeps
     // falling to the nc_mmq/nc_fma tier — the Arc default this knob A/Bs against.
     // Its kernel binds the weight as a descriptor, so a streamed slot (no buffer) never takes it.
-    let cm8_ok = gemm_ok
-        && w.buffer.is_some()
-        && be_.caps().f16_coopmat_8x8()
-        && out_f.is_multiple_of(128)
-        && in_f.is_multiple_of(64)
-        && crate::kernels::native_gemm_warp_cm8_build_spv(dt).is_some();
+    let cm8_ok =
+        gemm_ok && w.buffer.is_some() && quant_cm8_ok(be_.caps(), be_.tuning(), dt, in_f, out_f);
     let is_gemm = cm8_ok
         || (gemm_ok
             && route_caps.is_none()
@@ -802,12 +799,7 @@ pub(in crate::adapter) fn linear_q8_consumer_for(
 
     // 4. Tiled prefill GEMM eligibility.
     let gemm_ok = m > 1 && out_f.is_multiple_of(64) && in_f.is_multiple_of(32);
-    let cm8_ok = gemm_ok
-        && resident_buf
-        && caps.f16_coopmat_8x8()
-        && out_f.is_multiple_of(128)
-        && in_f.is_multiple_of(64)
-        && crate::kernels::native_gemm_warp_cm8_build_spv(dt).is_some();
+    let cm8_ok = gemm_ok && resident_buf && quant_cm8_ok(caps, tuning, dt, in_f, out_f);
     let is_gemm = cm8_ok
         || (gemm_ok && route_caps.is_none() && caps.f16_coopmat() && native_dense_supported(dt));
     let nc = nc_gemm_choice(nc_tier, graph, dt, gemm_ok, m, in_f, out_f, w_off);

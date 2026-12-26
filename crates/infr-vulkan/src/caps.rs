@@ -173,21 +173,28 @@ fn settle_flag(
     Err(reason)
 }
 
-/// Settle the resolved `gemm.cm8` against the f16 tile the device was given
-/// ([`select_f16_coopmat_shape`]): `Ok(true)` when it engaged (the tile is [`COOPMAT_TILE_8`]),
-/// `Ok(false)` when it was not asked for. Asked for and not engaged, it is switched off and
-/// `Err` says why, for the tuning report's note and the startup log.
-pub fn settle_gemm_cm8(
-    gemm_cm8: &mut bool,
+/// Settle a resolved parameter whose `_cm8` builds pin a subgroup of `lanes` (8 or 16) against the
+/// f16 tile the device was given ([`select_f16_coopmat_shape`]): `Ok(true)` when it engaged (the
+/// tile is [`COOPMAT_TILE_8`] and the device can pin `lanes`), `Ok(false)` when it was not asked
+/// for. The tile alone is not enough: another parameter may have picked it. Asked for and not
+/// engaged, the parameter is switched off and `Err` says why, for the tuning report's note and the
+/// startup log.
+pub fn settle_cm8(
+    param: &mut bool,
     f16_tile: Option<(u32, u32, u32)>,
+    lanes: u32,
+    pinned: bool,
 ) -> Result<bool, &'static str> {
-    let reason = if f16_tile.is_some() {
+    let reason = if f16_tile == Some(COOPMAT_TILE_16) {
         "off: the device provides the default 16x16x16 f16 coopmat tile"
+    } else if lanes == 8 {
+        "off: the device has no usable 8x8x16 f16 coopmat tile (none trusted, no pinnable \
+         subgroup of 8, or coopmat masked off)"
     } else {
         "off: the device has no usable 8x8x16 f16 coopmat tile (none trusted, no pinnable \
          subgroup of 16, or coopmat masked off)"
     };
-    settle_flag(gemm_cm8, f16_tile == Some(COOPMAT_TILE_8), reason)
+    settle_flag(param, f16_tile == Some(COOPMAT_TILE_8) && pinned, reason)
 }
 
 /// Settle the resolved `attn_flash.sg_rows` against the device's compute-stage subgroup

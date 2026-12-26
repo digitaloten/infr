@@ -256,12 +256,7 @@ fn collect_quant_linear(
     }
 
     let gemm_ok = m > 1 && out_f.is_multiple_of(64) && in_f.is_multiple_of(32);
-    let cm8_ok = gemm_ok
-        && resident_buf
-        && env.caps.f16_coopmat_8x8()
-        && out_f.is_multiple_of(128)
-        && in_f.is_multiple_of(64)
-        && crate::kernels::native_gemm_warp_cm8_build_spv(dt).is_some();
+    let cm8_ok = gemm_ok && resident_buf && quant_cm8_ok(env.caps, env.tuning, dt, in_f, out_f);
     let is_gemm = cm8_ok
         || (gemm_ok
             && route_caps.is_none()
