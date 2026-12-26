@@ -804,14 +804,7 @@ pub fn measure(key: &str) {
     };
     if depth.is_some() {
         let dev = test_device().map(|(integrated, _, _)| integrated);
-        let host = deep_host_verdict(
-            &case,
-            dev.unwrap_or(true),
-            infr_core::hostmem::available_bytes(),
-            infr_plat::mem::total(),
-        );
-        if let Err(why) = host {
-            eprintln!("skip: {key} {why}");
+        if !deep_host_fits(key, &case, dev.unwrap_or(true)) {
             return;
         }
     }
@@ -1313,6 +1306,20 @@ pub fn deep_host_verdict(
         )),
         Some(_) => Ok(()),
     }
+}
+
+/// [`deep_host_verdict`] for the `key` model on this machine; `false` prints why as a `skip:` line.
+pub fn deep_host_fits(key: &str, case: &Case, integrated: bool) -> bool {
+    let host = deep_host_verdict(
+        case,
+        integrated,
+        infr_core::hostmem::available_bytes(),
+        infr_plat::mem::total(),
+    );
+    if let Err(why) = &host {
+        eprintln!("skip: {key} {why}");
+    }
+    host.is_ok()
 }
 
 /// The device a deep case of the `key` model runs on, named; `None`, with a printed `skip:`

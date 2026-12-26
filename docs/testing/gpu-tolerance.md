@@ -8543,9 +8543,10 @@ INFR_UPDATE_OFFSETS=1 INFR_TOL_REFCACHE=on gatr job -- \
 
 - **Metal** has no rows in the table and no gate. `measure_metal_tolerance`
   measures it on a Mac: the models of `INFR_TOL_MODELS` with an f16 and a `q8_0`
-  KV cache, each against the CPU reference with the same cache. For a
-  routed-expert model `Op::MoeRoute` is also missing on Metal, which refuses it
-  by name today. What the gate needs is plan 39's S2.
+  KV cache, each against the CPU reference with the same cache. It skips the
+  `q8_0` line where the run kept an f16 cache, and a deep prompt the host has no
+  memory for. For a routed-expert model `Op::MoeRoute` is also missing on Metal,
+  which refuses it by name today. What the gate needs is plan 39's S2.
 
   ```bash
   INFR_TOL_MODELS=qwen3-0.6b cargo nextest run -p infr-llama --release \
