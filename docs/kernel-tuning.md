@@ -2829,6 +2829,18 @@ accuracy and the prefill cost measured are in
 [`testing/gpu-tolerance.md`](testing/gpu-tolerance.md), "Two int8 codes per
 activation".
 
+`gemm.mmq_lo_joint` (default `false`) picks how a dense `mmq` tile takes the two
+codes of `gemm.mmq_lo`. Off, each code has its own integer sum, conversion and
+scaled term. On, the tile sums `code1 * 254 + code2` as one integer and converts
+and scales it once (`-DACT_LO_JOINT`): the 64x64 tile in every format with a
+two-code build, and `gemm.mmq_wide`'s `128x64` tile in `Q4_K`, `Q6_K`, `Q5_0`,
+`Q5_1` and `Q8_0`, which then stages one 32-element block at a time in about
+half the shared memory. Other wide builds, the two-pass formats and
+`native_gemm_dp4a_kq` do not read it. The integer sum is exact; its conversion
+to `f32` is exact for `Q4_K`, `Q4_1`, `Q6_K` and `Q5_0` and rounds once for
+`Q5_K`, `Q5_1` and `Q8_0`. The last bits differ from the split form, so each
+form is bit-identical only between its own two tiles.
+
 `gemm.dp4a_kq` and `gemm.dp4a_kq_min_rows` control the non-coopmat tier's Q4_K,
 Q5_K and Q6_K prefill GEMMs on the register-blocked int8-dot GEMM
 (`native_gemm_dp4a_kq`) wherever its shape contract holds and

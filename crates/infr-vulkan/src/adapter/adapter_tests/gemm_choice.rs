@@ -169,6 +169,19 @@ fn mmq_wide_ok_gates_tile_min_m_dtype_shape_and_shared() {
     // Tight shared-memory cap allows plain 128x128 (20,480 B) but rejects lo (29,696 B).
     assert!(mmq_wide_ok(&t128, 24 * 1024, Q4K, false, 128, 256, 128, 0));
     assert!(!mmq_wide_ok(&t128, 24 * 1024, Q4K, true, 128, 256, 128, 0));
+    // The joint two-code build (`gemm.mmq_lo_joint`) stages half as much, so it fits where the
+    // split one (24,576 B) does not; one code is not affected, and a format without a joint build
+    // is held to its split one (22,016 B).
+    const SH12K: usize = 12 * 1024;
+    let joint = fixture_tuning_env(
+        "unknown",
+        &[("INFR_TUNE", "gemm.mmq_wide=128x64,gemm.mmq_lo_joint=true")],
+    );
+    assert!(!mmq_wide_ok(&t64, SH12K, Q4K, true, 128, 256, 128, 0));
+    assert!(mmq_wide_ok(&joint, SH12K, Q4K, true, 128, 256, 128, 0));
+    assert!(!mmq_wide_ok(&joint, SH12K, Q4K, false, 128, 256, 128, 0));
+    assert!(!mmq_wide_ok(&joint, SH12K, Q2_0, true, 128, 256, 128, 0));
+    assert!(mmq_wide_ok(&joint, SH32K, Q2_0, true, 128, 256, 128, 0));
 }
 
 /// [`split_k_window`] for `cu` compute units at the defaults, with the CU scaling on (`true`,

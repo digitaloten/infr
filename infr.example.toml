@@ -471,6 +471,9 @@ replay = true # false records no decode replay tape
 # ANV sets true via intel-xe-lp-anv-integrated-mmq-lo and disables @q2_0/@pq2_0
 # via intel-xe-lp-anv-integrated-mmq-lo-q2-off).
 # "gemm.mmq_lo@q2_0" = false
+# Where gemm.mmq_lo runs a dense mmq tile on two codes, sum both as one integer and
+# scale it once instead of adding a term per code. Default: false.
+# "gemm.mmq_lo_joint" = false
 # fp32 quantized-weight prefill GEMM (gemm.kq_fma) grid fill, in workgroups per
 # compute unit: the wide BN=128 tile's floor and the split-K aim. Defaults: 1, 8.
 # "gemm_kq_fma.wide_fill_per_cu" = 1

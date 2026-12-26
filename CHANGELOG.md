@@ -18,6 +18,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Breaking
 
+- **`infr_vulkan::Recorder::matmul_mmq_lo_at` is no longer public.** It now also
+  takes which of the two forms of `gemm.mmq_lo_joint` to run.
 - **`Op::RmsNormAdd` gained `scale: f32`** (`dst = (dst + rmsnorm(x) *
   weight) * scale`); `scale == 1.0` leaves the arithmetic unchanged.
 - **`Op::MoeSharedExpertAdd::gate` is now `Option<TensorId>`**: `Some` is
@@ -60,6 +62,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Tuning parameter `gemm.mmq_lo_joint` (default `false`)**: where
+  `gemm.mmq_lo` runs a dense Vulkan `mmq` tile on two int8 codes per activation,
+  the tile sums both codes as one integer and scales it once instead of adding a
+  scaled term per code. It covers the 64x64 tile in Q4_K, Q5_K, Q6_K, Q8_0,
+  Q5_0, Q4_1 and Q5_1, and the `128x64` tile of `gemm.mmq_wide` in Q4_K, Q6_K,
+  Q5_0, Q5_1 and Q8_0.
 - **Model-family graph and kernel fusions**: DiffusionGemma's router input
   pre-scales `ffn_gate_inp.scale` by `1/sqrt(ne)` at load so `RmsNorm ->
   Scale -> MulVec` collapses to one `Op::RmsNorm` (two dispatches saved per
