@@ -307,7 +307,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   deep-context accuracy check that the previous default failed. Other formats
   pay for it: Q4_0 and IQ4_XS prompts run at 0.56 to 0.63 of the previous speed
   at short context and about 0.95 at 16k, Q8_0 at 0.94 to 1.01, and Q4_K_M
-  prompts of 32 or 64 tokens at about 0.83.
+  prompts of 32 or 64 tokens at about 0.83. Set
+  `INFR_TUNE=gemm.mmq_lo@q4_0=false` (or `gemm.mmq_lo@iq4_xs=false`) to keep
+  that format on one code.
 - **The `tekken` and `pixtral` pre-tokenizers split as llama.cpp does**, not as
   the regex in Mistral's `tokenizer.json`: only ASCII letters have a case, so a
   run such as `ПриветМир` or `éAb` stays one pre-token. Ids are unchanged on the
