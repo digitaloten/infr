@@ -4,6 +4,31 @@
 
 use super::*;
 
+impl DecodeReplay {
+    /// Whether decode's own cap has fallen below a segment of this recording since it was cut
+    /// ([`crate::pacing::must_recut`]). Never on a device with one cap for every forward.
+    pub(super) fn outgrown(&self, be_: &VulkanBackend) -> bool {
+        be_.shared.separate_decode_cap
+            && crate::pacing::must_recut(
+                self.cut_at,
+                be_.decode_submit_cap(),
+                self.recorded.largest_segment(),
+            )
+    }
+
+    /// Replay the recording `n` times in one submit, or once in a submit a segment, and feed its
+    /// time to decode's cap.
+    pub(super) fn run(&self, be_: &VulkanBackend, n: usize) -> Result<()> {
+        let took = if n == 1 {
+            self.recorded.replay()?
+        } else {
+            self.recorded.replay_n(n)?
+        };
+        be_.observe_replay(took, n, self.recorded.dispatches());
+        Ok(())
+    }
+}
+
 /// The slot addresses a decode recording reads its streamed weights at
 /// ([`record_decode_replay`]'s `slots`), and the placement epoch they were taken at.
 struct StreamedSlots {
@@ -349,6 +374,7 @@ fn record_decode_replay(
     // instead of one long one. This preserves the `_dyn`/params/ring decode semantics exactly — the
     // identical dispatch stream is just distributed across command buffers, with a seeded global
     // barrier at each continuation segment's head carrying the cross-segment ordering.
+    let cut_at = be_.decode_submit_cap();
     let limits = decode_recording_limits(be_);
     let mut segments: Vec<crate::recorder::RecordedSegment> = Vec::new();
     let mut rec = be_.recorder_persistent()?;
@@ -516,6 +542,7 @@ fn record_decode_replay(
         ring,
         positions,
         recorded,
+        cut_at,
         epoch,
         aliases_rev,
         gqa,
