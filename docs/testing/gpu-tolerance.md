@@ -6594,6 +6594,11 @@ vocabulary). A run on the RX 7900 XTX takes under a minute; an int8-free run of
 Qwen3-0.6B on the integrated GPU about 12 minutes, so a deep test there runs for
 most of an hour, inside `DEEP_GATE_TIMEOUT`.
 
+**On the Arc A750** (Vulkan0, Mesa ANV 26.3.3): `gpu_deep_tolerance_qwen3`
+at 8,192 tokens fails with the old default ([ACC:deep-old-default]) and passes
+with the discrete gemm rows ([ACC:deep-default]); on the new base default
+tuning passes the gate ([ACC:deep-new-base]).
+
 Recorded 2026-12-01, when the deep case first ran: the exact times and the
 conditions they were taken under:
 
@@ -8660,10 +8665,25 @@ scales, so they do not explain Intel's larger figures.
 Built from the simulation above, as the Vulkan tuning parameter
 `gemm.mmq_lo@<format>` (off by default for all 18 `MMQ_DTYPES`; unqualified
 `INFR_TUNE=gemm.mmq_lo=true` or `--set kernels.vulkan.tune.gemm.mmq_lo=true`
-turns it on for every format; the class row `intel-xe-lp-anv-integrated-mmq-lo`
-turns it on for integrated Intel Xe1 under Mesa ANV, where one code was measured
-outside the bounds for gemma-3, while `intel-xe-lp-anv-integrated-mmq-lo-q2-off`
-disables `@q2_0` and `@pq2_0` there). `quant_q8`'s `-DLO` build rounds a block's
+turns it on for every format; the class rows `intel-xe-lp-anv-integrated-mmq-lo`
+for integrated and `intel-xe1-discrete-gemm-mmq-lo` for discrete Intel Xe1 under
+Mesa ANV turn it on, where one code was measured outside the bounds for
+gemma-3; `intel-xe-lp-anv-integrated-mmq-lo-q2-off` disables `@q2_0` and
+`@pq2_0` on the integrated class, and the discrete row leaves both false). On
+the Arc A750 (Vulkan0, Mesa ANV 26.3.3), default tuning, which selects the row,
+passes `gpu_seam_tolerance_gemma3` ([ACC:gemma3-rows]); with the three gemm rows
+off (`INFR_TUNE=gemm.dp4a_kq=true,gemm.mmq_wide=off,gemm.mmq_lo=false`) the gate
+fails ([ACC:gemma3-today]). The separating arm (`INFR_TUNE=gemm.dp4a_kq=false,gemm.mmq_wide=128x64,gemm.mmq_lo=false`) [ACC:gemma3-onecode].
+One run of the 33-token prompt on one code is one draw: the scatter
+under "gemma-3 on the non-coopmat dp4a tier" ("How far one ulp moves the
+33-token prompt", and its Windows and RX 7900 XTX subsections) shows one-ulp
+changes move that prompt across the Int8 row there, while two codes on every
+format hold it. `gpu_seam_tolerance_bonsai2_pq2_0` passes on the A750 ([ACC:bonsai2-pq2]); `Q2_0`
+stays off this row, and `gpu_seam_tolerance_bonsai2` fails its `gpu` prompt 2
+Int8 decode row the same way with and without these rows ([ACC:bonsai2-q2]; a control with
+today's gemm settings gives the same figures [ACC:bonsai2-q2-control]), so the rows do not touch it
+(`backlog/mx550-bonsai2-decode-bound.md` has the A750 as a third card).
+`quant_q8`'s `-DLO` build rounds a block's
 scale `amax/127` up to a value f16 holds (`dact`; a subnormal one up to its own
 grid; past f16's largest finite value it keeps the plain build's rounding, so
 65504 below 65520 and inf from there), rounds the first code against it, adds a

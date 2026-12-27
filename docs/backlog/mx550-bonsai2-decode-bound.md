@@ -15,5 +15,11 @@ old row stops binding on a card once it is switched over) are in
 that kept the emulated reference from following this model was fixed on
 2026-12-19 (same doc).
 
+On the Arc A750 (Mesa ANV 26.3.3, `gpu` config, the discrete gemm rows), the
+same gate fails the same cell (`gpu` prompt 2 Int8 decode) with the rows and
+with today's gemm settings [ACC:bonsai2-q2] [ACC:bonsai2-q2-control]; the rows leave `Q2_0` off, so they do not touch it,
+and `gpu_seam_tolerance_bonsai2_pq2_0` passes on that card [ACC:bonsai2-pq2]. The A750 is a third
+card, with the MX550 and the RX 7900 XTX.
+
 **Left:** plan 23 S9, the switch of the MX550 and of the RX 7900 XTX. The test
 stays red until then.
