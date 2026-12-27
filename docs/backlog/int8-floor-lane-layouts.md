@@ -26,6 +26,10 @@ emulated offset there is 5.5935e-3. That it is the same noise is an assumption.
 The binding `TABLE` rows pass all three, so the defaults stay on (a kernel that
 passes its binding row stays on).
 
+On the Arc A750 (Vulkan0, Mesa ANV 26.3.3, the discrete rows on),
+`gpu_seam_tolerance_qwen3` (PASS, closest Int8 first logit_dev_max 3.4341e-02 <= 5.2000e-02 = 66.0% of limit). The gemma3 float prompt 2 prefill
+floor pass: PASS, worst Float prompt-2 prefill `kl_max` 3.6711e-05 <= 6.3913e-05 at pos 91; the rounding floor lifted 1/177 positions and saved none, against one saved on 33035fed at 9.9018e-05.
+
 **Diagnosis (XTX, main `c6d83d49`): legitimate noise, not a kernel or emulation
 defect.** On RDNA3 decode and the m <= 16 rows take `native_mmv_mrow` (rows=1
 for decode, the `_m16` builds for 12-row prompts); `native_mmv_mw` is not
