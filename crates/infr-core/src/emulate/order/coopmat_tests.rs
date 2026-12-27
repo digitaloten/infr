@@ -240,6 +240,24 @@ fn the_xe1_coopmat_accumulate_follows_its_rule_on_hand_worked_steps() {
         large + 2.0,
         true,
     );
+    // The last pair of each sum, K 12 to 15: the one at K 14 joins the 1 at K 2.
+    check(
+        0.0,
+        &[(0, p(12), p(12)), (2, 1.0, 1.0), (14, 1.0, 1.0)],
+        large + 2.0,
+        true,
+    );
+    check(
+        0.0,
+        &[
+            (12, 1.0, 1.0),
+            (13, 2.0, 1.0),
+            (14, 4.0, 1.0),
+            (15, 8.0, 1.0),
+        ],
+        15.0,
+        false,
+    );
     // A step adds the running sum and both its products before it rounds: 1 + 2^24 + 1.
     check(
         0.0,
@@ -331,6 +349,14 @@ fn the_xe1_coopmat_accumulate_refuses_unmeasured_values_beside_zeros() {
             if !refused {
                 accepted.push((place, bad));
             }
+        }
+    }
+    // bf16 factors whose last product leaves f32's normal range: 2^200, and 2^-140.
+    for (place, e) in [("result too large", 100), ("result too small", -70)] {
+        let mut factor = zeros;
+        factor[12] = 2f32.powi(e);
+        if !refuses(0.0, factor, factor) {
+            accepted.push((place, factor[12]));
         }
     }
     assert!(accepted.is_empty(), "not refused: {accepted:?}");
