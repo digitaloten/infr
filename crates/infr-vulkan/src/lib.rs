@@ -839,7 +839,7 @@ impl Backend for VulkanBackend {
     /// device that never splits (every discrete GPU) keeps the unbounded default, and the tuned
     /// chained-decode fast path is untouched.
     fn max_decode_chain(&self) -> usize {
-        if self.decode_submit_cap() == 0 {
+        if self.shared.chain_cap() == 0 {
             usize::MAX
         } else {
             1
