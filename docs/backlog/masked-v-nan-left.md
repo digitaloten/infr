@@ -43,9 +43,6 @@ deep-prompt NaN, turned out not to be this: it is the AMD Windows driver's
   scratch for the next piece with no barrier after the `simdgroup_load` of the
   piece before; Vulkan's version has one there on purpose
   (`attn_flash_vtile.glsl`). No test has shown a wrong value.
-- **What `served` shows in the Metal NaN test:** that a pipeline was built, not
-  that it was dispatched, and the routing builds candidates to ask for their
-  size. `assert_kernel_dispatched` would say which kernel ran.
 - **Left open, not changed: the Metal vector/decode family** (`attnvec_body` in
   `attention.metal`, `attnvec_q_body` in `kv_cache.metal`). Its 32-key block
   clamps to the newest key and masks in the softmax, so it reads the V of keys a

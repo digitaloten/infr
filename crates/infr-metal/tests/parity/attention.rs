@@ -778,14 +778,13 @@ fn attention_prefill_flash_masked_nonfinite_v() {
         );
         let mtl = MetalBackend::new().expect("metal backend");
         for plant in [f32::INFINITY, f32::NAN] {
+            // `served` below lists what was built, and routing builds a candidate just to ask for its
+            // size: only the dispatch log shows which kernel ran.
+            mtl.observe_dispatches(true);
             let got = c.run_on(&mtl, plant);
+            mtl.assert_kernel_dispatched(c.kernel);
+            mtl.observe_dispatches(false);
             let served = mtl.pipeline_cache_stats().served;
-            assert!(
-                served.contains_key(c.kernel),
-                "{}: routing built {served:?}, expected {}",
-                c.what,
-                c.kernel
-            );
             assert!(
                 !served.contains_key(c.not_kernel),
                 "{}: routing also built {}",
