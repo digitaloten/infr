@@ -197,7 +197,8 @@ fn execute_plan(be_: &VulkanBackend, plan: &VkDecodePlan, bindings: &Bindings) -
         }
         _ => false,
     };
-    if stale_gqa {
+    // Decode's cap has fallen below a segment of the recording: cut it again.
+    if stale_gqa || guard.as_ref().is_some_and(|replay| replay.outgrown(be_)) {
         *guard = None;
     }
     // Held until the replay below has completed (see `current_replay`).
@@ -220,7 +221,7 @@ fn execute_plan(be_: &VulkanBackend, plan: &VkDecodePlan, bindings: &Bindings) -
         let last = read_pos0(be_, replay.params.as_ref())?;
         check_replay_depth(held_in_params(last)? + 1, replay.depth)?;
     }
-    replay.recorded.replay()?;
+    replay.run(be_, 1)?;
     if let Some(t) = &replay.tap {
         t.collect(be_, Some(read_pos0(be_, replay.params.as_ref())?))?;
     }
@@ -292,7 +293,7 @@ pub fn execute_chain(
         }
         _ => false,
     };
-    if stale_gqa {
+    if stale_gqa || guard.as_ref().is_some_and(|replay| replay.outgrown(be_)) {
         *guard = None;
         return Ok(None);
     }
@@ -332,7 +333,7 @@ pub fn execute_chain(
             "a chained replay overwrites every step's copies but the last",
         );
     }
-    replay.recorded.replay_n(n)?;
+    replay.run(be_, n)?;
     be_.precision_log()
         .forwards_ran(u32::try_from(n).expect("a chain's length fits a u32"));
     infr_core::prof::note_untimed_replay(&be_.cfg().prof, n as u64);
@@ -1115,7 +1116,12 @@ fn execute_static_inner(
         t.collect(be_, live_pos)?;
     }
     if forward {
-        end_forward(be_, clock, last_serial, submitted_dispatches);
+        let phase = if single_token {
+            crate::pacing::Phase::Decode
+        } else {
+            crate::pacing::Phase::Prefill
+        };
+        end_forward(be_, clock, last_serial, submitted_dispatches, phase);
     }
     Ok(())
 }
@@ -1529,6 +1535,7 @@ fn end_forward(
     clock: crate::ForwardClock,
     last_serial: u64,
     dispatches: usize,
+    phase: crate::pacing::Phase,
 ) {
     if be_.moe_paged() {
         // The session's lock is released at the end of this statement.
@@ -1549,7 +1556,7 @@ fn end_forward(
     // Feed this forward back into the splitter: `finish` waited the last segment and every segment
     // has been waited, so each one's GPU interval is in the clock's sum. See `ForwardClock` for
     // why that, and not this forward's wall time, is what the watchdog bound is judged by.
-    clock.observe(be_, dispatches);
+    clock.observe(be_, dispatches, phase);
 }
 
 /// The early-submit cadence of a PAGED forward (`paging.early_submit_dispatches`): when to close

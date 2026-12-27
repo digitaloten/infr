@@ -3553,11 +3553,14 @@ single-token forwards on a discrete card; a value set at any other level, or
 `device.submit_dispatches`, applies to every forward. Whatever the starting
 value, after each forward the splitter lowers the cap to what would have kept
 that forward's submits at 250 ms each (never below 16), and never raises it
-again in that process. So `device.submit_dispatches = N`
-(`INFR_SUBMIT_DISPATCHES=N`) sets where the cap STARTS, not where it ends: on
-issue 94's RX 580, 128 and 256 both ended on the 62 the measured forwards asked
-for. `device.submit_dispatches = 0` is the kill switch: one submit per forward,
-nothing measured, and no cut from the work bound below either.
+again in that process. Where the default is 0, prefill and decode each have a
+cap of their own, so a slow prefill does not split the decode after it
+([`dispatch`](internals/dispatch.md#the-dispatch-cap)). So
+`device.submit_dispatches = N` (`INFR_SUBMIT_DISPATCHES=N`) sets where the cap
+STARTS, not where it ends: on issue 94's RX 580, 128 and 256 both ended on the
+62 the measured forwards asked for. `device.submit_dispatches = 0` is the kill
+switch: one submit per forward, nothing measured, and no cut from the work bound
+below either.
 
 `submit.budget_ms` bounds work rather than dispatches, on every device and from
 the first forward. Its default is 250 on an integrated GPU or a slow-class

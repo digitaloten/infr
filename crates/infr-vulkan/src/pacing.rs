@@ -17,6 +17,45 @@ pub fn prefill_only_seed(
     submit_dispatches.is_none() && initial_cap_is_derived && !integrated && slow_class && cap > 0
 }
 
+/// Whether decode gets a cap of its own (`VulkanShared::separate_decode_cap`): only where the cap
+/// starts at the derived default of never splitting, which `infr_core::initial_submit_dispatch_cap`
+/// gives a discrete device outside the slow class, with `device.submit_dispatches` unset. Every
+/// other device keeps one cap for every forward, or the slow-class seed's exemption
+/// ([`prefill_only_seed`]). Pure, so the rule is testable without a GPU.
+pub fn separate_decode_cap(
+    submit_dispatches: Option<usize>,
+    initial_cap_is_derived: bool,
+    cap: usize,
+) -> bool {
+    submit_dispatches.is_none() && initial_cap_is_derived && cap == 0
+}
+
+/// What a forward was, for the splitter: decode is a graph whose every `Linear` takes one row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Prefill,
+    Decode,
+}
+
+/// Decode's cap after a replay whose steps took `step_ns` each, `dispatches` in one step:
+/// [`next_submit_cap`], but an armed cap (`cur`) is lowered only by a step that is itself past
+/// `infr_core::SUBMIT_DANGER_NS`. A replay is judged by host time, which another process on the
+/// card can lengthen, and the cap never recovers.
+pub fn next_replay_cap(cur: usize, step_ns: u64, dispatches: usize, disabled: bool) -> usize {
+    if step_ns < infr_core::SUBMIT_DANGER_NS {
+        return if disabled { 0 } else { cur };
+    }
+    next_submit_cap(cur, step_ns, dispatches, disabled)
+}
+
+/// Whether a recording cut at `recorded_cap` whose largest segment holds `largest` dispatches is
+/// to be recorded again at `cap`: the cap has fallen since, and a segment exceeds it. Either alone
+/// is no reason: a slower sample moves the cap a little each time, and a segment may exceed the
+/// cap it was cut at, since cuts fall between ops.
+pub fn must_recut(recorded_cap: usize, cap: usize, largest: usize) -> bool {
+    cap != 0 && (recorded_cap == 0 || cap < recorded_cap) && largest > cap
+}
+
 /// The submit splitter's cap after one forward: `cur` is the cap now, `busy_ns` the forward's
 /// GPU-busy time across `dispatches` dispatches, `disabled` the configured kill switch
 /// (`INFR_SUBMIT_DISPATCHES=0`). Pure, so the arming rule is testable without a GPU.
@@ -99,7 +138,7 @@ impl ForwardClock {
 
     /// Feed this forward (`dispatches` across all its segments, every one of them completed) to
     /// [`VulkanBackend::observe_forward`].
-    pub(crate) fn observe(self, be_: &VulkanBackend, dispatches: usize) {
+    pub(crate) fn observe(self, be_: &VulkanBackend, dispatches: usize, phase: Phase) {
         let busy_ns = self.busy_ns(be_);
         // What the splitter did, for a report (`RUST_LOG=infr_vulkan=debug`): the forward's own
         // dispatches, GPU time and the work bound's estimate of it, then the backend's totals so
@@ -113,7 +152,7 @@ impl ForwardClock {
             be_.work_splits(),
             be_.work_measured_gflops(),
         );
-        be_.observe_forward(busy_ns, dispatches);
+        be_.observe_forward(busy_ns, dispatches, phase);
         if be_.cfg.prof.vram
             && !be_
                 .shared
@@ -127,6 +166,36 @@ impl ForwardClock {
 }
 
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
+impl VulkanShared {
+    /// The cap for decode recordings: decode's own where it has one, unlimited while the cap is
+    /// only a slow-device seed, and the one cap of every forward otherwise.
+    pub(crate) fn decode_submit_cap(&self) -> usize {
+        if self.separate_decode_cap {
+            self.decode_dispatch_cap.load(Ordering::Relaxed)
+        } else if self.split_prefill_only.load(Ordering::Relaxed) {
+            0
+        } else {
+            self.submit_dispatch_cap.load(Ordering::Relaxed)
+        }
+    }
+
+    /// The cap that bounds a chain, `0` for none: decode's, and once prefill's has armed the
+    /// tighter of the two.
+    pub(crate) fn chain_cap(&self) -> usize {
+        let decode = self.decode_submit_cap();
+        if !self.separate_decode_cap {
+            return decode;
+        }
+        let prefill = self.submit_dispatch_cap.load(Ordering::Relaxed);
+        [decode, prefill]
+            .into_iter()
+            .filter(|&cap| cap != 0)
+            .min()
+            .unwrap_or(0)
+    }
+}
+
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
 impl VulkanBackend {
     /// The submit splitter's current cap — see `VulkanShared::submit_dispatch_cap`. `0` =
     /// unlimited (record the whole forward into one command buffer, the discrete default).
@@ -134,13 +203,9 @@ impl VulkanBackend {
         self.shared.submit_dispatch_cap.load(Ordering::Relaxed)
     }
 
-    /// The cap for decode recordings and chains: unlimited while the cap is only a slow-device seed.
+    /// [`VulkanShared::decode_submit_cap`].
     pub(crate) fn decode_submit_cap(&self) -> usize {
-        if self.shared.split_prefill_only.load(Ordering::Relaxed) {
-            0
-        } else {
-            self.submit_dispatch_cap()
-        }
+        self.shared.decode_submit_cap()
     }
 
     /// Start timing one forward for the submit splitter — see [`ForwardClock`].
@@ -164,12 +229,21 @@ impl VulkanBackend {
     /// asymmetry of the two mistakes is total: too small a cap costs a few extra submits, too
     /// large a cap costs a device-lost. So a slow sample tightens the bound and a fast one is
     /// simply ignored.
-    pub(crate) fn observe_forward(&self, busy_ns: u64, dispatches: usize) {
+    ///
+    /// Where decode has a cap of its own, `phase` says which of the two the forward tunes.
+    pub(crate) fn observe_forward(&self, busy_ns: u64, dispatches: usize, phase: Phase) {
         self.shared
             .last_forward_dispatches
             .store(dispatches as u64, Ordering::Relaxed);
+        let disabled = self.shared.submit_split_disabled;
+        if self.shared.separate_decode_cap && phase == Phase::Decode {
+            let cur = self.decode_submit_cap();
+            let next = next_submit_cap(cur, busy_ns, dispatches, disabled);
+            self.set_decode_cap(cur, next, busy_ns, dispatches);
+            return;
+        }
         let cur = self.submit_dispatch_cap();
-        let next = next_submit_cap(cur, busy_ns, dispatches, self.shared.submit_split_disabled);
+        let next = next_submit_cap(cur, busy_ns, dispatches, disabled);
         if next != cur {
             self.shared
                 .submit_dispatch_cap
@@ -185,15 +259,57 @@ impl VulkanBackend {
             // exactly like unexplained benchmark variance. `infr bench` reports the final cap for
             // the same reason.
             if cur == 0 {
+                let split = if self.shared.separate_decode_cap {
+                    "prefill forwards"
+                } else {
+                    "forwards"
+                };
                 tracing::warn!(
                     "[infr] submit splitter ARMED: a forward kept the GPU busy {:.0} ms over \
-                     {dispatches} dispatches (past the {} ms danger threshold), so forwards now \
-                     split every {next} dispatches for the rest of this process. Set \
-                     INFR_SUBMIT_DISPATCHES=0 to disable.",
+                     {dispatches} dispatches (past the {} ms danger threshold), so {split} now \
+                     split every {next} dispatches and decode steps are no longer chained, for the \
+                     rest of this process. Set INFR_SUBMIT_DISPATCHES=0 to disable.",
                     busy_ns as f64 / 1e6,
                     infr_core::SUBMIT_DANGER_NS / 1_000_000,
                 );
             }
+        }
+    }
+
+    /// Feed a replay of `steps` decode steps of `dispatches` each, `took` from its submit to the
+    /// end of its wait, to decode's own cap. A device with one cap for every forward ignores it.
+    pub(crate) fn observe_replay(
+        &self,
+        took: std::time::Duration,
+        steps: usize,
+        dispatches: usize,
+    ) {
+        if !self.shared.separate_decode_cap {
+            return;
+        }
+        let step_ns = took.as_nanos() as u64 / steps.max(1) as u64;
+        let cur = self.decode_submit_cap();
+        let next = next_replay_cap(cur, step_ns, dispatches, self.shared.submit_split_disabled);
+        self.set_decode_cap(cur, next, step_ns, dispatches);
+    }
+
+    /// Move decode's own cap from `cur` to `next`, out loud when it arms.
+    fn set_decode_cap(&self, cur: usize, next: usize, step_ns: u64, dispatches: usize) {
+        if next == cur {
+            return;
+        }
+        self.shared
+            .decode_dispatch_cap
+            .store(next, Ordering::Relaxed);
+        if cur == 0 {
+            tracing::warn!(
+                "[infr] submit splitter ARMED for decode: a step took {:.0} ms over {dispatches} \
+                 dispatches (past the {} ms danger threshold), so decode steps now split every \
+                 {next} dispatches and are no longer chained, for the rest of this process. Set \
+                 INFR_SUBMIT_DISPATCHES=0 to disable.",
+                step_ns as f64 / 1e6,
+                infr_core::SUBMIT_DANGER_NS / 1_000_000,
+            );
         }
     }
 
@@ -226,7 +342,14 @@ impl VulkanBackend {
         }
     }
 
-    /// The submit splitter's cap as it stands NOW, for reporting (`infr bench`'s result line).
+    /// The cap decode is recorded at as it stands NOW, for reporting: [`Self::submit_cap_now`] for
+    /// a decode-only measurement.
+    pub fn decode_submit_cap_now(&self) -> usize {
+        self.decode_submit_cap()
+    }
+
+    /// The submit splitter's cap as it stands NOW, for reporting (`infr bench`'s result line):
+    /// prefill's, where decode has one of its own.
     /// `0` = unlimited, i.e. one command buffer per forward — see `Self::observe_forward` for
     /// why this is worth printing next to a throughput number.
     pub fn submit_cap_now(&self) -> usize {

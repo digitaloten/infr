@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Breaking
 
+- **`infr_vulkan::RecordedCmd::replay` and `replay_n` return the replay's host
+  time** (`Result<Duration>`), from its submit to the end of its wait, instead
+  of `Result<()>`.
 - **`SeamModel::bench_vulkan` takes a `rep_pause`**, the time it busy-waits
   before each rep, and `BenchPlacement` gains the field `rep_pause`.
 - **`infr compare --standard --json` gives each round a `rep_pause_ms`**, `null`
