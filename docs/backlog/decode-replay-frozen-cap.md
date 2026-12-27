@@ -1,20 +1,18 @@
 # A recorded decode replay keeps its segmentation after the dispatch cap ratchets
 
-2026-12-08.
+2026-12-08, cut down 2026-12-28.
 
 **Tag:** vulkan · dispatch · **Kind:** defect · **Severity:** medium
 
-A decode replay (`record_decode_replay`) fixes its segmentation at record time,
-and replay never calls `observe_forward`. When the cap later ratchets down
-(`next_submit_cap`), the already recorded replay keeps the old cut points, so a
-single recorded step keeps whatever time bound it was cut to at record time,
-also once [`chained-decode-unbounded`](chained-decode-unbounded.md)'s chain
-collapses to that one step.
+Only where decode shares prefill's cap: integrated devices, and any device with
+a configured or tuned cap. There a decode replay (`record_decode_replay`) fixes
+its segmentation at record time and its time is not measured. When the cap later
+ratchets down (`next_submit_cap`), the recording keeps the old cut points, so a
+recorded step keeps whatever time bound it was cut to. A device whose decode has
+a cap of its own times its replays and records again (`observe_replay`,
+`must_recut`); extending that to these devices is what is open.
 
 - **Evidence:** verified by reading; not run.
-- **Proposed test (not written):** record a replay, feed `observe_forward` a
-  slow sample, assert the next replay is re-segmented or the recording is
-  dropped. Expected to fail today.
-- **Origin:** found by the production dispatch review (2026-12-08, `main` at
-  `cbc06bf3`); the bench runner (`docs/internals/dispatch.md`) does not change
-  it.
+- **Proposed test (not written):** on a backend with
+  `device.submit_dispatches = 64`, record a replay, feed `observe_forward` a
+  slow sample, assert the next replay is cut again.

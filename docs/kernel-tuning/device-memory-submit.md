@@ -336,9 +336,11 @@ These parameters protect against driver watchdog resets (~2 s default on Windows
 
 Initial dispatch cap per submit before any forward has been measured; after each
 forward the splitter lowers the cap to keep submits at ~250 ms (never below 16)
-and never raises it. `device.submit_dispatches` (`INFR_SUBMIT_DISPATCHES=N`)
-overrides the starting cap, and `0` disables both the splitter and the work
-bound.
+and never raises it. Where the default is `0`, prefill and decode each have a
+cap of their own, so a slow prefill does not split the decode after it
+([`dispatch`](../internals/dispatch.md#the-dispatch-cap)).
+`device.submit_dispatches` (`INFR_SUBMIT_DISPATCHES=N`) overrides the starting
+cap, and `0` disables both the splitter and the work bound.
 
 ### `submit.early_dispatches`
 

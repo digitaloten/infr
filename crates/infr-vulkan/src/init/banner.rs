@@ -9,6 +9,7 @@ pub(super) struct SubmitBudget {
     pub(super) work: crate::work::WorkModel,
     pub(super) submit_dispatch_cap: usize,
     pub(super) split_prefill_only: bool,
+    pub(super) separate_decode_cap: bool,
 }
 
 /// Print the device banner and its notes, and settle the submit budget on the way.
@@ -129,6 +130,11 @@ pub(super) fn announce_device(
         slow_device,
         submit_dispatch_cap,
     );
+    let separate_decode_cap = separate_decode_cap(
+        cfg.device.submit_dispatches,
+        initial_cap_is_derived,
+        submit_dispatch_cap,
+    );
     // Integrated GPUs run a DIFFERENT shape of forward (smaller prefill chunk, and the whole
     // pass split across several submits so no single command buffer can trip the GPU's hang
     // watchdog), so say so out loud: it is the first thing to check when an iGPU run hangs or
@@ -181,5 +187,6 @@ pub(super) fn announce_device(
         work,
         submit_dispatch_cap,
         split_prefill_only,
+        separate_decode_cap,
     }
 }
