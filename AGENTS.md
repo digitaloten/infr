@@ -826,6 +826,11 @@ session that learns another sends it to the orchestrator, which adds it here.
 - Compare how many tests a filter selected with how many you expect. A test
   behind a cargo feature (`gpu_planted_*` needs `--features mutations`) vanishes
   from the run without a word.
+- A figure belongs to the tree that was built, not to the one you meant to
+  build. Print `git rev-parse HEAD HEAD^{tree}` and the number of changed files
+  into the log's first lines, and copy the sha from there. Five gates were
+  credited to a commit whose fixes the build did not have, because its subjects
+  matched.
 - A test of summation order or contraction needs inputs whose products and sums
   round. On exact inputs every order gives the same bits, and the test passes on
   the wrong one. Reading the shader does not settle it either: the driver may
@@ -1358,10 +1363,11 @@ missed in a pull request we then had to correct by hand:
 infr's own, beside the organisation's "Pull requests" rules (owner, 2026-12-26
 and 2026-12-27):
 
-- The orchestrating session checks for new pull requests, new pushes and replies
-  every 30 minutes, reviews and comments. A failing CI job is a blocker. A new
-  dependency, a large feature or one against a plan, and any security problem go
-  to the owner first.
+- Only the orchestrating session reviews, answers and merges pull requests. The
+  other sessions send it what they notice.
+- It checks for new pull requests, new pushes and replies every 30 minutes,
+  reviews and comments. A failing CI job is a blocker. A new dependency, a large
+  feature or one against a plan, and any security problem go to the owner first.
 - The review gives a verdict on size and on fit: a clear miss is a blocker, a
   small one a nit.
 - We fix the nits ourselves unless the contributor offers to. Blockers and nits
