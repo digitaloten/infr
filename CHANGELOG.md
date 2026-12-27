@@ -12,6 +12,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   harmony's `Start`, `End`, `Channel`, `Message`, `Constrain`, `Return` and
   `Call` (decoded as U+FDD5 to U+FDDB where a vocabulary has harmony's markers,
   and removed from every other reply as U+FDD0 to U+FDD4 are).
+- **`infr_vulkan::RecordedCmd::replay` and `replay_n` return the replay's host
+  time** (`Result<Duration>`), from its submit to the end of its wait, instead
+  of `Result<()>`.
 - **`SeamModel::bench_vulkan` takes a `rep_pause`**, the time it busy-waits
   before each rep, and `BenchPlacement` gains the field `rep_pause`.
 - **`infr compare --standard --json` gives each round a `rep_pause_ms`**, `null`

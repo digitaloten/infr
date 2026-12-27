@@ -3587,14 +3587,16 @@ single-token forwards on a discrete card; a value set at any other level, or
 `device.submit_dispatches`, applies to every forward. Whatever the starting
 value, after each forward the splitter lowers the cap to what would have kept
 that forward's submits at 250 ms each (never below 16), and never raises it
-again in that process. So `device.submit_dispatches = N`
-(`INFR_SUBMIT_DISPATCHES=N`) sets where the cap STARTS, not where it ends: on
-issue 94's RX 580, 128 and 256 both ended on the 62 the measured forwards asked
-for. `device.submit_dispatches = 0` is the splitter's kill switch: nothing is
-measured, and neither the splitter nor the work bound below cuts a forward. The
-early submits have counts of their own, so one submit per forward also needs
-`submit.early_dispatches = 0` and, for a paged model,
-`paging.early_submit_dispatches = 0`.
+again in that process. Where the default is 0, prefill and decode each have a
+cap of their own, so a slow prefill does not split the decode after it
+([`dispatch`](internals/dispatch.md#the-dispatch-cap)). So
+`device.submit_dispatches = N` (`INFR_SUBMIT_DISPATCHES=N`) sets where the cap
+STARTS, not where it ends: on issue 94's RX 580, 128 and 256 both ended on the
+62 the measured forwards asked for. `device.submit_dispatches = 0` is the
+splitter's kill switch: nothing is measured, and neither the splitter nor the
+work bound below cuts a forward. The early submits have counts of their own, so
+one submit per forward also needs `submit.early_dispatches = 0` and, for a paged
+model, `paging.early_submit_dispatches = 0`.
 
 `submit.early_dispatches` (default 64, `0` = off) is not a bound but a head
 start. A short forward left as one command buffer keeps the GPU idle while the
