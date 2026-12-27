@@ -139,6 +139,9 @@ O(kv_len) chain:
   softmax by query rows, all 32 lanes on float2 scores, M/S stats pinned in the
   owning simdgroup's registers; P·V by output columns with O fragments held in
   registers). Analytic causal/window masking, zero-padded partial query tiles.
+  The V of a key dead for the whole tile is zeroed, in the KV blocks at the
+  mask's edges only (`flash_pv`): a check per 8-key piece in every block cost a
+  prefill on a deep cache a third of its speed, and a 4-row one over half.
   Templated over compile-time head_dim (hd 64/128/256 instantiations — the
   fully-unrolled loops were worth +38% alone; hd=256 is gemma, whose absence was
   a 3× prefill crater); NSG=8 benched slower.

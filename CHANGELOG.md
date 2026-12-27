@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Metal reads a prompt on a long context faster again.** Since 0.5.0 the
+  cooperative attention kernels checked every piece of the KV cache for keys
+  outside the mask; now they check only the blocks at the mask's edges. On an Apple M3 Pro a 512-token prompt at a depth of 16,384 is about 1.5
+  times as fast on Qwen3-0.6B, and a 4-token one about 2.5 times. The output is
+  the same, bit for bit.
+
 - **The `tekken` and `pixtral` pre-tokenizers split as llama.cpp does**, not as
   the regex in Mistral's `tokenizer.json`: only ASCII letters have a case, so a
   run such as `ПриветМир` or `éAb` stays one pre-token. Ids are unchanged on the
