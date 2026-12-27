@@ -450,6 +450,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Faster prompts on dense models that nearly fill VRAM and no false KV-spill
+  warnings.** When a dense model's weights stay resident, the prefill chunk
+  height is now chosen against the free memory reported after the weights upload
+  rather than pinned before the load. On drivers whose pre-load budget is capped
+  below post-load room (such as Mesa ANV on i915 without `CAP_PERFMON`),
+  sessions whose whole KV cache fits in VRAM no longer stay stuck at a 128-row
+  prefill chunk or warn about a spill that does not happen. On cards where a
+  full-chunk forward crosses the 1 s submit threshold, the taller chunk can arm
+  the submit splitter for the rest of the process.
 - **A prompt of a few hundred tokens no longer resets the GPU on models with
   latent attention** (`deepseek2`, such as GLM-4.7-Flash, `deepseek32` and
   `mistral4`; Vulkan). `mla.comp` carried no cost estimate, so a whole forward
