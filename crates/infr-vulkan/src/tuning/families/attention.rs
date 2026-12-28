@@ -622,6 +622,22 @@ pub(super) const PARAMS: &[Param] = &[
     },
     Param {
         family: "attn_decode",
+        name: "g4_rowsplit",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "at head dim 128 without a sliding window and 4 query heads a workgroup \
+              (attn_split.decode_gqa_heads), take the 4xSIMD32 two-phase row-split builds \
+              (attn_decode_g4_rowsplit{,_dynac}, 128 threads, 1 query head per pinned 32-lane \
+              subgroup) instead of attn_decode_g4{,_dynac}. A device that cannot pin 32-lane \
+              subgroups, or runs the wave64 path, resolves it to false",
+        rule: "false on every device (rows can turn it on where it is measured faster)",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.attn_decode_g4_rowsplit),
+        set: |t, _, v| t.attn_decode_g4_rowsplit = v.flag(),
+    },
+    Param {
+        family: "attn_decode",
         name: "dsw",
         kind: Kind::Fixed,
         ty: Ty::Set(&[32]),
@@ -639,9 +655,10 @@ pub(super) const PARAMS: &[Param] = &[
         kind: Kind::Fixed,
         ty: Ty::Set(&[64]),
         axis: Axis::None,
-        doc: "threads per workgroup of the decode split-K pass 1 (attn_decode.comp's \
-              local_size_x)",
-        rule: "64 (fixed: attn_decode.comp)",
+        doc: "threads per workgroup of the standard decode split-K pass 1 builds \
+              (attn_decode.comp's default local_size_x = 64; the attn_decode.g4_rowsplit \
+              builds use 128)",
+        rule: "64 (fixed: attn_decode.comp standard builds; g4_rowsplit uses 128)",
         default: |_, _| Value::Uint(u64::from(crate::kernels::ATTN_DECODE_WG)),
         get: |_, _| Value::Uint(u64::from(crate::kernels::ATTN_DECODE_WG)),
         set: fixed_set,
