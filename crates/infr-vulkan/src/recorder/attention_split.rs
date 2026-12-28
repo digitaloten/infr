@@ -624,6 +624,7 @@ impl<'a> Recorder<'a> {
                 false,
                 gqa,
                 self.be.tuning().attn_decode_short_pipeline.covers(hd),
+                self.be.tuning().attn_decode_g4_rowsplit,
             )
         } else {
             None

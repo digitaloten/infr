@@ -326,12 +326,13 @@ fn deltanet_decode_ncol_matches_host() {
     );
 }
 
-/// `attn_decode.wg` and `attn_decode.dsw` report `kernels::ATTN_DECODE_WG` and
-/// `kernels::ATTN_DECODE_DSW`: the shader's workgroup must be that size, and every key's dot must
-/// be spread over that many lanes and reduced across the whole subgroup (a plain
-/// `subgroupAdd`), not a narrower cluster. The lane stride is checked in the two key-read
-/// forms (the hd 128 build's one vec4 per lane per key, and the hd 256/512 builds'
-/// `DSW`-strided vec4s) and in the hd 256/512 query load.
+/// `attn_decode.wg` and `attn_decode.dsw` report `kernels::ATTN_DECODE_WG` (the standard builds'
+/// `local_size_x = 64`; `-DG4_ROWSPLIT` uses 128) and `kernels::ATTN_DECODE_DSW`: the standard
+/// builds' workgroup must be `ATTN_DECODE_WG`, and every key's dot must be spread over
+/// `ATTN_DECODE_DSW` lanes and reduced across the whole subgroup (a plain `subgroupAdd`), not a
+/// narrower cluster. The lane stride is checked in the two key-read forms (the hd 128 build's one
+/// vec4 per lane per key, and the hd 256/512 builds' `DSW`-strided vec4s) and in the hd 256/512
+/// query load.
 #[test]
 fn attn_decode_shape_matches_host() {
     let src = include_str!("../../../shaders/attn_decode.comp");
