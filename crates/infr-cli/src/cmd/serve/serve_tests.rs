@@ -1,7 +1,8 @@
+use super::constrained::ConstrainedReply;
 use super::generator::lock_recovered;
 use super::reply::{
-    ConstrainedReply, Plan, chat_outcome, context_length_exceeded, finish_reason, forced_tool_call,
-    prepare, request_sampling, tool_parsing_allowed, unsupported_constraint, unsupported_sampling,
+    Plan, chat_outcome, context_length_exceeded, finish_reason, forced_tool_call, prepare,
+    request_sampling, tool_parsing_allowed, unsupported_constraint, unsupported_sampling,
 };
 use super::*;
 use crate::tests::{ScratchDir, resolve_cfg};
@@ -448,9 +449,9 @@ fn chat_gguf_with_tokens(template: &str, extra: &[&str]) -> infr_testkit::gguf::
 /// A serve backend over [`chat_only_gguf`]'s renderer, with no model: `generate` records the
 /// prompt and replies with `reply`'s pieces. `renders` counts every reach for the renderer —
 /// the render, the constraint build and the token count all go through it.
-struct ScriptBackend {
-    _gguf: infr_testkit::gguf::TempGguf,
-    renderer: infr_llama::chat::OaiRenderer,
+pub(super) struct ScriptBackend {
+    pub(super) gguf: infr_testkit::gguf::TempGguf,
+    pub(super) renderer: infr_llama::chat::OaiRenderer,
     watch: infr_llama::WeightWatch,
     constrains: bool,
     renders: std::sync::atomic::AtomicUsize,
@@ -465,7 +466,7 @@ struct ScriptBackend {
     one_piece: bool,
     /// The error `generate` fails with.
     failure: Option<fn() -> anyhow::Error>,
-    prompts: std::sync::Mutex<Vec<String>>,
+    pub(super) prompts: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl ScriptBackend {
@@ -474,16 +475,20 @@ impl ScriptBackend {
     }
 
     /// A backend whose chat template is `template`.
-    fn with_template(template: &str, constrains: bool, reply: &[&'static str]) -> Self {
+    pub(super) fn with_template(template: &str, constrains: bool, reply: &[&'static str]) -> Self {
         Self::over(chat_only_gguf_with(template), constrains, reply)
     }
 
-    fn over(gguf: infr_testkit::gguf::TempGguf, constrains: bool, reply: &[&'static str]) -> Self {
+    pub(super) fn over(
+        gguf: infr_testkit::gguf::TempGguf,
+        constrains: bool,
+        reply: &[&'static str],
+    ) -> Self {
         Self {
             renderer: infr_llama::chat::OaiRenderer::open(gguf.path(), Arc::new(Config::default()))
                 .expect("renderer"),
             watch: infr_llama::WeightWatch::open_model(gguf.path()).expect("watch"),
-            _gguf: gguf,
+            gguf,
             constrains,
             renders: Default::default(),
             reply: reply.to_vec(),
@@ -497,7 +502,7 @@ impl ScriptBackend {
     }
 
     /// The same backend, reporting its reply as cut off (`natural_stop: false`).
-    fn cut_off(mut self) -> Self {
+    pub(super) fn cut_off(mut self) -> Self {
         self.natural_stop = false;
         self
     }
@@ -587,7 +592,7 @@ fn params_with(format: Option<infr_server::ResponseFormat>) -> infr_server::GenP
     }
 }
 
-fn user_hi() -> [infr_chat::ChatMessage; 1] {
+pub(super) fn user_hi() -> [infr_chat::ChatMessage; 1] {
     [infr_chat::ChatMessage {
         role: "user".into(),
         content: "hi".into(),
@@ -595,7 +600,7 @@ fn user_hi() -> [infr_chat::ChatMessage; 1] {
     }]
 }
 
-fn weather_tools() -> serde_json::Value {
+pub(super) fn weather_tools() -> serde_json::Value {
     serde_json::json!([{"type": "function", "function": {
         "name": "get_weather",
         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
@@ -946,7 +951,7 @@ fn response_format_and_tools_combine_as_openai_does() {
         assert!(p.prompt.ends_with(NO_THINK));
     }
     let free = prepare(&be, &msgs, Some(&tools), None, &params_with(None)).expect("prepare");
-    assert!(matches!(&free.plan, Plan::Free { tools: Some(t) } if t.declares("get_weather")));
+    assert!(matches!(&free.plan, Plan::Free { tools: Some(t), .. } if t.declares("get_weather")));
     assert!(
         !free.prompt.ends_with(NO_THINK),
         "thinking stays on: {:?}",
@@ -1559,7 +1564,7 @@ fn control_tokens_are_hidden_and_markers_are_not() {
 /// The served model these tests load when it is in the HF cache. Where
 /// `INFR_TEST_REQUIRE_MODELS` requires it, a missing file fails the test instead of skipping it:
 /// a skip passes, so a wrong cache path would otherwise report green without running anything.
-fn cached_qwen3_0_6b() -> Option<PathBuf> {
+pub(super) fn cached_qwen3_0_6b() -> Option<PathBuf> {
     cached_model("unsloth/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q4_K_M.gguf")
 }
 
@@ -1576,7 +1581,15 @@ fn cached_model(repo: &str, file: &str) -> Option<PathBuf> {
 
 /// `gguf` served on the CPU backend, one slot, on a free local port: the port and the server's
 /// task (abort it when done).
-async fn serve_on_cpu(
+pub(super) async fn serve_on_cpu(
+    gguf: &Path,
+    cfg: &Arc<Config>,
+) -> (u16, tokio::task::JoinHandle<anyhow::Result<()>>) {
+    serve_model(gguf, cfg).await
+}
+
+/// [`serve_on_cpu`] on the backend `cfg` selects.
+pub(super) async fn serve_model(
     gguf: &Path,
     cfg: &Arc<Config>,
 ) -> (u16, tokio::task::JoinHandle<anyhow::Result<()>>) {
@@ -1598,7 +1611,7 @@ async fn serve_on_cpu(
 }
 
 /// One HTTP/1.1 request to `port`, read to the end; the status and the body.
-async fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
+pub(super) async fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -2130,6 +2143,9 @@ fn an_unsupported_constraint_is_answered_without_the_errors_context() {
     assert!(!text.contains("context for the log"), "{text}");
 }
 
+#[path = "harmony_tests.rs"]
+mod harmony;
+
 #[path = "mistral_tests.rs"]
 mod mistral;
 
@@ -2321,4 +2337,78 @@ fn every_token_of_the_reasoning_is_counted_however_it_arrives() {
     be.one_piece = true;
     let outcome = turn(&be, None, None, &stopped).0;
     assert_eq!(outcome.reasoning_tokens, 3, "a stop inside a block");
+}
+
+/// `parallel_tool_calls: false` sends at most one call, whatever the model wrote.
+#[test]
+fn a_request_without_parallel_calls_gets_one_call() {
+    let be = ScriptBackend::new(
+        false,
+        &[
+            "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Oslo\"}}</tool_call>",
+            "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Rome\"}}</tool_call>",
+        ],
+    );
+    let request: infr_server::ChatRequest = serde_json::from_value(serde_json::json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": weather_tools(),
+        "parallel_tool_calls": false,
+    }))
+    .expect("request");
+    let params = infr_server::GenParams::from_request(&request).expect("params");
+    let mut calls = Vec::new();
+    run_chat(
+        &be,
+        &user_hi(),
+        Some(&weather_tools()),
+        None,
+        &params,
+        &Default::default(),
+        &mut |delta| {
+            if let infr_chat::Delta::ToolCall { arguments, .. } = delta {
+                calls.push(arguments);
+            }
+        },
+    )
+    .expect("reply");
+    assert_eq!(calls, [r#"{"city":"Oslo"}"#]);
+}
+
+/// A JSON reply that took the grammar's call branch is held to one call too, streamed or not.
+#[test]
+fn a_json_reply_without_parallel_calls_gets_one_call() {
+    let be = ScriptBackend::new(
+        true,
+        &[
+            "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Oslo\"}}</tool_call>",
+            "\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Ro",
+        ],
+    )
+    .cut_off();
+    for stream in [false, true] {
+        let params = infr_server::GenParams {
+            response_format: Some(infr_server::ResponseFormat::JsonObject),
+            single_tool_call: true,
+            stream,
+            ..Default::default()
+        };
+        let (mut content, mut calls) = (String::new(), 0);
+        let out = run_chat(
+            &be,
+            &user_hi(),
+            Some(&weather_tools()),
+            None,
+            &params,
+            &Default::default(),
+            &mut |delta| match delta {
+                infr_chat::Delta::Content(t) => content.push_str(&t),
+                infr_chat::Delta::ToolCall { .. } => calls += 1,
+                _ => {}
+            },
+        )
+        .expect("reply");
+        assert_eq!((calls, content.as_str()), (1, ""), "stream {stream}");
+        assert_eq!(out.finish, infr_server::Finish::ToolCalls);
+        assert_eq!(out.completion_tokens, 2, "the dropped call's tokens count");
+    }
 }

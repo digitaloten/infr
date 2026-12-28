@@ -1,5 +1,7 @@
 //! One served reply: preparation, constraints, streaming and its finish reason.
 
+use super::constrained::ConstrainedReply;
+use super::stops::ReplyStops;
 use super::*;
 
 /// Map the validated request params onto the seam's per-request sampling scope. An ABSENT request
@@ -184,7 +186,7 @@ impl TokenEnds {
 /// has none in its reply.
 fn reply_piece(format: infr_chat::OutputFormat, piece: &str) -> std::borrow::Cow<'_, str> {
     match format {
-        infr_chat::OutputFormat::Mistral { .. } => piece.into(),
+        infr_chat::OutputFormat::Mistral { .. } | infr_chat::OutputFormat::Harmony => piece.into(),
         infr_chat::OutputFormat::Tagged => infr_chat::strip_markers(piece),
     }
 }
@@ -198,7 +200,7 @@ fn forced_call(
 ) -> Option<(String, String)> {
     match format {
         infr_chat::OutputFormat::Tagged => forced_tool_call(body),
-        infr_chat::OutputFormat::Mistral { .. } => {
+        infr_chat::OutputFormat::Mistral { .. } | infr_chat::OutputFormat::Harmony => {
             let reply = format!("{}{body}", format.call_opener());
             let (_, calls) = format.parse_calls(&reply, declared);
             let call = calls.into_iter().next()?;
@@ -272,6 +274,8 @@ pub(super) enum Plan {
     /// `tools`, the declared schemas, when tools are offered and callable (`None` otherwise).
     Free {
         tools: Option<infr_chat::ToolSchemas>,
+        /// The prompt was rendered with reasoning on: the splitter reads a `<think>` as such.
+        thinking: bool,
     },
 }
 
@@ -283,8 +287,11 @@ pub(super) struct Prepared {
     pub(super) plan: Plan,
     /// How the model writes its tool calls, for reading the reply.
     call_format: infr_chat::OutputFormat,
-    /// The request's declared tools, which a forced call's name is read against.
+    /// The request's declared tools, callable or not: a forced call's name is read against them,
+    /// and their names say how long a reply's call header may be.
     declared: infr_chat::ToolSchemas,
+    /// The request fields left out of the prompt, which the model cannot follow.
+    pub(super) ignored_fields: Vec<&'static str>,
 }
 
 /// Render the request's prompt and build the constraint it needs.
@@ -320,15 +327,43 @@ pub(super) fn prepare(
         .into())
     };
     let call_format = be.renderer().output_format();
+    // What the prompt lists. Every other use of `tools` is of all the reply may call.
+    let listed = params.prompt_tools(tools);
+    let listed = listed.as_deref();
     let declared = || {
         tools.map_or_else(
             infr_chat::ToolSchemas::default,
             infr_chat::ToolSchemas::from_tools,
         )
     };
+    let forced = infr_llama::grammar::forces_tool_call(tools, tool_choice);
+    // Folded here, once, so that every render below is of the same history.
+    let folded;
+    let messages = if params.messages_api
+        && messages.iter().skip(1).any(|m| m.role == "system")
+        && be.renderer().takes_later_system() == Some(false)
+    {
+        folded = infr_chat::fold_system_messages(messages);
+        &folded[..]
+    } else {
+        messages
+    };
+    // What the request asks of the reasoning is checked whatever the reply is held to, though
+    // only a free reply reasons.
+    let thinking::Resolved {
+        mut thinking,
+        mut ignored_fields,
+    } = match params.thinking {
+        Some(ask) => {
+            let free = !forced && params.response_format.is_none();
+            let beside = params.thinking_beside_effort;
+            thinking::resolve(be.renderer(), ask, free, params.messages_api, beside)?
+        }
+        None => thinking::Resolved::default(),
+    };
     // Each constraint is checked for first and compiled second: a backend that cannot apply one
     // is refused before any grammar is built for it.
-    if infr_llama::grammar::forces_tool_call(tools, tool_choice) {
+    if forced {
         need_constraint("tool_choice")?;
     }
     if let Some(constraint) = be
@@ -339,43 +374,83 @@ pub(super) fn prepare(
         refuse_logprobs_with(params, "tool_choice")?;
         let prompt = be
             .renderer()
-            .render_no_think(messages, tools)
+            .render_no_think(messages, listed)
             .map_err(template_refused)?;
         return Ok(Prepared {
             prompt: format!("{prompt}{}", call_format.call_primer()),
             plan: Plan::ForcedTool(constraint),
             call_format,
             declared: declared(),
+            ignored_fields,
         });
     }
     let calls = tools
         .filter(|_| tool_parsing_allowed(tools, tool_choice))
         .map(infr_chat::ToolSchemas::from_tools);
     let Some(format) = &params.response_format else {
+        let renderer = be.renderer();
+        let render = |thinking| match thinking {
+            Some(thinking) => renderer.render_as(messages, listed, thinking),
+            None => renderer.render(messages, listed),
+        };
+        let prompt = if params.messages_api {
+            let thinks = infr_chat::thinking_enabled(renderer.engine_cfg());
+            let support = || renderer.thinking_support();
+            let (prompt, kept) = render_without_what_fails(render, thinking, thinks, support)?;
+            if let Some(ask) = params.thinking.filter(|_| kept != thinking) {
+                // Without a level left, `thinking` is left out with the effort.
+                let beside = kept.is_none() && params.thinking_beside_effort;
+                let other = beside.then_some(thinking::THINKING_FIELD);
+                for field in std::iter::once(ask.field).chain(other) {
+                    if !ignored_fields.contains(&field) {
+                        ignored_fields.push(field);
+                    }
+                }
+            }
+            thinking = kept;
+            prompt
+        } else {
+            render(thinking).map_err(|e| {
+                let ask = params.thinking;
+                level_or_messages_refused(renderer, messages, listed, ask, e)
+            })?
+        };
+        let thinking = thinking.map_or_else(
+            || infr_chat::thinking_enabled(renderer.engine_cfg()),
+            |t| t != infr_chat::Thinking::Off,
+        );
         return Ok(Prepared {
-            prompt: be
-                .renderer()
-                .render(messages, tools)
-                .map_err(template_refused)?,
-            plan: Plan::Free { tools: calls },
+            prompt,
+            plan: Plan::Free {
+                tools: calls,
+                thinking,
+            },
             call_format,
-            declared: Default::default(),
+            declared: declared(),
+            ignored_fields,
         });
     };
     need_constraint("response_format")?;
     refuse_logprobs_with(params, "response_format")?;
+    let callable = tools.filter(|_| calls.is_some());
     let constraint = be
         .renderer()
-        .response_constraint(&format.schema(), tools.filter(|_| calls.is_some()))
+        .response_constraint(&format.schema(), callable)
         .map_err(|e| grammar_rejected(e, "response_format"))?;
+    let mut prompt = be
+        .renderer()
+        .render_no_think(messages, listed)
+        .map_err(template_refused)?;
+    // A grammar for the answer alone does not write what comes before it.
+    if callable.is_none() {
+        prompt.push_str(call_format.answer_primer());
+    }
     Ok(Prepared {
-        prompt: be
-            .renderer()
-            .render_no_think(messages, tools)
-            .map_err(template_refused)?,
+        prompt,
         plan: Plan::Json { constraint, calls },
         call_format,
-        declared: Default::default(),
+        declared: declared(),
+        ignored_fields,
     })
 }
 
@@ -396,21 +471,105 @@ fn refuse_logprobs_with(
     .into())
 }
 
+/// The message the template raised, where `e` is its `raise_exception`.
+fn raised(e: &anyhow::Error) -> Option<&str> {
+    e.downcast_ref::<infr_chat::TemplateError>()
+        .and_then(infr_chat::TemplateError::raised)
+}
+
 /// A chat template that refused the messages (`raise_exception`: roles that do not alternate, a
-/// system message it forbids) as the [`infr_server::ParamError`] naming `messages` with the
-/// template's own message; any other error as is.
+/// system message it forbids) as the [`infr_server::ParamError`] naming `messages`, with the
+/// template's own message where that is fit to send; any other error as is.
 fn template_refused(e: anyhow::Error) -> anyhow::Error {
-    let raised = e
-        .downcast_ref::<infr_chat::TemplateError>()
-        .and_then(infr_chat::TemplateError::raised);
-    match raised {
+    match raised(&e) {
         Some(message) => infr_server::ParamError {
             param: "messages",
-            message: format!("the chat template refused the messages: {message}"),
+            message: thinking::with_what_it_says("the chat template refused the messages", message),
         }
         .into(),
         None => e,
     }
+}
+
+/// [`template_refused`] of a render that was asked for a level: where the template renders the
+/// same messages without it, the level is what it refused. The probe does not see a level read
+/// only with tools or on a later turn.
+fn level_or_messages_refused(
+    renderer: &infr_llama::chat::OaiRenderer,
+    messages: &[infr_chat::ChatMessage],
+    tools: Option<&serde_json::Value>,
+    ask: Option<infr_server::ThinkingAsk>,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    let Some(infr_server::ThinkingAsk {
+        thinking: infr_chat::Thinking::On {
+            effort: Some(effort),
+        },
+        field,
+    }) = ask
+    else {
+        return template_refused(e);
+    };
+    let Some(message) = raised(&e) else {
+        return e;
+    };
+    let without = infr_chat::Thinking::On { effort: None };
+    match renderer.render_as(messages, tools, without) {
+        Ok(_) => infr_server::ParamError {
+            param: field,
+            message: thinking::template_refused_level(field, effort, message),
+        }
+        .into(),
+        Err(e) => template_refused(e),
+    }
+}
+
+/// Whether `e` is an error of the template's own, which the same render would meet again.
+fn is_template_error(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<infr_chat::TemplateError>(),
+        Some(infr_chat::TemplateError::Render(e)) if !e.is_transient()
+    )
+}
+
+/// The Messages route's render of a free reply's prompt, with `thinking` asked of `render`.
+/// Where the template fails on that and renders the same messages without it, they are rendered
+/// so: the level alone left out first, then all that was asked. Returns the prompt and what it
+/// still asks.
+///
+/// `thinks` is what a render that asks nothing tells the template (`sampling.think`), and
+/// `support` is what the template does with the variables: together they say when such a render
+/// would repeat one that failed.
+///
+/// # Errors
+///
+/// As [`template_refused`] words the last failure. A render that got no answer is the last one.
+pub(super) fn render_without_what_fails(
+    mut render: impl FnMut(Option<infr_chat::Thinking>) -> anyhow::Result<String>,
+    thinking: Option<infr_chat::Thinking>,
+    thinks: bool,
+    support: impl FnOnce() -> Option<std::sync::Arc<infr_chat::ThinkingSupport>>,
+) -> anyhow::Result<(String, Option<infr_chat::Thinking>)> {
+    let mut e = match render(thinking) {
+        Ok(prompt) => return Ok((prompt, thinking)),
+        Err(e) => e,
+    };
+    let Some(mut tried) = thinking.filter(|_| is_template_error(&e)) else {
+        return Err(template_refused(e));
+    };
+    if matches!(tried, infr_chat::Thinking::On { effort: Some(_) }) {
+        tried = infr_chat::Thinking::On { effort: None };
+        match render(Some(tried)) {
+            Ok(prompt) => return Ok((prompt, Some(tried))),
+            Err(bare) => e = bare,
+        }
+    }
+    let plain = infr_chat::ThinkingVars::flag(thinks);
+    if !is_template_error(&e) || tried.vars(support().as_deref()) == plain {
+        return Err(template_refused(e));
+    }
+    let prompt = render(None).map_err(template_refused)?;
+    Ok((prompt, None))
 }
 
 /// A grammar the engine refused, as the [`infr_server::ParamError`] naming the request field at
@@ -446,11 +605,13 @@ pub(super) fn prepare_for_server(
     let prepared = prepare(be, messages, tools, tool_choice, params)?;
     let n = be.renderer().count_tokens(&prepared.prompt)?;
     let saturate = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let ignored_fields = prepared.ignored_fields.clone();
     Ok(infr_server::PreparedRequest::new(
         saturate(n),
         be.max_prompt_tokens().map(saturate),
         prepared,
-    ))
+    )
+    .ignoring(ignored_fields))
 }
 
 /// The OpenAI chat body for a caller that did not prepare the request: [`prepare`] it, then
@@ -500,6 +661,7 @@ pub(super) fn run_prepared(
         plan,
         call_format,
         declared,
+        ignored_fields: _,
     } = prepared;
     // The request's `max_tokens`/`max_completion_tokens` wins; `sampling.max_new` is the
     // server-side default for requests that don't set one (see `GenBackend::max_new_default`).
@@ -591,8 +753,19 @@ pub(super) fn run_prepared(
             mut constraint,
             calls,
         } => {
-            let mut stops = infr_server::StopMatcher::new(stop_sequences(params));
-            let mut reply = ConstrainedReply::new(calls, call_format);
+            // A harmony reply's headers are never matched: its reader tells them apart, from
+            // the header the prompt ends in on.
+            let harmony = call_format == infr_chat::OutputFormat::Harmony;
+            let watch = harmony.then(|| {
+                infr_chat::ChatStream::new(None, false, call_format).header_names(&declared)
+            });
+            let mut stops = ReplyStops::new(stop_sequences(params), watch);
+            stops.read_reasoning();
+            if let Some(prefill) = call_format.reply_prefill(&prompt) {
+                stops.opened_by_the_prompt(&prefill);
+            }
+            let mut reply =
+                ConstrainedReply::new(calls, call_format).single_call(params.single_tool_call);
             let stats = be
                 .generate(
                     &prompt,
@@ -600,10 +773,9 @@ pub(super) fn run_prepared(
                     Some(&mut constraint),
                     &req,
                     &mut |piece| {
-                        reply.push(
-                            &stops.push(&reply_piece(call_format, piece)),
-                            &mut *on_delta,
-                        );
+                        for run in stops.push(&reply_piece(call_format, piece), Vec::new()) {
+                            reply.push(&run.text, &mut *on_delta);
+                        }
                         if stops.hit() {
                             req.abort();
                         }
@@ -618,7 +790,9 @@ pub(super) fn run_prepared(
                     stats.n_gen
                 ));
             }
-            reply.push(&stops.flush(), &mut *on_delta);
+            for run in stops.flush() {
+                reply.push(&run.text, &mut *on_delta);
+            }
             let finish = if reply.finish(on_delta) {
                 infr_server::Finish::ToolCalls
             } else {
@@ -626,31 +800,40 @@ pub(super) fn run_prepared(
             };
             Ok(chat_outcome(finish, &stats, &req))
         }
-        Plan::Free { tools } => {
-            let mut stream = infr_chat::ChatStream::new(
-                tools,
-                infr_chat::thinking_enabled(be.renderer().engine_cfg()),
-                call_format,
-            );
+        Plan::Free { tools, thinking } => {
+            let splitter = |tools| {
+                infr_chat::ChatStream::new(tools, thinking, call_format)
+                    .single_call(params.single_tool_call)
+                    .header_names(&declared)
+            };
+            // A harmony reply's headers are never matched, so it needs the splitter too.
+            let harmony = call_format == infr_chat::OutputFormat::Harmony;
+            let watch = (params.stop_outside_reasoning || harmony).then(|| splitter(tools.clone()));
+            let mut stream = splitter(tools);
             // Stop sequences run on the RAW decoded text, BEFORE the reasoning/tool splitter — so
             // a stop string that spans two tokens still fires, and a partial stop prefix is held
             // back instead of being streamed out (see `StopMatcher`). A hit latches an abort on
             // THIS sequence's own `RequestCtx`, which its decode loop polls after the current
             // token. The matcher and the latch are both per-call locals, so N concurrent requests
-            // each stop on their OWN stop strings and nobody else's.
-            let mut stops = infr_server::LogprobStops::new(stop_sequences(params));
+            // each stop on their OWN stop strings and nobody else's. A request may ask that the
+            // reasoning be left out of the matching ([`ReplyStops`]).
+            let mut stops = ReplyStops::new(stop_sequences(params), watch);
+            if !params.stop_outside_reasoning {
+                stops.read_reasoning();
+            }
             let mut tokens = TokenEnds::default();
             // What the reader was given that no token wrote, and the bytes it was given past that.
             let mut opened = 0;
             let mut sent = 0;
             let stats = {
                 let od = &mut *on_delta;
-                // Template-prefilled thinking (the PROMPT ends with the `<think>` opener): inject
-                // a synthetic opener so the splitter emits the head as Reasoning deltas,
-                // mirroring `Chat::turn` — run and serve expose thinking identically.
-                if infr_chat::prompt_prefills_think(&prompt) {
-                    opened = "<think>".len();
-                    stream.push("<think>", &mut *od);
+                // What the PROMPT already opened of the reply (a `<think>`): inject it so the
+                // splitter emits the head as Reasoning deltas, mirroring `Chat::turn` — run and
+                // serve expose thinking identically.
+                if let Some(prefill) = call_format.reply_prefill(&prompt) {
+                    opened = prefill.len();
+                    stream.push(&prefill, &mut *od);
+                    stops.opened_by_the_prompt(&prefill);
                 }
                 let mut send =
                     |out: Vec<infr_server::TokenText>, od: &mut dyn FnMut(infr_chat::Delta)| {
@@ -676,6 +859,10 @@ pub(super) fn run_prepared(
                 send(stops.flush(), &mut *od);
                 stats
             };
+            // Not the finish reason: a deadline or a hang-up that cut the reply reads as `Stop`.
+            if !stats.natural_stop {
+                stream.cut_short();
+            }
             stream.finish(on_delta);
             // The tokens after the last piece: they completed no text.
             tokens.note(req.take_reply_tokens(), 0);
@@ -706,88 +893,6 @@ pub(super) fn unsupported_constraint(
         }
         .into(),
     )
-}
-
-/// Routes a `response_format` reply: content as it arrives, or — when the grammar let the model
-/// call tools and it did — calls, parsed once the reply ends. The grammar admits exactly those two
-/// shapes, so the first non-blank text decides which one this is.
-///
-/// Deliberately not `ChatStream`: its reasoning markers and bare-JSON call detection would misread
-/// a JSON answer that contains the text `<think>`, or happens to be shaped like a call.
-pub(super) struct ConstrainedReply {
-    /// `None` until the reply's first non-blank text decides; then whether it is calls. Decided
-    /// from the start when the grammar has no call branch.
-    calls: Option<bool>,
-    /// Text not yet sent: everything so far while undecided, the whole reply for calls.
-    held: String,
-    /// The declared tools the call block is parsed against (empty when the grammar has no call
-    /// branch, and then never consulted).
-    tools: infr_chat::ToolSchemas,
-    /// How the model writes the calls.
-    format: infr_chat::OutputFormat,
-}
-
-impl ConstrainedReply {
-    pub(super) fn new(
-        tools: Option<infr_chat::ToolSchemas>,
-        format: infr_chat::OutputFormat,
-    ) -> Self {
-        Self {
-            format,
-            calls: tools.is_none().then_some(false),
-            held: String::new(),
-            tools: tools.unwrap_or_default(),
-        }
-    }
-
-    pub(super) fn push(&mut self, text: &str, on_delta: &mut dyn FnMut(infr_chat::Delta)) {
-        if text.is_empty() {
-            return;
-        }
-        if self.calls == Some(false) {
-            on_delta(infr_chat::Delta::Content(text.to_string()));
-            return;
-        }
-        self.held.push_str(text);
-        if self.calls.is_some() {
-            return;
-        }
-        let head = self.held.trim_start();
-        let open = self.format.call_opener();
-        if head.starts_with(open) {
-            self.calls = Some(true);
-        } else if !open.starts_with(head) {
-            self.calls = Some(false);
-            on_delta(infr_chat::Delta::Content(std::mem::take(&mut self.held)));
-        }
-    }
-
-    /// Send what is held. Returns whether tool calls were sent. A call block that does not parse
-    /// (cut off by `max_tokens`) is sent as content, as an unforced reply's would be.
-    pub(super) fn finish(self, on_delta: &mut dyn FnMut(infr_chat::Delta)) -> bool {
-        if self.held.is_empty() {
-            return false;
-        }
-        if self.calls == Some(true) {
-            let (rest, calls) = self.format.parse_calls(&self.held, &self.tools);
-            if !calls.is_empty() {
-                if !rest.trim().is_empty() {
-                    on_delta(infr_chat::Delta::Content(rest));
-                }
-                for call in calls {
-                    on_delta(infr_chat::Delta::ToolCall {
-                        name: call.name,
-                        arguments: serde_json::to_string(&call.arguments)
-                            .expect("serde_json::Value always serializes"),
-                    });
-                }
-                return true;
-            }
-        }
-        let held = infr_chat::strip_markers(&self.held).into_owned();
-        on_delta(infr_chat::Delta::Content(held));
-        false
-    }
 }
 
 /// Why an unforced reply ended. `stop` is the request's stop sequence that fired, by its index. A

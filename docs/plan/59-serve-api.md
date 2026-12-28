@@ -2,7 +2,7 @@
 
 **Status:** approved by the owner 2026-12-26, decisions D1 to D4 included. The
 audit was made the same day against `8ba824481` and is folded in below. Slices 1
-to 6 are done; slice 7 is next. Its findings come from reading: confirm each
+to 9 are done; slice 10 is next. Its findings come from reading: confirm each
 with a failing test first.
 
 ## Goal
@@ -44,9 +44,6 @@ in August 2026. Images and audio wait for models that take them
 
 ## What the audit found
 
-**Gaps in today's routes.** `parallel_tool_calls: false` and `reasoning_effort`
-change what a correct reply is and are ignored without a word; honour both.
-
 **Facts the design rests on** (Claude Code's gateway docs, and `openai/codex` at
 `f8cc658`, read 2026-12-26):
 
@@ -72,8 +69,7 @@ change what a correct reply is and are ignored without a word; honour both.
   a tool result, results placed before text, reasoning that comes after text,
   and `sequence_number`.
 
-**What the engine lacks:** a thinking switch per request, the counts behind an
-over-long prompt and a limit of one tool call.
+**What the engine lacks:** the counts behind an over-long prompt.
 
 ## Slices
 
@@ -93,15 +89,16 @@ order; 6 and 7 can overlap 4 and 5; Responses needs 5 to 7 only.
    every route.
 6. **Engine (done):** the matched stop string, context full, reasoning tokens,
    the first-token signal.
-7. **Engine:** thinking and effort per request, one call at most; the chat
-   fields that use them.
-8. **Messages, not streamed,** `count_tokens`, and sign-in by `x-api-key`. A
-   route that admits a request and only counts its tokens must claim its
-   `RequestCount`, or it counts as cancelled. A deadline that fires as a stop
-   sequence ends the reply turns `Finish::StopSequence` into `Length`.
-9. **Messages streamed,** with early headers and pings.
-10. **Claude Code:** folding, attribution, tool references, recorded requests,
-    prefix-reuse tests, the guide.
+7. **Engine (done):** thinking and effort per request, one call at most; the
+   chat fields that use them.
+8. **Messages, not streamed,** `count_tokens`, and sign-in by `x-api-key`
+   **(done)**.
+9. **Messages streamed,** with early headers and pings **(done)**.
+10. **Claude Code:** attribution, `document` and `search_result` blocks and
+    folding later system messages, with reasoning a model cannot follow left
+    out, deferred tools and tool references, and prefix-reuse tests **(done)**;
+    the guide is begun, and `scripts/claude-code-check.py` checks a real client;
+    recorded requests as test fixtures are open.
 11. **`infr claude <model>`** (D3).
 12. **Responses, not streamed,** and both `input_tokens` routes.
 13. **Responses streamed,** Codex's recorded requests, the guide.

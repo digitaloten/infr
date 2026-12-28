@@ -1,6 +1,6 @@
 [package]
 name = "infr-server"
-description = "OpenAI-compatible HTTP server for the infr LLM inference engine"
+description = "HTTP server with the OpenAI and Anthropic APIs for the infr LLM inference engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -27,3 +27,4 @@ futures-util = "0.3"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+tokio = { workspace = true, features = ["test-util"] }

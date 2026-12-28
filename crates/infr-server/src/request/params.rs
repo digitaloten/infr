@@ -1,5 +1,9 @@
 //! The validated generation parameters of one request, and the checks on them.
 
+use std::borrow::Cow;
+
+use serde_json::Value;
+
 use super::logit_bias::parse_logit_bias;
 use super::*;
 
@@ -29,9 +33,32 @@ pub struct GenParams {
     pub top_logprobs: usize,
     /// Already normalised: empty strings dropped (an empty stop would fire on the first token).
     pub stop: Vec<String>,
+    /// Match [`stop`](Self::stop) only outside the reply's reasoning, as Anthropic's API does;
+    /// off, one written while the model reasons ends the reply too.
+    pub stop_outside_reasoning: bool,
     /// `None` for free text. Not sampling, but the same "what this request asked for" the rest of
     /// this struct carries to the generator.
     pub response_format: Option<ResponseFormat>,
+    /// The reply may make one tool call at most (`parallel_tool_calls: false`): the generator
+    /// sends the first complete call and drops any after it. Calls replayed in the history are
+    /// not limited by it.
+    pub single_tool_call: bool,
+    /// Where in the request's `tools` the ones stand that the reply may call and the prompt
+    /// must not list ([`prompt_tools`](Self::prompt_tools)): the conversation itself defines
+    /// them, as after a `tool_reference` of the Messages API. In ascending order.
+    pub unlisted_tools: Vec<usize>,
+    /// What the request asks of the model's reasoning. `None` leaves `sampling.think` in
+    /// charge.
+    pub thinking: Option<ThinkingAsk>,
+    /// The request is the Messages API's, whose clients send the same fields whatever the model:
+    /// a system message inside the conversation is folded into the turn beside it where the
+    /// chat template takes none there, and reasoning asked for that the model cannot give is
+    /// left out ([`PreparedRequest::ignoring`](crate::PreparedRequest::ignoring)) rather than
+    /// refused.
+    pub messages_api: bool,
+    /// The Messages API's `thinking` asked for reasoning beside an effort, which alone
+    /// [`thinking`](Self::thinking) names.
+    pub thinking_beside_effort: bool,
     /// Which client's prefix cache this request may use: the index of the API key it presented,
     /// when the prefix cache is kept apart per key; otherwise `None`, the one cache every request
     /// shares. An index, never the key, so nothing that logs or reports it can leak the token.
@@ -141,11 +168,38 @@ impl GenParams {
             logprobs,
             top_logprobs,
             stop,
+            // The Messages route's own, which sets them.
+            stop_outside_reasoning: false,
+            messages_api: false,
+            thinking_beside_effort: false,
             response_format: ResponseFormat::from_request(req.response_format.as_ref())?,
+            single_tool_call: parse_single_tool_call(req.parallel_tool_calls.as_ref())?,
+            unlisted_tools: Vec::new(),
+            thinking: super::thinking::parse(
+                req.reasoning_effort.as_ref(),
+                req.chat_template_kwargs.as_ref(),
+            )?,
             // Not the request's to say: the handler sets it from the key the request presented.
             tenant: None,
             stream: req.stream,
         })
+    }
+
+    /// The `tools` array the prompt lists: `tools`, the request's, without the
+    /// [`unlisted_tools`](Self::unlisted_tools).
+    pub fn prompt_tools<'a>(&self, tools: Option<&'a Value>) -> Option<Cow<'a, Value>> {
+        let tools = tools?;
+        let Some(all) = tools.as_array().filter(|_| !self.unlisted_tools.is_empty()) else {
+            return Some(Cow::Borrowed(tools));
+        };
+        let mut unlisted = self.unlisted_tools.iter().peekable();
+        let listed = all
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| unlisted.next_if(|&u| u == i).is_none())
+            .map(|(_, tool)| tool.clone())
+            .collect();
+        Some(Cow::Owned(Value::Array(listed)))
     }
 
     /// The `logit_bias` ids against the routed model's vocabulary: an id at or past `vocab` names
@@ -164,6 +218,18 @@ impl GenParams {
             }),
             None => Ok(()),
         }
+    }
+}
+
+/// Whether `parallel_tool_calls` limits the reply to one call: only `false` does.
+fn parse_single_tool_call(v: Option<&serde_json::Value>) -> Result<bool, ParamError> {
+    match v {
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(true)) => Ok(false),
+        Some(serde_json::Value::Bool(false)) => Ok(true),
+        Some(_) => Err(ParamError {
+            param: "parallel_tool_calls",
+            message: "parallel_tool_calls must be true or false".into(),
+        }),
     }
 }
 

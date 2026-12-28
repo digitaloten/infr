@@ -34,6 +34,16 @@ impl Finish {
             Self::ToolCalls => "tool_calls",
         }
     }
+
+    /// The reason to report when the request's deadline passed during the generation. A matched
+    /// stop sequence and a full context ended the reply by themselves and stay; anything else was
+    /// cut short, which a generator cannot tell from a stop of its own.
+    pub(crate) fn after_deadline(self) -> Self {
+        match self {
+            Self::StopSequence(_) | Self::ContextFull => self,
+            Self::Stop | Self::Length | Self::ToolCalls => Self::Length,
+        }
+    }
 }
 
 /// Generation backend the server drives — it never knows the model/GPU underneath. Implemented by
@@ -56,7 +66,8 @@ pub trait ChatGenerator: Send + Sync {
     ///
     /// * `tools` is the request's `tools` array as a borrowed [`serde_json::Value`] — passed by
     ///   reference so the generator parses the ONE it was already given instead of a
-    ///   `Value`→string→`Value` round-trip.
+    ///   `Value`→string→`Value` round-trip. These are the tools the reply may call; the prompt
+    ///   lists [`GenParams::prompt_tools`] of them.
     /// * `cancel` is a PER-REQUEST abort latch. The server sets it when the client hangs up
     ///   (streaming or not) or the request deadline fires; the generator must poll it in its
     ///   prefill AND decode loops and stop promptly so the GPU slot is freed rather than held to
@@ -221,6 +232,8 @@ pub struct PreparedRequest {
     /// The longest prompt the model accepts — what OpenAI's error calls the model's "maximum
     /// context length". `None` when the generator has no fixed limit or does not know it yet.
     pub context_length: Option<u32>,
+    /// The request fields preparation left out, which the server logs.
+    pub(crate) ignored_fields: Vec<&'static str>,
     state: Box<dyn std::any::Any + Send>,
 }
 
@@ -234,8 +247,18 @@ impl PreparedRequest {
         Self {
             prompt_tokens,
             context_length,
+            ignored_fields: Vec::new(),
             state: Box::new(state),
         }
+    }
+
+    /// The same request, prepared without the request's values of `fields`, which the model
+    /// cannot follow (see [`GenParams::messages_api`]). The server logs that once for each model
+    /// and field.
+    #[must_use]
+    pub fn ignoring(mut self, fields: Vec<&'static str>) -> Self {
+        self.ignored_fields = fields;
+        self
     }
 
     /// The state [`Self::new`] was given, or `None` when it is not a `T` — a request prepared by

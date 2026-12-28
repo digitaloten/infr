@@ -6,10 +6,11 @@ cfg_struct! {
     /// `infr serve` process-level knobs. Per-request sampling is NOT here — it stays on
     /// `RequestCtx`.
     ServeCfg / PartialServeCfg {
-        /// `INFR_API_KEYS`: the bearer tokens the HTTP API accepts, one per client (a "tenant"; see
-        /// `prefix_cache_per_key`). In the environment and `--set` a comma-separated list, in the
-        /// file a list. Unset, empty, or holding only empty entries means NO auth. An empty entry
-        /// among others is dropped, not a key that matches an empty token. Entries are trimmed.
+        /// `INFR_API_KEYS`: the keys the HTTP API accepts, as `Authorization: Bearer` or
+        /// `x-api-key`, one per client (a "tenant"; see `prefix_cache_per_key`). In the
+        /// environment and `--set` a comma-separated list, in the file a list. Unset, empty, or
+        /// holding only empty entries means NO auth. An empty entry among others is dropped, not
+        /// a key that matches an empty token. Entries are trimmed.
         api_keys: Option<Vec<String>> = None,
         /// `INFR_SERVE_PREFIX_CACHE_PER_KEY`: partition the KV prefix cache per API key, so a
         /// request reuses only a prefix cached by a request with the same key. Unset, the cache
@@ -65,8 +66,9 @@ cfg_struct! {
         /// checked.
         allowed_hosts: Option<Vec<String>> = None,
         /// `INFR_SERVE_SSE_KEEPALIVE_SECS`: how long a streamed reply may go quiet before the
-        /// server sends an SSE comment line, in seconds. `0` sends none; an interval past the
-        /// server's ceiling (`MAX_SSE_KEEPALIVE` in infr-server) is held to that ceiling.
+        /// server sends an SSE comment line, or on `/v1/messages` a `ping` event, in seconds. `0`
+        /// sends none; an interval past the server's ceiling (`MAX_SSE_KEEPALIVE` in infr-server)
+        /// is held to that ceiling.
         ///
         /// A long prefill or a grammar-forced tool call sends nothing until the first token, and a
         /// proxy with an idle timeout cuts a stream that has been silent too long. A comment line

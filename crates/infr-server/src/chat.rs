@@ -1,6 +1,7 @@
 //! The `/v1/chat/completions` handler and its non-streaming and streaming paths.
 
 use super::*;
+use crate::turn::{Part, Turn, run_turn};
 
 const ENDPOINT: Endpoint = Endpoint {
     route: "/v1/chat/completions",
@@ -38,6 +39,7 @@ pub async fn chat_completions_handler(
                 tool_choice,
             },
         ready,
+        ..
     } = admitted;
 
     if ctx.stream {
@@ -56,10 +58,10 @@ fn parse(req: &ChatRequest) -> Result<(GenParams, ChatPrompt), Failure> {
 
 /// What a chat request hands the generator besides its parameters: the messages, the `tools`
 /// array and the parsed `tool_choice`.
-struct ChatPrompt {
-    messages: Vec<ChatMessage>,
-    tools: Option<serde_json::Value>,
-    tool_choice: Option<ToolChoice>,
+pub struct ChatPrompt {
+    pub messages: Vec<ChatMessage>,
+    pub tools: Option<serde_json::Value>,
+    pub tool_choice: Option<ToolChoice>,
 }
 
 impl Prompt for ChatPrompt {
@@ -84,6 +86,7 @@ impl Prompt for ChatPrompt {
         Ok(prepared.map(|p| Counted {
             tokens: p.prompt_tokens,
             max: p.context_length,
+            ignored_fields: p.ignored_fields.clone(),
             ready: p,
         }))
     }
@@ -135,78 +138,40 @@ pub async fn non_streaming(
     params: GenParams,
     ctx: ReqCtx,
 ) -> Response {
-    let cid_blk = ctx.cid.clone();
-    let stats_blk = ctx.count.stats.clone();
     let want_logprobs = params.logprobs;
-
-    let ran = run_unary(&entry, &ctx, CHAT_INPUT, move |engine, cancel| {
-        let mut reasoning = String::new();
-        let mut content = String::new();
-        let mut tool_calls: Vec<OAIToolCall> = Vec::new();
-        let mut logprobs: Vec<infr_chat::TokenLogprob> = Vec::new();
-        // Per-request tally: plain locals, folded into the shared counters once at the end.
-        let mut tally = ReqTally::new();
-
-        let outcome = generate(
-            engine,
-            prepared,
-            &messages,
-            tools.as_ref(),
-            tool_choice.as_ref(),
-            &params,
-            cancel,
-            &mut |delta| {
-                tally.mark_first_delta();
-                match delta {
-                    Delta::Reasoning(t) => {
-                        tally.on_text_delta(&stats_blk);
-                        reasoning.push_str(&t);
-                    }
-                    Delta::Content(t) => {
-                        tally.on_text_delta(&stats_blk);
-                        content.push_str(&t);
-                    }
-                    Delta::ToolCall { name, arguments } => {
-                        let idx = tool_calls.len();
-                        tool_calls.push(OAIToolCall {
-                            index: idx,
-                            id: tool_call_id(&cid_blk, idx),
-                            kind: "function",
-                            function: OAIFunction { name, arguments },
-                        });
-                    }
-                    Delta::Logprob(t) => logprobs.push(t),
-                }
-            },
-        )?;
-
-        Ok((reasoning, content, tool_calls, logprobs, outcome, tally))
-    })
-    .await;
-    let ((reasoning, content, tool_calls, logprobs, outcome, tally), deadline_hit) = match ran {
-        Ok(ran) => ran,
+    let prompt = ChatPrompt {
+        messages,
+        tools,
+        tool_choice,
+    };
+    let turn = match run_turn(&entry, prepared, prompt, params, &ctx).await {
+        Ok(turn) => turn,
         Err(failure) => return openai_response(&failure),
     };
-    // A deadline hit is a TRUNCATION, not a failure: the client keeps the partial reply (a 500
-    // would throw away work it can use) and `finish_reason` says "length", which is OpenAI's
-    // reason for a completion that ran out of budget.
-    //
-    // It has to be decided here because the generator cannot know. From inside the decode loop,
-    // the latch we set is indistinguishable from any other abort, so it reports a clean
-    // `Finish::Stop` — and "stop" tells the client the model finished its thought, which would be
-    // a lie. Only the handler that armed the deadline knows it fired.
-    //
-    // A tool call still wins, as it does for every other reason: the call was emitted whole, and a
-    // client that gets `tool_calls` can act on it.
-    let finish = if !tool_calls.is_empty() {
-        Finish::ToolCalls
-    } else if deadline_hit && outcome.finish != Finish::ContextFull {
-        Finish::Length
-    } else {
-        outcome.finish
-    };
-    // Fold the request's tallies in ONCE, here, and log its completion line.
-    ctx.settle(&tally, outcome, finish);
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut tool_calls: Vec<OAIToolCall> = Vec::new();
+    for part in turn.parts {
+        match part {
+            Part::Reasoning(t) => reasoning.push_str(&t),
+            Part::Text(t) => content.push_str(&t),
+            Part::ToolCall { name, arguments } => {
+                let index = tool_calls.len();
+                tool_calls.push(OAIToolCall {
+                    index,
+                    id: tool_call_id(&ctx.cid, index),
+                    kind: "function",
+                    function: OAIFunction { name, arguments },
+                });
+            }
+        }
+    }
+    let Turn {
+        logprobs,
+        outcome,
+        finish,
+        ..
+    } = turn;
     let ReqCtx {
         cid,
         model_id,
@@ -225,7 +190,7 @@ pub async fn non_streaming(
                 content: if content.is_empty() {
                     None
                 } else {
-                    Some(content.clone())
+                    Some(content)
                 },
                 reasoning_content: if reasoning.is_empty() {
                     None
@@ -262,7 +227,7 @@ pub async fn streaming(
 ) -> Response {
     // The job's own copy: it runs on the blocking thread, past this borrow of `ctx`.
     let own = ctx.clone();
-    run_streamed(&entry, &ctx, move |mut job| {
+    run_streamed(&entry, &ctx, Wire::OPENAI, move |mut job| {
         let ReqCtx {
             cid,
             model_id,

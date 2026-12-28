@@ -4,14 +4,28 @@
 //! exposed the same way on every surface; a new reasoning format (e.g. channel markers) lands
 //! here once and everywhere at once.
 
+mod call_limit;
+mod harmony;
+mod marked;
 mod mistral;
 mod reasoning_tokens;
 pub mod think_gate;
 
+pub use call_limit::one_call_prefix;
+use call_limit::{CallLimit, partial_opener};
+use harmony::HarmonyStream;
+pub use harmony::parse_harmony;
+use marked::Marked;
 use mistral::MarkedStream;
-pub use mistral::parse_marked;
+pub use mistral::{parse_marked, parse_marked_first};
 
-use think_gate::{LEADING_WS, LeadingThink, ThinkGate, leading_think};
+use think_gate::{LEADING_WS, LeadingThink, THINK_OPEN, ThinkGate, leading_think};
+
+/// The most whitespace next to a reasoning block that stop sequences pass by: at a reply's start,
+/// where [`ChatStream::opening_len`] counts it as part of an opener still to come, and between a
+/// closer and the answer. A model writes a few line breaks in either place at most, so this leaves
+/// ample room, while a model stuck on them is soon stopped.
+pub const REASONING_WS_MAX_BYTES: usize = 64;
 
 /// Does this rendered prompt end with a `<think>` PREFILL (the template opened the reasoning
 /// block itself — Qwen3.5 style — so the model's output starts MID-reasoning with only
@@ -55,6 +69,9 @@ pub struct ChatStream {
     // been emitted.
     lead: Option<(usize, usize)>,
     sent_lead: usize,
+    /// The bytes of whitespace the reply starts with, as far as [`ChatStream::opening_len`] has
+    /// read them.
+    leading_ws: usize,
     // The whitespace the content emitted so far ends in (empty when it ends in a word), or `None`
     // before any content: what a removed call's leading gap is judged against.
     shown_gap: Option<String>,
@@ -78,9 +95,11 @@ pub struct ChatStream {
     reasoned: Ranges,
     /// How the model writes its calls ([`ChatStream::new`]).
     format: crate::OutputFormat,
-    /// Set from a Mistral-format reply's first control-token marker on ([`crate::markers`]): it
-    /// reads the rest of the reply.
-    marked: Option<MarkedStream>,
+    /// The reader of a reply marked with control tokens ([`crate::markers`]): a harmony reply's
+    /// from the start, a Mistral-format one's from its first marker on.
+    marked: Option<Marked>,
+    /// The calls the reply may still make ([`ChatStream::single_call`]).
+    calls: CallLimit,
 }
 
 use reasoning_tokens::Ranges;
@@ -273,6 +292,8 @@ impl ChatStream {
         thinking: bool,
         format: crate::OutputFormat,
     ) -> Self {
+        let marked = (format == crate::OutputFormat::Harmony)
+            .then(|| Marked::Harmony(HarmonyStream::new(tools.clone())));
         Self {
             raw: String::new(),
             sent_r: 0,
@@ -291,7 +312,40 @@ impl ChatStream {
             logprobs: Vec::new(),
             reasoned: Ranges::default(),
             format,
-            marked: None,
+            marked,
+            leading_ws: 0,
+            calls: CallLimit::default(),
+        }
+    }
+
+    /// With `single`, the reply makes one call at most: the first complete one. Later ones are
+    /// dropped, a call started after it and not finished included, while the text between and
+    /// after them stays content.
+    #[must_use]
+    pub fn single_call(mut self, single: bool) -> Self {
+        self.calls.single = single;
+        if let Some(Marked::Harmony(harmony)) = &mut self.marked {
+            harmony.calls.single = single;
+        }
+        self
+    }
+
+    /// The tools the request declares, callable or not. Their names lengthen what a harmony
+    /// header may be, and nothing else: a call's header holds one, which is otherwise read as
+    /// text past a bound.
+    #[must_use]
+    pub fn header_names(mut self, declared: &crate::ToolSchemas) -> Self {
+        if let Some(Marked::Harmony(harmony)) = &mut self.marked {
+            harmony.header_names(declared);
+        }
+        self
+    }
+
+    /// Tells the reader that the reply it is about to [`finish`](Self::finish) was stopped
+    /// before the model ended it: a call whose arguments had not begun is then none.
+    pub fn cut_short(&mut self) {
+        if let Some(Marked::Harmony(harmony)) = &mut self.marked {
+            harmony.cut = true;
         }
     }
 
@@ -318,6 +372,11 @@ impl ChatStream {
                     self.push_plain(piece, logprobs, on_delta);
                 }
             }
+            crate::OutputFormat::Harmony => {
+                if let Some(marked) = &mut self.marked {
+                    marked.push(piece, logprobs, on_delta);
+                }
+            }
         }
     }
 
@@ -341,7 +400,9 @@ impl ChatStream {
             }
             self.emit(true, on_delta);
             self.logprobs.clear();
-            self.marked = Some(MarkedStream::new(self.tools.clone(), self.raw.len()));
+            let mut marked = MarkedStream::new(self.tools.clone(), self.raw.len());
+            marked.calls = self.calls;
+            self.marked = Some(Marked::Mistral(marked));
         }
         if let Some(marked) = &mut self.marked {
             marked.push(piece, logprobs, on_delta);
@@ -375,6 +436,72 @@ impl ChatStream {
 
     pub fn push(&mut self, piece: &str, on_delta: &mut dyn FnMut(Delta)) {
         self.push_with_logprobs(piece, Vec::new(), on_delta);
+    }
+
+    /// Whether the reply is read as harmony, so that its raw text is protocol and no text of it
+    /// can be shown as it is.
+    #[must_use]
+    pub fn is_harmony(&self) -> bool {
+        self.format == crate::OutputFormat::Harmony
+    }
+
+    /// Whether the text pushed so far ends inside text of the reply, not the header of a harmony
+    /// message: stop sequences read nothing else.
+    #[must_use]
+    pub fn in_message(&self) -> bool {
+        match &self.marked {
+            Some(Marked::Harmony(harmony)) => harmony.in_message(),
+            Some(Marked::Mistral(_)) | None => true,
+        }
+    }
+
+    /// Whether the text pushed so far ends inside a reasoning block: one is open and its closer
+    /// has not arrived whole.
+    #[must_use]
+    pub fn in_reasoning(&self) -> bool {
+        if let Some(marked) = &self.marked {
+            return marked.in_reasoning();
+        }
+        if channel_thought_head(&self.raw).is_some() {
+            return self.cur_final.off.is_none();
+        }
+        self.think_gate.opened_at().is_some() && self.cur_think_close.off.is_none()
+    }
+
+    /// How many bytes at the end of the text pushed so far may yet turn out to open a reasoning
+    /// block: an opener that has not arrived whole and, where it would open the reply, the
+    /// whitespace before it, up to [`REASONING_WS_MAX_BYTES`] of it. Zero once a block has
+    /// opened.
+    #[must_use]
+    pub fn opening_len(&mut self) -> usize {
+        if self.marked.is_some()
+            || self.think_gate.opened_at().is_some()
+            || channel_thought_head(&self.raw).is_some()
+        {
+            return 0;
+        }
+        // Only what came since the last call is walked: the reply's leading whitespace once.
+        let rest = self.raw[self.leading_ws..].trim_start_matches(LEADING_WS);
+        self.leading_ws = self.raw.len() - rest.len();
+        if THINK_OPEN.starts_with(rest) {
+            return if self.leading_ws <= REASONING_WS_MAX_BYTES {
+                self.raw.len()
+            } else {
+                rest.len()
+            };
+        }
+        if CHANNEL_THOUGHT.iter().any(|m| m.starts_with(&self.raw)) {
+            return self.raw.len();
+        }
+        if !self.thinking {
+            return 0;
+        }
+        // With thinking on a block may open later in the reply.
+        let (raw, opener) = (self.raw.as_bytes(), THINK_OPEN.as_bytes());
+        (1..opener.len())
+            .rev()
+            .find(|&n| raw.ends_with(&opener[..n]))
+            .unwrap_or(0)
     }
 
     /// Flush the held-back tails (no marker can still be forming) and settle every stretch that
@@ -438,7 +565,7 @@ impl ChatStream {
     fn emit_with(&mut self, final_flush: bool, out: &mut Sink<'_>) {
         const TO: &str = "<think>";
         const TC: &str = "</think>";
-        // Channel-format head (E2B/gpt-oss: `<|channel>thought…<channel|>answer`): reasoning runs
+        // Gemma 4's channel-format head (`<|channel>thought…<channel|>answer`): reasoning runs
         // from after the thought marker to the final-answer marker, content after it. While the
         // head could still be a forming marker, hold everything back.
         const FINAL: &str = "<channel|>";
@@ -507,9 +634,15 @@ impl ChatStream {
                     false,
                     out,
                     stop,
+                    &mut self.calls,
                 );
                 self.sent_lead = end;
             }
+        }
+        // A cut-off call past the one allowed runs to the end of the reply: all from there on is
+        // its text, what reads as reasoning included.
+        if self.calls.is_cut() {
+            return;
         }
         // Reasoning region: between `<think>` and `</think>` (or end, while still thinking).
         if let Some(to) = think_open {
@@ -538,6 +671,7 @@ impl ChatStream {
         let tool_open = self.tool_open_at(cs, final_flush).filter(|&t| t >= cs);
         let (c_end, hold) = match tool_open {
             Some(t) => (t, false),
+            None if final_flush && self.calls.is_spent() => (self.cut_off_call(cs), false),
             None => (self.raw.len(), !final_flush),
         };
         let from = cs + self.sent_c;
@@ -554,7 +688,18 @@ impl ChatStream {
                 true,
                 out,
                 t,
+                &mut self.calls,
             );
+        }
+    }
+
+    /// Where a call that the reply's end cut off begins in the content region at `cs`, which no
+    /// opener holds: a JSON object the region opens with and leaves open, or the start of an
+    /// opener at its very end. The buffer's length when there is neither.
+    fn cut_off_call(&self, cs: usize) -> usize {
+        match self.bare.head {
+            BareHead::Open(at) if self.bare.cs == Some(cs) => at,
+            _ => cs + partial_opener(&self.raw[cs..]),
         }
     }
 }
@@ -574,6 +719,9 @@ struct Rules<'a> {
 /// [`crate::parse_hermes_tool_calls`]) — nothing the model wrote is dropped, and a stretch with no
 /// call is emitted byte for byte.
 ///
+/// Where `limit` allows the reply one call, the calls after it are removed too. A call started
+/// after it and not finished ends the reply where it starts ([`CallLimit::sendable`]).
+///
 /// Whitespace is touched only at an edge a removed call left (between two calls the parser itself
 /// leaves one gap). A call that opens a text span leaves the gap after it judged against what the
 /// reader already has (`shown_gap`, kept up to date here): nothing shown yet, or a gap there
@@ -586,13 +734,18 @@ fn settle_held(
     at_end: bool,
     out: &mut Sink<'_>,
     base: usize,
+    limit: &mut CallLimit,
 ) {
     let Rules { tools, thinking } = rules;
     let mut fired = Vec::new();
     let spans = reasoning_spans(held, thinking);
+    let count = spans.len();
     // Only the stretch's last text span can end the reply; an earlier one is followed by more.
     let last_text = spans.iter().rposition(|s| matches!(s, Span::Text(..)));
     for (i, span) in spans.into_iter().enumerate() {
+        if limit.is_cut() {
+            break;
+        }
         let (at, text) = match span {
             Span::Reasoning(off, r) => {
                 if !r.is_empty() {
@@ -603,6 +756,8 @@ fn settle_held(
             }
             Span::Text(off, t) => (base + off, t),
         };
+        let sendable = limit.sendable(text, tools, at_end && i + 1 == count);
+        let text = &text[..sendable];
         // Each model replies in its own dialect, so the parser tries every one: hermes JSON,
         // qwen3.5/3.6 XML, gemma pipe-marker and llama3 bare JSON. It records where kept bytes
         // came from only when there are entries to place.
@@ -619,7 +774,13 @@ fn settle_held(
             crate::tools::parse_any_tool_calls_traced::<crate::tools::Origins>(text, tools)
         };
         let content = if calls.is_empty() {
-            // Emitted verbatim, so the entries of the tokens it holds ride it.
+            // Emitted verbatim, so the entries of the tokens it holds ride it. Before a call
+            // that cut the reply it ends the reply, and takes no gap with it.
+            let text = if limit.is_cut() {
+                text.trim_end()
+            } else {
+                text
+            };
             if !text.is_empty() {
                 emit_logprobs(out, |s| s.start < at + text.len() && s.end > at);
             }
@@ -639,7 +800,7 @@ fn settle_held(
                     lo = gap.len();
                 }
             }
-            if at_end && closes_with_cut && Some(i) == last_text {
+            if limit.is_cut() || (at_end && closes_with_cut && Some(i) == last_text) {
                 hi = lo + clean.text[lo..].trim_end().len();
             }
             // The parser only removes text and rewrites whitespace at a cut, and it traces where
@@ -669,7 +830,7 @@ fn settle_held(
             note_shown(shown_gap, content);
             (out.on_delta)(Delta::Content(content.to_owned()));
         }
-        fired.extend(calls);
+        fired.extend(calls.into_iter().filter(|_| limit.admit()));
     }
     // The rest of the stretch is reasoning, markers or calls, none of which is content. A group
     // that runs on past the stretch's end stays for the content it may still reach.
@@ -734,6 +895,15 @@ enum Span<'a> {
 /// included). With `thinking` off only a `<think>` the text opens with is one, and nothing after
 /// its `</think>` is ([`ThinkGate`] follows the same rule).
 fn reasoning_spans(text: &str, thinking: bool) -> Vec<Span<'_>> {
+    spans_over(&mut crate::tools::CallBlocks::new(text), text, thinking)
+}
+
+/// [`reasoning_spans`] over the tool-call blocks of `text`, read once for all its spans.
+fn spans_over<'a>(
+    blocks: &mut crate::tools::CallBlocks<'_>,
+    text: &'a str,
+    thinking: bool,
+) -> Vec<Span<'a>> {
     const TO: &str = think_gate::THINK_OPEN;
     const TC: &str = "</think>";
     let mut out = Vec::new();
@@ -749,11 +919,11 @@ fn reasoning_spans(text: &str, thinking: bool) -> Vec<Span<'_>> {
             }
         } else {
             match leading_object(&text[at..]) {
-                Leading::Closed(end) => think_outside_calls(text, at + end),
+                Leading::Closed(end) => think_outside_calls(blocks, text, at + end),
                 Leading::Unclosed(open) => {
                     text[at + open + 1..].find(TO).map(|o| at + open + 1 + o)
                 }
-                Leading::No => think_outside_calls(text, at),
+                Leading::No => think_outside_calls(blocks, text, at),
             }
         };
         let Some(o) = opener else { break };
@@ -791,40 +961,31 @@ fn leading_object(text: &str) -> Leading {
         .map_or(Leading::Unclosed(lo), Leading::Closed)
 }
 
-/// The first `<think>` in `text[from..]` that no tool-call block that closes contains.
-fn think_outside_calls(text: &str, mut from: usize) -> Option<usize> {
-    use crate::tools::{HERMES_CLOSE, HERMES_OPEN, TC_CLOSE, TC_OPEN, pipe_block_end};
+/// The first `<think>` in `text[from..]` that no tool-call block that closes contains. `blocks`
+/// are those of `text`, and `from` never goes back from one call to the next.
+fn think_outside_calls(
+    blocks: &mut crate::tools::CallBlocks<'_>,
+    text: &str,
+    mut from: usize,
+) -> Option<usize> {
     const TO: &str = think_gate::THINK_OPEN;
     loop {
-        let rest = &text[from..];
-        let think = from + rest.find(TO)?;
-        let hermes = rest.find(HERMES_OPEN).map(|at| (from + at, false));
-        let pipe = rest.find(TC_OPEN).map(|at| (from + at, true));
-        let opener = [hermes, pipe].into_iter().flatten().min();
-        let Some((at, is_pipe)) = opener.filter(|&(at, _)| at < think) else {
+        let think = from + text[from..].find(TO)?;
+        let Some(block) = blocks.next(from).filter(|b| b.at < think) else {
             return Some(think);
         };
-        let (body, end) = if is_pipe {
-            let body = at + TC_OPEN.len();
-            (body, pipe_block_end(text, body).map(|c| c + TC_CLOSE.len()))
-        } else {
-            let body = at + HERMES_OPEN.len();
-            let end = text[body..]
-                .find(HERMES_CLOSE)
-                .map(|c| body + c + HERMES_CLOSE.len());
-            (body, end)
-        };
-        match end {
+        match block.end {
             // The block closes: its text, `<think>` included, is the call's.
             Some(end) => from = end,
             // No closer: judged from its opener on.
-            None => return text[body..].find(TO).map(|t| body + t),
+            None => return text[block.body..].find(TO).map(|t| block.body + t),
         }
     }
 }
 
-/// The heads that put a reply in the channel format (E2B/gpt-oss): reasoning after the thought
-/// marker, the answer after `<channel|>`.
+/// The heads that put a reply in Gemma 4's channel format (E2B, DiffusionGemma): reasoning after
+/// the thought marker, the answer after `<channel|>`. Harmony is another format
+/// ([`crate::OutputFormat::Harmony`]).
 const CHANNEL_THOUGHT: [&str; 2] = ["<|channel|>thought", "<|channel>thought"];
 
 /// The length of the channel-format head `raw` starts with, or `None` for any other reply. THE test

@@ -49,6 +49,8 @@ pub struct Counted<T> {
     pub tokens: u32,
     /// The longest prompt the model accepts, where it is known.
     pub max: Option<u32>,
+    /// The request fields preparation left out, which the model cannot follow.
+    pub ignored_fields: Vec<&'static str>,
     pub ready: T,
 }
 
@@ -60,6 +62,8 @@ pub struct Admitted<P: Prompt> {
     pub prompt: P,
     /// `None` where nothing was prepared.
     pub ready: Option<P::Ready>,
+    /// The prompt's tokens as preparation counted them; `None` where it did not.
+    pub prompt_tokens: Option<u32>,
 }
 
 /// Admit the request `parsed`, the route's reading of its fields or the fault it found in them.
@@ -115,8 +119,16 @@ pub async fn admit<P: Prompt>(
         .as_ref()
         .ok()
         .and_then(|c| c.as_ref().map(|c| c.tokens));
+    if let Ok(Some(counted)) = &counted {
+        for field in &counted.ignored_fields {
+            entry.warn_ignored(field);
+        }
+    }
     let checked = counted.and_then(|counted| {
-        let Some(Counted { tokens, max, ready }) = counted else {
+        let Some(Counted {
+            tokens, max, ready, ..
+        }) = counted
+        else {
             return Ok(None);
         };
         if let Some(fault) = prompt.count_fault(tokens) {
@@ -152,6 +164,7 @@ pub async fn admit<P: Prompt>(
             params,
             prompt,
             ready,
+            prompt_tokens,
         }),
         Err(e) => {
             ctx.count.failed();

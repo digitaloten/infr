@@ -39,6 +39,7 @@ impl Prompt for TextPrompt {
             .map(|(tokens, max)| Counted {
                 tokens,
                 max,
+                ignored_fields: Vec::new(),
                 ready: (),
             }))
     }
@@ -143,6 +144,9 @@ impl CompletionRequest {
             stream: self.stream,
             tools: None,
             tool_choice: None,
+            parallel_tool_calls: None,
+            reasoning_effort: None,
+            chat_template_kwargs: None,
             max_tokens: self.max_tokens,
             max_completion_tokens: None,
             temperature: self.temperature,
@@ -362,8 +366,8 @@ async fn non_streaming(
         Err(failure) => return openai_response(&failure),
     };
     // A deadline hit is a truncation, as on the chat route: the generator saw only an abort.
-    let finish = if deadline_hit && outcome.finish != Finish::ContextFull {
-        Finish::Length
+    let finish = if deadline_hit {
+        outcome.finish.after_deadline()
     } else {
         outcome.finish
     };
@@ -400,7 +404,7 @@ async fn streaming(
 ) -> Response {
     // The job's own copy: it runs on the blocking thread, past this borrow of `ctx`.
     let own = ctx.clone();
-    run_streamed(&entry, &ctx, move |mut job| {
+    run_streamed(&entry, &ctx, Wire::OPENAI, move |mut job| {
         let ReqCtx {
             cid,
             model_id,

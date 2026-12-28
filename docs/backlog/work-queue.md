@@ -23,7 +23,7 @@ free machine takes its highest item.
 
 1. **Accuracy.**
    - [`mx550-bonsai2-decode-bound`](mx550-bonsai2-decode-bound.md) (closes with
-     plan 23's S9 switch of the MX550 and the RX 7900 XTX);
+     plan 23's S9 switch of the MX550, the RX 7900 XTX and the Raphael);
    - [`qwen3-deep-int8-kl-mean`](qwen3-deep-int8-kl-mean.md),
      [`qwen3-ub32-prefill-rdna3`](qwen3-ub32-prefill-rdna3.md);
    - [`mla-sg-batch-order`](mla-sg-batch-order.md) (RADV checks and timing of
@@ -66,7 +66,7 @@ free machine takes its highest item.
 
 **Beside the model work** (owner, 2026-12-26):
 [plan 59](../plan/59-serve-api.md), the OpenAI and Anthropic APIs in
-`infr serve`, on infr-windows-9060xt from slice 7 on.
+`infr serve`, on infr-windows-9060xt from slice 10 on.
 
 **Who takes what** (owner, 2026-12-27; the rules are in
 [`AGENTS.md`](../../AGENTS.md), "Agent Orchestration and Workload"). The number
@@ -107,7 +107,7 @@ of coders is a start: each session adjusts it to what its machine carries.
   S9); [`experimental-int8-kq-warp`](experimental-int8-kq-warp.md);
   [`xe1-verify-subgroup-width`](xe1-verify-subgroup-width.md);
   [`int8-tests-other-cards`](int8-tests-other-cards.md).
-- **infr-windows-9060xt:** plan 60's S7; plan 59 from slice 7 on;
+- **infr-windows-9060xt:** plan 60's S7; plan 59 from slice 10 on;
   [`amdwin-gates-owed`](amdwin-gates-owed.md) and
   [`amdwin-big-moe-gates`](amdwin-big-moe-gates.md);
   [`amdwin-int8-decode-drift`](amdwin-int8-decode-drift.md);

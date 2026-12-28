@@ -1,8 +1,17 @@
 # The HTTP server
 
-Reference for `infr serve`, the OpenAI-compatible HTTP API: routes, request
-fields, `logprobs`, authentication and the status endpoints. The flags and the
-`[serve]` configuration keys are in [config.md](config.md).
+Reference for `infr serve`, its OpenAI-compatible HTTP API and the Anthropic
+Messages API beside it: routes, request fields, `logprobs`, authentication and
+the status endpoints. The flags and the `[serve]` configuration keys are in
+[config.md](config.md).
+
+## Which endpoint?
+
+- **[`/v1/messages`](#messages-the-anthropic-api):** apps built on Anthropic's
+  SDKs.
+- **`/v1/chat/completions`:** most other tools (hrdr, opencode, frameworks), and
+  infr's extra [sampling fields](#request-fields).
+- **[`/v1/completions`](#v1completions):** raw text and fill-in-the-middle.
 
 ## Quick start
 
@@ -59,6 +68,61 @@ renders those.
 
 The `mistral3` architecture does not load yet, so this applies to these
 templates on a supported architecture.
+
+### Harmony format
+
+A model is read as harmony's (gpt-oss) when its chat template writes
+`<|start|>`, `<|channel|>` and `<|message|>` and its vocabulary has them
+(`OutputFormat::Harmony`). A reply is messages of a header and a body,
+`<|start|>ROLE<|channel|>CHANNEL<|message|>BODY<|end|>`; it ends at `<|return|>`
+or `<|call|>`, never at `<|end|>`.
+
+| Message                                                     | Goes out as         |
+| ----------------------------------------------------------- | ------------------- |
+| channel `analysis`                                          | `reasoning_content` |
+| `final`, a `commentary` with no recipient, another, or none | content             |
+| `to=functions.NAME`, in the role or the channel header      | a tool call         |
+| a call that cannot be made (below), a role not `assistant`  | `reasoning_content` |
+| no marker in the whole reply                                | content             |
+| text ahead of the first marker that is no role or recipient | content             |
+| a header its message marker never closes                    | nothing (below)     |
+
+A header that never closes is dropped. One that runs past 256 bytes and the
+longest declared tool name together is content from there. A call with an empty
+body has the arguments `{}`, except where the reply was cut off (by
+`max_tokens`, a stop sequence, the context, the deadline or a hang-up) before
+any came.
+
+A call cannot be made when the request offers no tools (or `tool_choice` is
+`"none"`), the recipient is neither a function nor a declared tool (a built-in
+such as `python`), or the arguments are not one whole JSON object, as in a reply
+cut by `max_tokens`. No header or marker is part of anything sent: the markers
+are control tokens, decoded to U+FDD5 to U+FDDB as [Mistral's](#mistrals-format)
+are, and stop sequences read the messages' bodies only (the reasoning too on the
+chat route, not on `/v1/messages`), and not the text ahead of the first marker.
+`/v1/completions` is raw text with the markers left out, headers' words
+included. Piped `infr run` prints the reasoning, a blank line and the answer.
+
+The prompt is the template's, as llama.cpp renders it: an assistant message's
+`reasoning_content` is its `thinking` (and `content` is dropped from one that
+made calls), `reasoning_effort` defaults to `medium`, and a tool with no
+`description` gets an empty one. `low`, `medium` and `high` are the template's
+levels; `minimal`, `xhigh` and `max` are written into the prompt as sent.
+Reasoning cannot be switched off (`none` is a `400`). One difference from
+llama.cpp: gpt-oss's template renders a message's first call alone (a probe
+render tells), so a history message with several `tool_calls` becomes one
+message per call, each with its result. The template also leaves out a `system`
+message after the first: `/v1/messages` folds it into the turn beside it
+(below), and `/v1/chat/completions` sends the history as it is, so it is lost
+there. LLM-jp 4.1's dialect of harmony is not read as harmony.
+
+The model makes one call per reply (`<|call|>` ends it), so
+`parallel_tool_calls` changes nothing. A forced `tool_choice` primes
+`<|channel|>commentary to=functions.` and constrains the name, `json` and the
+arguments; a `response_format` primes `<|channel|>final<|message|>`, or with
+callable tools constrains a `final` message or one call. Both skip the
+`analysis` channel, as other formats skip reasoning there. A tool name that is
+empty or holds whitespace answers `400` naming `tools` where a grammar is built.
 
 ## Chat templates
 
@@ -306,9 +370,10 @@ DiffusionGemma apply none of `logit_bias`, `min_p`, `logprobs` and the
 penalties, so a request with one active answers `400` naming it. `n` above 1 is
 not supported and answers `400`. So does a conversation the model's chat
 template refuses with `raise_exception` (roles that do not alternate, a system
-message it forbids): it answers `400` naming `messages`, with the template's
-message. A message with `role: "developer"` is mapped to `"system"` before
-rendering unless the model's chat template uses `<|channel|>` markers, so
+message it forbids): it answers `400` naming `messages`, with the start of the
+template's message ([reasoning per request](#reasoning-per-request) says what of
+it is repeated). A message with `role: "developer"` is mapped to `"system"`
+before rendering unless the model's chat template uses `<|channel|>` markers, so
 templates that only render `system`, `user`, `assistant` and `tool` do not
 silently drop developer instructions. A message `content` is a string, an array
 of `text` parts (an assistant turn's `refusal` part too) or `null`; an
@@ -346,10 +411,24 @@ correct reply is: `store` (nothing is stored), `prediction`, `verbosity`,
 `service_tier`, `prompt_cache_key`, `prompt_cache_options`,
 `prompt_cache_retention`, `metadata`, `user`, `safety_identifier` and
 `stream_options.include_obfuscation`; `reasoning_content` is read on messages,
-and `cache_control` on messages and content parts is ignored.
-`parallel_tool_calls` and `reasoning_effort` are ignored too, for now: a reply
-may carry several tool calls, and reasoning follows `sampling.think`.
-llama.cpp's `grammar` is not supported either.
+and `cache_control` on messages and content parts is ignored. llama.cpp's
+`grammar` is not supported either.
+
+`parallel_tool_calls: false` limits a reply to one tool call. Absent, `null` or
+`true` a reply may carry several, and a value that is not a bool answers `400`.
+The first complete call is sent; where the dialects mix, "first" takes Hermes
+calls before pipe calls (see [Streamed tool calls](#streamed-tool-calls)). Later
+ones are dropped, while text the model wrote between or after them stays in
+`content`, as does a later block that closes but does not parse as a call, with
+its markup. A call started after the first and not finished ends the reply where
+it starts: nothing from there on is sent, what reads as reasoning included. So
+does a `{` left open at the start of the text after `</think>`, once a call was
+made. A Mistral reply marked with control tokens differs: a marker that
+interrupts a later call drops that call and the reply is read on from a marker
+that starts something (`[THINK]`, `[TOOL_CALLS]`). Prose that quotes a bare
+`<tool_call>` or `<|tool_call>` after the first call reads as such a call.
+Generation is not stopped at the first call, so `usage` counts the dropped
+calls' tokens. The calls replayed in `messages` are not limited.
 
 On `/v1/completions` the chat-only fields above are not part of the request and
 are ignored.
@@ -358,6 +437,73 @@ are ignored.
 (`sampling.max_new`), not llama.cpp's "until the context is full": an unbounded
 reply is what the default budget exists to prevent (see the `max_tokens` field's
 doc comment in `crates/infr-server/src/request.rs`).
+
+### Reasoning per request
+
+A chat request can say whether the model reasons, and how hard, whatever
+`sampling.think` says; `/v1/completions` ignores both fields. What a model
+cannot follow is refused on the chat route, as below; the
+[Messages API](#messages-the-anthropic-api) leaves it out.
+
+| Field                                  | Values                                                                     |
+| -------------------------------------- | -------------------------------------------------------------------------- |
+| `reasoning_effort`                     | `null`, `"none"` (off), `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `chat_template_kwargs.enable_thinking` | `null`, `true`, `false`                                                    |
+
+Any other key of `chat_template_kwargs` that asks for something is refused by
+name, as an unsupported parameter.
+
+The request's values reach the chat template as `enable_thinking` and
+`reasoning_effort`. What a template does with them is learnt once, by rendering
+it with each value, never from the model's name. A level the template takes is
+accepted, which does not mean that it changes the reply: a template may ignore
+it.
+
+A model **does not reason** where nothing points to it: its vocabulary has no
+`<think>` or `[THINK]`, and it has no template, or one that was probed and
+mentions neither thinking nor reasoning.
+
+`"none"` or `enable_thinking: false` on a free reply:
+
+- the template shows how it is switched off (by the flag, or by `none` as the
+  effort): it is told so;
+- the template reads the level and shows no way to be told (gpt-oss): `400`;
+- otherwise it is accepted, since clients send `none` by default. A prompt that
+  ends inside a reasoning block has that block closed, empty, which stops the
+  reasoning of such a template. Where the template reads neither variable
+  (granite-3.3, Kimi-K2-Thinking), or how it is switched off is not known (it
+  raises on `none`, or writes only part of the level), it **may have no
+  effect**: a reasoning block that opens the reply is still returned as
+  `reasoning_content`, counted in `reasoning_tokens`, so read the reply.
+
+A level (`minimal` to `max`) on a model that does not reason answers `400` with
+a message holding `unsupported parameter: reasoning_effort` (`"none"` and `null`
+are accepted). `enable_thinking: true` there is accepted and changes nothing:
+the prompt is as `sampling.think` has it.
+
+A bad value answers `400` with `param`, and its body never holds "unsupported
+parameter" or a phrase like it, so that a client which drops a refused field
+does not drop this one: an unknown string or type, the two fields contradicting
+each other, and a level the template raises on. The last names the levels the
+template takes, or repeats the start of the template's own message where they
+are not told apart. A level the probe did not see refused (below) is refused the
+same way when the template raises on the request's own messages and renders them
+without it.
+
+A template that raises on the messages whatever level it is told answers `400`
+with `param` `messages`. Every message of a template's own is sent as one line
+of up to 512 characters, a cut one ending in `…`, and left out where it holds
+one of those phrases.
+
+With a forced `tool_choice` or a `response_format` the fields are checked the
+same way, except that no switch is needed: such a reply is rendered with
+thinking off.
+
+The probe's conversation is a single user message. It does not see a
+conversation that overrides the switch itself (SmolLM3 with `/no_think` in its
+system message), or a level a template reads only with tools or on a later turn.
+A template with its own word for off (tencent-Hy3's `no_think`, which is also
+its default) cannot be told that word.
 
 ## How a reply ended
 
@@ -396,9 +542,10 @@ were inside the reply's reasoning, the markers that open and close it left out:
 `completion_tokens_details` is left off a reply without reasoning, and off every
 `/v1/completions` reply, which is raw text. The count covers reasoning marked by
 `<think>` (a block the template opened included, and one the limit cut off), by
-Mistral's `[THINK]` tokens and by channel markers. A stop sequence that fires
-inside the reasoning is cut off the reply, and its tokens count; so do those of
-one that is itself the closing marker (`</think>`).
+Mistral's `[THINK]` tokens, by Gemma 4's channel markers and by harmony's
+`analysis` channel. A stop sequence that fires inside the reasoning is cut off
+the reply, and its tokens count; so do those of one that is itself the closing
+marker (`</think>`).
 
 ## Control-token text in messages
 
@@ -493,15 +640,16 @@ A forced `tool_choice` (`"required"` or a named function) that runs out of
 and no `tool_calls`, so read `finish_reason` before trusting that a call came
 back.
 
-A forced `tool_choice` is rendered with thinking off, whatever `sampling.think`
-or `--think` says, so no reasoning comes back with the call. A `response_format`
-reply is rendered the same way, because its grammar constrains the whole reply
-and does not model the reasoning markers. A forced prompt ends in the format's
-call opener (`<tool_call>`, or [Mistral's](#mistrals-format) `[TOOL_CALLS]`),
-which on a template that prefills `<think>` would sit inside an unclosed
-reasoning block. Declined: letting the model reason first and constraining only
-what follows, as llama.cpp's server does, because that needs a per-template
-reasoning parser this crate does not have.
+A forced `tool_choice` is rendered with thinking off, whatever `sampling.think`,
+`--think` or the [request's fields](#reasoning-per-request) say, so no reasoning
+comes back with the call. A `response_format` reply is rendered the same way,
+because its grammar constrains the whole reply and does not model the reasoning
+markers. A forced prompt ends in the format's call opener (`<tool_call>`,
+[Mistral's](#mistrals-format) `[TOOL_CALLS]`, or [harmony's](#harmony-format)
+call header), which on a template that prefills `<think>` would sit inside an
+unclosed reasoning block. Declined: letting the model reason first and
+constraining only what follows, as llama.cpp's server does, because that needs a
+per-template reasoning parser this crate does not have.
 
 A constrained reply whose grammar gets stuck, allowing no token while not
 accepting, is not a normal stop: a forced tool call and a `response_format`
@@ -550,8 +698,9 @@ is settled at `finish`. Decided on the way, and worth knowing:
   a valid call, in both the Hermes and the pipe dialect (an XML block with an
   unclosed `<parameter=…>`, a compact value holding a `<parameter=` opener, or
   stray text around the parameters is one; a newline-framed value may contain
-  these tags). A block cut off by `max_tokens` appears in the reply. A reply
-  with no parsed call is emitted byte for byte
+  these tags). A block cut off by `max_tokens` appears in the reply, except
+  after the one call that [`parallel_tool_calls: false`](#request-fields)
+  allows. A reply with no parsed call is emitted byte for byte
   (`a_reply_with_no_parsed_call_is_byte_identical`).
 - **Whitespace changes only at a removed call.** Where a removed call had
   whitespace on both sides, one gap survives: the side holding a line break (the
@@ -633,6 +782,326 @@ served as described above. The route is always registered: no configuration key
 turns it off, and it sits behind the same API key, `Host` check and body limit
 as the chat route.
 
+## Messages (the Anthropic API)
+
+`POST /v1/messages` takes a request in the shape of Anthropic's Messages API and
+answers with a `message`, and `POST /v1/messages/count_tokens` answers
+`{"input_tokens": N}` for the same request without generating. The models are
+the ones the server hosts, and `model` is read as on the chat route: unknown, it
+is the default model. With `stream: true` the reply is
+[streamed](#streamed-messages).
+
+```bash
+curl -s localhost:8080/v1/messages -H 'content-type: application/json' \
+  -d '{"model":"qwen3","max_tokens":64,"messages":[{"role":"user","content":"Hi"}]}'
+```
+
+The count is what the reply's `usage.input_tokens`, `cache_read_input_tokens`
+and `cache_creation_input_tokens` add up to. A prompt over the context is
+counted too, so that a client can shorten it. In the metrics a count is one
+`result="ok"` request with no tokens or times.
+
+### Request
+
+| Field                      | What the server does with it                                                     |
+| -------------------------- | -------------------------------------------------------------------------------- |
+| `model`                    | picks a hosted model; unknown, `null` or absent is the default                   |
+| `messages`                 | rendered through the model's chat template (below)                               |
+| `system`                   | a string or `text` blocks, joined into one system message (below)                |
+| `max_tokens`               | required on `/v1/messages`, `0` or more; the count does not read it              |
+| `stop_sequences`           | as `stop`, but matched only outside reasoning (below)                            |
+| `temperature`              | `0` to `2`, as on the chat route                                                 |
+| `top_p`, `top_k`           | as on the chat route                                                             |
+| `tools`                    | client tools: `name`, `input_schema`, `description`, `defer_loading` (below)     |
+| `tool_choice`              | `auto`, `any`, `tool` or `none`, with `disable_parallel_tool_use`                |
+| `thinking`                 | `enabled` and `adaptive` switch reasoning on, `disabled` and `between_tools` off |
+| `output_config.effort`     | `low` to `max`, unless `thinking` switches reasoning off; see below              |
+| `output_config.format`     | `json_schema`, as the chat route's `response_format`                             |
+| `container`, `mcp_servers` | refused when they ask for something                                              |
+| `stream`                   | `true` streams the reply ([below](#streamed-messages))                           |
+
+Every other field is ignored, `metadata`, `cache_control`, `service_tier`,
+`context_management`, `thinking.budget_tokens`, `thinking.display` and a tool's
+`strict` and `eager_input_streaming` among them, as are the `anthropic-version`
+and `anthropic-beta` headers. A thinking budget is a target and not a limit:
+`max_tokens` is the limit. A tool with a `type` other than `custom` is one
+Anthropic defines or runs, and is refused.
+
+A tool with `defer_loading: true` is left out of the tools the prompt declares,
+so that declaring one, or finding it later, leaves the prompt's start and the
+prefix cache of it as they were. It is loaded by a `tool_reference` naming it in
+a `tool_result`, as a tool search of the client's answers. The first reference
+to a tool is read where it stands as its definition from `tools`, those that
+follow one another sharing one block:
+
+```
+<functions>
+<function>{"description":"…","name":"…","parameters":{…}}</function>
+</functions>
+```
+
+`</` in the JSON is written `<\/`, so that no string of a tool's closes these
+tags. A later reference to the same tool is read as a note that it is defined
+above. Notes follow the block of the references they stand with, never inside
+it.
+
+From then on the reply may call the tool: it counts for `auto` and `any`, a
+`tool` choice may name it, and its arguments are typed by its schema. Before
+that none of these offer it, and a `tool` choice naming it answers `400`. A
+reference to a tool that `tools` does not declare is read as a note that the
+tool is not available, where Anthropic answers `400`: a client resends the
+reference in every later turn, also after it has dropped the tool. At least one
+tool has to stay without `defer_loading`. The definition is text in a tool
+result, so a template shows it as it shows any result, not in its own form for
+tools. Anthropic's server-side tool search is not offered.
+
+Reasoning follows [reasoning per request](#reasoning-per-request), except that
+nothing the model cannot follow is refused: a client such as Claude Code sends
+the same `thinking` and `output_config.effort` whatever the model. Left out
+instead are:
+
+- on a model that does not reason, an effort, and a `thinking` that asks for
+  reasoning;
+- a level the chat template refuses when probed: the reasoning stays on, without
+  a level;
+- what a free reply's prompt fails to render with, where the template raises or
+  fails on the request's own messages and renders them without it: the level
+  alone where that is enough, else all that was asked, and the prompt is as
+  `sampling.think` has it;
+- `disabled` or `between_tools` where the template reads the level and cannot be
+  switched off: the prompt is as `sampling.think` has it.
+
+The server logs a warning naming the model and the field the first time it
+leaves a request's value out, and not again for that model and field. A value
+that is no `thinking` type or effort level still answers `400`. The chat route
+keeps its refusals.
+
+A `text` block of a `system` array that is nothing but Claude Code's attribution
+line (it starts with `x-anthropic-billing-header:`) is left out of the prompt
+and the count: it differs between conversations and would stand first, so no
+conversation could reuse another's cache. A `system` string is taken as written.
+
+`stop_sequences` take at most four of at most 4096 bytes each, empty ones
+dropped. One the model writes while it reasons, in the markers around the
+reasoning included, does not end the reply, and nor does one in the whitespace
+at the reply's start before its reasoning, or between its reasoning and its
+answer, so that a blank line as a stop sequence ends the answer at its own first
+blank line. Either stretch of whitespace is passed by only up to
+`REASONING_WS_MAX_BYTES` (`infr-chat`). A longer one at the start is all taken
+for the answer, where a stop sequence ends the reply even if reasoning was to
+follow; after the reasoning, what is past that length is the answer's.
+
+Content blocks:
+
+- `text` in any turn; `thinking` in an assistant turn, which the template gets
+  as its earlier reasoning (the `signature` is not read, and `redacted_thinking`
+  is dropped).
+- `tool_use` in an assistant turn and `tool_result` in a user turn. A result
+  takes a string or `text`, `image`, `document`, `search_result` and
+  `tool_reference` blocks. One with `is_error: true` or `status: "failed"` is
+  prefixed with `Error: `; `status: "completed"` changes nothing, `running` and
+  any other value answer `400`, and so does a `status` sent together with
+  `is_error`. Results come first in their turn, and text after them is appended
+  to the last one.
+- An `image` in a user turn or a tool result becomes a note that the model
+  cannot see it, so that a conversation holding one can go on.
+- A `document` or `search_result` in a user turn or a tool result is read as
+  text, between `<document>` or `<search_result>` tags. A document gives its
+  `title` and `context`, where it has them, and the text of a `text` or
+  `content` source, an image in the latter becoming the note above. One with any
+  other source (a PDF, a URL, a file) keeps its `title` and `context`, and a
+  note that this model cannot read it stands in place of its text. A search
+  result gives its `title`, its `source` and the text of its `content`.
+  `citations` are not read, and a reply cites nothing.
+- A `tool_reference` in a tool result is read as the definition of the tool it
+  names, or as a note (above). It needs a non-empty `tool_name`.
+- Any other block answers `400` naming where it is.
+
+Consecutive messages of one role are one turn, a new line between the text of
+one and the next. The last message, system ones aside, has to be the user's:
+this server does not continue a partial reply of the assistant's, and refuses a
+conversation of system messages alone.
+
+A message with `role: "system"` stays where it is, wherever that is, on a model
+whose chat template renders one there, and one without text puts nothing in the
+prompt. Some templates take a system message only at the start (Qwen3.5 raises
+on a later one). Which a template does is learnt once, by rendering it, never
+from the model's name; one that raises on a later one, drops it or moves it does
+not take it. There each later system message is folded into the turn beside it,
+as `<system>`, a new line, its text, a new line and `</system>`, a blank line
+parting it from the turn's own text:
+
+- after a user turn, it is appended to it, and after tool results to the last of
+  them; a user turn that only system messages part from it joins it;
+- after an assistant turn, it goes in front of the user turn or tool result that
+  follows, in the order written; where another assistant turn follows, it is a
+  user turn of its own between the two.
+
+The `<system>` tags are plain text and nothing is escaped, so a message or a
+tool result can hold the same tags. A folded message is never moved to the
+front, where a change would cost the whole prompt cache. System messages that
+open the conversation, `system` first, are joined into one with a blank line.
+The chat route sends its messages as they are, so such a template refuses them
+there. A probe that gets no answer leaves the messages as sent.
+
+A system message takes two fields of its own, which answer `400` on any other
+message:
+
+- `clear_at`: with `next_user_message`, the message is in the prompt only while
+  no user message follows it, one holding only tool results included. `never`
+  and `null` keep it, and any other value answers `400`.
+- `output_config.effort`: the effort from there on, over the request's own. It
+  starts at a user turn with new input (more than tool results): the one right
+  before the message, else the next one. It holds until a later one starts, and
+  like the request's own does nothing where `thinking` switches reasoning off.
+  Nothing else of `output_config` is taken there, and a turn-scoped message
+  takes none.
+
+### Reply
+
+`content` holds `thinking`, `text` and `tool_use` blocks in the order the model
+wrote them; reasoning comes back whether or not the request asked for it, so the
+first block need not be `text`. A `thinking` block's `signature` is empty. A
+tool call's `id` has nine letters and digits, with no `toolu_` prefix, since
+Mistral's template takes no other shape.
+
+`stop_reason` is `end_turn`, `max_tokens` (the budget, the request deadline, or
+a [stop of the server](#stopping-the-server)), `stop_sequence` (with the matched
+one in `stop_sequence`), `tool_use` or `model_context_window_exceeded`.
+
+`usage.input_tokens` counts the prompt's tokens that were not read from the
+cache, `cache_read_input_tokens` those that were, and
+`cache_creation_input_tokens` is always `0`.
+`output_tokens_details.thinking_tokens` is there when the reply has reasoning.
+
+### Streamed messages
+
+With `stream: true` the reply is Anthropic's events, each an SSE `event:` named
+as the `type` in its data: `message_start`; then for each content block
+`content_block_start`, `content_block_delta` (`text_delta`, `thinking_delta` or
+`input_json_delta`) and `content_block_stop`; then `message_delta` and
+`message_stop`. No `[DONE]` follows. A `thinking` block ends with a
+`signature_delta`, empty like the signature, and a tool call's input arrives
+whole in one `input_json_delta`. Joined, the events are the message the request
+would get without `stream`.
+
+`usage.input_tokens` in `message_start` is the whole prompt's count, what the
+cache will turn out to hold of it included, or `0` from a backend that cannot
+count before it generates; its other counts are `0`. `message_delta` carries
+every count of the whole reply, and each replaces the one from the start.
+
+The stream opens as soon as the request is admitted, before it has a slot, so
+that a client does not give up on a queued request. A `ping` event is sent for
+every `serve.sse_keepalive_secs` of quiet: in the queue, during a long prefill,
+or in a pause of the reply. Set to `0`, none is sent. Pings keep a stream alive
+only up to the client's own limit: Claude Code ends a stream that brings nothing
+but pings after some minutes
+([Streaming idle watchdogs](https://code.claude.com/docs/en/network-config#streaming-idle-watchdogs)),
+and its `CLAUDE_STREAM_IDLE_TIMEOUT_MS` sets that timeout.
+
+What refuses a request before that is an HTTP error, as without `stream`: a bad
+field, a prompt that does not fit, the key, `Host` and body-limit checks, a
+preparation that fails, and a deadline passing while the request waits to be
+prepared. After it, a fault is an `error` event with the body below, which ends
+the stream: a deadline that passed during the preparation or passes while the
+request waits for a slot, a failure of the engine, an overflow of the context
+found only while generating, or a [stop of the server](#stopping-the-server)
+that fails the request (part of the prompt still to be read in chunks, or a
+Vulkan forward being recorded). A deadline passing during the generation, and
+any other stop, is no fault: the reply ends with `max_tokens`.
+
+### Errors
+
+Every failure on these two paths, the key, `Host` and body-limit ones included,
+has Anthropic's shape, without a `request_id`:
+
+```json
+{
+  "type": "error",
+  "error": { "type": "invalid_request_error", "message": "…" }
+}
+```
+
+| Status       | `error.type`            |
+| ------------ | ----------------------- |
+| `400`, `415` | `invalid_request_error` |
+| `401`        | `authentication_error`  |
+| `403`        | `permission_error`      |
+| `413`        | `request_too_large`     |
+| `500`        | `api_error`             |
+| `503`        | `overloaded_error`      |
+| `504`        | `timeout_error`         |
+
+A prompt that does not fit answers `400` with a message starting
+`prompt is too long:` and the two token counts. A wrong method is a bare `405`,
+as on every route.
+
+## Using Claude Code
+
+[Claude Code](https://code.claude.com) can work on a model `infr serve` hosts,
+through the [Messages API](#messages-the-anthropic-api). Anthropic does not
+support running it on other models.
+
+```bash
+infr serve <model> --ctx 32768
+```
+
+Then, in the shell that starts Claude Code:
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+export ANTHROPIC_API_KEY=unused            # the server's key, where it has one
+export ANTHROPIC_MODEL=<model>             # the served model
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=<model>
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768 # the context of one slot
+export CLAUDE_CODE_MAX_OUTPUT_TOKENS=4096   # the room kept for a reply (below)
+claude
+```
+
+- The model's name must not start with `claude-`.
+- Claude Code assumes 1M tokens of context for a model it does not know, so tell
+  it what a slot has.
+- Its first request is about 13,000 tokens of system prompt and tools, more with
+  MCP servers or a `CLAUDE.md`.
+- Claude Code summarises the conversation once a prompt reaches the context
+  minus its output limit (counted as 20,000 at most) minus about 3,000 tokens.
+  The default limit counts as the full 20,000, which at 32,768 leaves less than
+  the first request needs; 4,096 leaves about 12,000 tokens of work between
+  summaries.
+- The output limit is also the hard end of a reply, reasoning and a long file
+  write included, so 4,096 can cut one short. Where the model and the memory
+  allow it, raise `--ctx` and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` together, to
+  65,536 or more: that leaves room to raise the output limit for cut replies,
+  and is the better answer to "Autocompact is thrashing" than lowering it.
+- A token count for `--ctx` is per slot; only the default and a percentage are
+  divided between the `-n` slots. `-n 2` helps, at twice the cache memory (the
+  slots share the weights): with one slot, a side request takes it and the
+  conversation's cache is lost.
+- On a GPU, later turns mostly read only what is new, from the prefix cache. A
+  new question can make the chat template drop earlier reasoning, which is then
+  read again from there, and another request can take the slot.
+- Use a GPU. On the CPU the whole prompt is read again each turn, which took
+  minutes for that first request with a 0.6B model. Claude Code ends a stream
+  that brings only pings after some minutes; `CLAUDE_STREAM_IDLE_TIMEOUT_MS`
+  raises that.
+- The model has to be able to do the job. Qwen3-8B at `Q4_K_M`, on an RX 9060
+  XT, read, found and fixed a small bug; Qwen3.5-0.8B is answered but is too
+  small for it.
+- Tool search works: a deferred tool stays out of the prompt until Claude Code's
+  search finds it, and finding it does not change what stood before.
+
+`python3 -I scripts/claude-code-check.py <model>` repeats the check on Linux,
+macOS or Windows: the installed `claude`, with none of your login or settings,
+fixes a planted bug through `infr serve` (`--help` lists the options, and
+`INFR_DEV` picks the device). It exits with 0 when it passed, 1 when it failed,
+saying whether the server, the client or the model did, and 77 when `claude` is
+not installed. CI does not run it.
+
+- Pull the model first: the limit on the server's start includes a download.
+- An organisation's managed Claude Code settings still apply.
+- A small model fails now and then: run it again before blaming anything.
+- A machine without a GPU can run into the client's time limit.
+
 ## Authentication, `/health` and the prefix cache
 
 `infr serve` and `infr multi` listen on `127.0.0.1:8080` unless `--addr` says
@@ -643,11 +1112,13 @@ clients put in `Host`, an IPv6 address in brackets (`[fd00::10]`), and `["*"]`
 accepts every one (see [Configuration](config.md)). The list checks the name a
 client sends; only an API key limits who may use the server.
 
-Set `serve.api_keys` (`INFR_API_KEYS`, comma-separated) to require
-`Authorization: Bearer <key>` with any one of the listed keys on every route but
-`/health`; unset or empty means no auth. `/health` has an empty body and needs
-no key: it answers `200`, or `503` once a Vulkan backend has been poisoned (a
-GPU wait timed out or the device was lost), which leaves every request on it
+Set `serve.api_keys` (`INFR_API_KEYS`, comma-separated) to require any one of
+the listed keys on every route but `/health`, sent as
+`Authorization: Bearer <key>` or as `x-api-key: <key>`; where a request carries
+both, either one signs in. Every route takes both, since Anthropic's clients
+list models too. Unset or empty means no auth. `/health` has an empty body and
+needs no key: it answers `200`, or `503` once a Vulkan backend has been poisoned
+(a GPU wait timed out or the device was lost), which leaves every request on it
 failing until the process restarts. One poisoned model fails the probe for the
 whole process, since a restart is the only remedy.
 
@@ -665,12 +1136,16 @@ at startup. See [Configuration](config.md).
 
 After SIGINT or SIGTERM, `infr serve` and `infr multi` accept no new connection.
 A reply being generated stops at its next token and is sent with what it has,
-with `finish_reason: "length"`, on both generation routes; one stopped before it
-had a token (a prompt fed token by token, a diffusion block, or an MTP prime on
-the CPU or Metal) is an empty reply that says the same. On Vulkan, a stop that
-arrives while a forward is being recorded fails the request instead: a `500`, or
-an error frame on a stream. A request still waiting for a slot, or still reading
-its prompt in chunks, is answered with an error.
+with `finish_reason: "length"` (`stop_reason: "max_tokens"` on the
+[Messages route](#messages-the-anthropic-api)).
+
+A request that has no token yet gets an empty reply that says the same, unless
+part of its prompt is still to be read in chunks: then it is answered with an
+error. That includes one waiting for a slot, which is not refused: it gets a
+slot as they free up and ends by the same rule.
+
+On Vulkan, a stop that arrives while a forward is being recorded fails the
+request instead: a `500`, or an error frame on a stream.
 
 Once no request is being prepared or generated, each connection that is left has
 a limit, counted from the later of that moment and the last byte it accepted:
@@ -690,8 +1165,9 @@ reached its limit. A second signal ends the process at once.
 
 ## Server errors
 
-A failure of the server's own is a `500` `server_error` whose message is fixed
-and ends in a request id:
+A failure of the server's own is a `500` `server_error` (`api_error` on the
+[Messages routes](#messages-the-anthropic-api)) whose message is fixed and ends
+in a request id:
 `internal server error; the server log has the detail under request id 17`. A
 stream that has started sends the same body as its error frame. The id is the
 `req` field of the request's log lines, which hold what went wrong. A request's

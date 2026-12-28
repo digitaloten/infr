@@ -241,19 +241,21 @@ detect about dropped work is in
 [`bounded-gpu-waits-unverified`](backlog/bounded-gpu-waits-unverified.md).
 
 **`[sampling]`** — `temp` (0 = greedy), `top_k`, `top_p`, `seed`, `max_new`,
-`ignore_eos`, `think`. **Provenance matters here**: `infr run` / `infr serve`
-fill `temp` / `top_k` / `top_p` / `max_new` from the model's own recommended
-sampling (an arch-family table, then any `generation_config.json` beside the
-model, then the GGUF's own `general.sampling.*` keys, the last one winning) only
-for knobs that **no layer specified**. Putting `temp` in your config file pins
-it and suppresses that fallback. The `Config` defaults, which library callers
-get, are greedy: `temp = 0.0`, `top_k = 20`, `top_p = 0.95`, `max_new = 2048`.
-On `serve` these are the server defaults — a per-request OpenAI
-`temperature`/`top_p` still overrides them. Accepted ranges, checked after all
-layers are merged (file, `INFR_*`, flags and `--set`) and the same as the
-server's request check: `temp` 0 to 2, `top_p` 0 to 1, both ends included. A
-`NaN`, an infinity or a value outside the range is a startup error naming the
-key: ``config `sampling.temp`: must be between 0 and 2, got NaN``.
+`ignore_eos`, `think` (whether the model reasons; a chat request can
+[say otherwise](server.md#reasoning-per-request)). **Provenance matters here**:
+`infr run` / `infr serve` fill `temp` / `top_k` / `top_p` / `max_new` from the
+model's own recommended sampling (an arch-family table, then any
+`generation_config.json` beside the model, then the GGUF's own
+`general.sampling.*` keys, the last one winning) only for knobs that **no layer
+specified**. Putting `temp` in your config file pins it and suppresses that
+fallback. The `Config` defaults, which library callers get, are greedy:
+`temp = 0.0`, `top_k = 20`, `top_p = 0.95`, `max_new = 2048`. On `serve` these
+are the server defaults — a per-request OpenAI `temperature`/`top_p` still
+overrides them. Accepted ranges, checked after all layers are merged (file,
+`INFR_*`, flags and `--set`) and the same as the server's request check: `temp`
+0 to 2, `top_p` 0 to 1, both ends included. A `NaN`, an infinity or a value
+outside the range is a startup error naming the key:
+``config `sampling.temp`: must be between 0 and 2, got NaN``.
 
 **`[kv]`** — cache element format (`type_k` / `type_v`), prefix-cache `slots`,
 the sliding-window `ring`, and the host-overflow trio (`overflow`,
@@ -332,6 +334,12 @@ records the rest. The count doubles after every cut and starts over when the
 forward drains the queue or rotates its staging ring. A segment is also closed
 by `device.submit_dispatches`, so this never lengthens a submit the splitter
 would have cut.
+
+A resident forward has a count of its own, the tuning parameter
+`submit.early_dispatches` (default 64, `0` = off): its open segment is submitted
+once, when it holds that many dispatches. A profiled forward (`prof.stages`,
+`prof.ops`) is not submitted early. `device.submit_dispatches = 0` turns off
+neither count: see [Vulkan kernel tuning](kernel-tuning.md).
 
 `release_uploaded`: without it every page the upload read stays in the process's
 resident set for as long as the model is loaded, and on Windows those pages
@@ -683,11 +691,12 @@ And host-side stage timing was five knobs, one per pipeline (`INFR_PROF`,
 `INFR_PROF_DEC`, `INFR_PROF_PF`, `INFR_MTP_TIME`, `INFR_DIFFUSION_TIME`) — it is
 all `stages`. Old spellings were dropped cleanly and are simply no longer read.
 
-**`[serve]`** — `api_keys` (`INFR_API_KEYS`; the bearer tokens the API accepts,
-one per client — a comma-separated list in the environment and `--set`, a list
-in the file; unset, **empty** or only empty entries means no auth. Entries are
-trimmed and empty ones dropped, in the file, the environment and `--set` alike.
-It gates `/v1/chat/completions`, `/v1/completions`, `/v1/models`,
+**`[serve]`** — `api_keys` (`INFR_API_KEYS`; the keys the API accepts, as
+`Authorization: Bearer` or `x-api-key`, one per client — a comma-separated list
+in the environment and `--set`, a list in the file; unset, **empty** or only
+empty entries means no auth. Entries are trimmed and empty ones dropped, in the
+file, the environment and `--set` alike. It gates `/v1/chat/completions`,
+`/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`,
 `/v1/models/{id}`, `/metrics` and `/status`, never `/health`),
 `prefix_cache_per_key` (below), `max_reply_tokens`, `request_timeout_secs`
 (per-request wall-clock deadline in seconds; `0`, the default, means no deadline
@@ -700,7 +709,7 @@ is not here — it stays on the request. Four more keys shape the HTTP surface:
 | ---------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | `prefix_cache_per_key` | `INFR_SERVE_PREFIX_CACHE_PER_KEY` | partition the KV prefix cache per API key (unset: on with more than one key, else off); `true` needs `api_keys`, or the server refuses to start |
 | `allowed_hosts`        | `INFR_SERVE_ALLOWED_HOSTS`        | host names a request's `Host` header may carry (comma-separated in the environment, a list in the file); `*` turns the check off                |
-| `sse_keepalive_secs`   | `INFR_SERVE_SSE_KEEPALIVE_SECS`   | how long a streamed reply may stay silent before the server sends an SSE comment line; `0` sends none                                           |
+| `sse_keepalive_secs`   | `INFR_SERVE_SSE_KEEPALIVE_SECS`   | how long a streamed reply may stay silent before the server sends an SSE comment line (on `/v1/messages`, a `ping` event); `0` sends none       |
 | `max_body_bytes`       | `INFR_SERVE_MAX_BODY_BYTES`       | the largest request body accepted; a larger one is a `413`                                                                                      |
 
 **`prefix_cache_per_key` keeps one client from probing another's prompts.** With
@@ -907,6 +916,7 @@ size of every family):
 | llama, llama4                                              | `llama3` scaling, converted to `rope_freqs.weight`        | applied       |
 | gemma4, lfm3                                               | partial rope as `rope_freqs.weight`, sliding-window theta | applied       |
 | qwen35 / qwen35moe                                         | interleaved sections, no scaling                          | text correct  |
+| gpt-oss                                                    | `yarn` factor 32, original ctx 4096                       | applied       |
 | deepseek2 / 32 / 4, mistral4                               | `yarn` (V4 on compressed layers only)                     | applied       |
 | smollm3, ernie4_5, qwen2, official qwen3, bitnet, deepseek | none (bitnet: `linear` factor 1)                          | nothing to do |
 
@@ -918,14 +928,15 @@ naming the arch and the key, type or factor:
   absent `rope.scaling.type` reads as `linear`, as in llama.cpp, and `none` or
   an absent, zero or unit factor (`rope.scaling.factor`, else
   `rope.scale_linear`) scales nothing, so bitnet's `linear` 1 loads. `yarn` is
-  applied on qwen2 / qwen3 / qwen3moe (`yarn::Yarn::declared`) and refused on
-  every other arch but deepseek2 / mistral4 / deepseek32 / deepseek4, and on the
-  qwen archs so is a `yarn` whose `rope.scaling.yarn_ext_factor` is 0 (plain
-  `linear` to llama.cpp) or whose rope is narrower than the head (the magnitude
-  reaches the attention score, exact only when the rope covers the head).
-  deepseek2 / mistral4 / deepseek32 apply `yarn` only, so a `linear` factor
-  there is refused too; it would need the angle divisor and `deepseek2.cpp`'s
-  score scale: `attn_factor_org = attn_factor·(1 + 0.1·ln f)`,
+  applied on qwen2 / qwen3 / qwen3moe / gpt-oss (`yarn::Yarn::declared`) and
+  refused on every other arch but deepseek2 / mistral4 / deepseek32 / deepseek4,
+  and on the archs of `Yarn::declared` so is a `yarn` whose
+  `rope.scaling.yarn_ext_factor` is 0 (plain `linear` to llama.cpp) or whose
+  rope is narrower than the head (the magnitude reaches the attention score,
+  exact only when the rope covers the head). deepseek2 / mistral4 / deepseek32
+  apply `yarn` only, so a `linear` factor there is refused too; it would need
+  the angle divisor and `deepseek2.cpp`'s score scale:
+  `attn_factor_org = attn_factor·(1 + 0.1·ln f)`,
   `mscale = attn_factor_org·(1 + 0.1·log_mul·ln f)` and
   `kq_scale = mscale² / √d`, where infr's non-YaRN `mla_scale` is
   `rope_attn_factor² / √d`. deepseek4 keeps its own check (none, linear and yarn
@@ -947,6 +958,8 @@ naming the arch and the key, type or factor:
 - `rope.dimension_count_swa` other than the rope dimension outside gemma4 (the
   only arch infr reads it for; `get_rope_params` ropes sliding-window layers
   over it).
+- on gpt-oss, a `rope.freq_base_swa` other than `rope.freq_base` under YaRN,
+  which infr applies at one base;
 - `rope.freq_base_swa` other than `rope.freq_base` where llama.cpp reads it and
   infr does not: llama4's chunked layers, and gemma files without a sliding
   window (infr reads it for gemma's sliding-window files and lfm3);

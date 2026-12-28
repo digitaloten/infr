@@ -1,7 +1,19 @@
 //! `infr serve` and `infr multi`.
 
+mod constrained;
 mod generator;
+#[cfg(test)]
+#[path = "serve/messages_tests.rs"]
+mod messages_tests;
 mod reply;
+mod stops;
+#[cfg(test)]
+#[path = "serve/stops_tests.rs"]
+mod stops_tests;
+mod thinking;
+#[cfg(test)]
+#[path = "serve/thinking_tests.rs"]
+mod thinking_tests;
 
 use crate::*;
 use generator::{GenBackend, ParallelGenerator, SeamGenerator};

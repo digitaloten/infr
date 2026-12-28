@@ -1822,15 +1822,17 @@ a build of the int8 GEMV compiled for one row (`native_mmv_mrow_*_m1`) instead
 of four, with either header read, either output layout and the fused residual.
 The lanes and the order of the sums are the same;
 `int8_mmv_matches_its_emulation` holds each one-row build to an f64 reference.
-Verify batches and prefill of two rows or more keep their builds, as do the
-other formats; `mmv_mw.fuse_quant` takes a one-row dispatch first, and
-`INFR_MMV_M4=0` turns the parameter off. Speculative decoding needs decode (one
-row) and verify (more rows) to give the same bits, and with the parameter on
-they come from different builds. On the one card tested (Arc A750, Mesa ANV
-26.3.3) the one-row builds gave the bits of the four-row ones; elsewhere that is
-unproven, since a driver may contract the two builds differently. There the
-four-row Q6_K build spills registers (11 spills and 16 fills in the two-output
-layout) and the one-row build does not.
+Dispatches of two rows or more, verify batches and prefill, keep their builds,
+as do the other formats; a prefill chunk of a single row, which
+`mmv_mrow.untiled_int8` can leave last, takes the one-row build too;
+`mmv_mw.fuse_quant` takes a one-row dispatch first, and `INFR_MMV_M4=0` turns
+the parameter off. Speculative decoding needs decode (one row) and verify (more
+rows) to give the same bits, and with the parameter on they come from different
+builds. On the cards tested (Arc A750 under Mesa ANV 26.3.3, RX 7900 XTX and
+Raphael iGPU under RADV) the one-row builds gave the bits of the four-row ones;
+elsewhere that is unproven, since a driver may contract the two builds
+differently. On the A750 the four-row Q6_K build spills registers (11 spills and
+16 fills in the two-output layout) and the one-row build does not.
 
 Measured on that card on 2026-12-27 at `a9ae8b88` (branch `measured/m1-decode`
 of the fork `digitaloten/infr`), an earlier version with the same one-row and
@@ -2071,7 +2073,7 @@ The diagnosis of `attn_nc_fa.comp` as it stood before the f16 K/V/Q staging of
 
 - Status 2026-12-13: the `-59%` and this profile were the slow mode at a 128-row
   chunk. At the default chunk `load@4k` is -16% and attention is still the gap
-  (`perf/devices/mx550.md`).
+  (`perf/devices/mx550.md` at `357517f72`).
 - `INFR_PROF_OPS=1` on `MX550 Q06 load@4k` proved `attn_nc_fa_hd128_g2` takes
   **62.1% of total GPU time (4.29 s, 4.8 ms/dispatch)** — not submit-cap
   throttling.
@@ -3199,16 +3201,47 @@ activation", and the row `intel-xe1-discrete-gemm-mmq-lo` in `table.toml`.
 Outside Q4_K_M, `gemm.dp4a_kq=false` acts only on Q4_K, Q5_K and Q6_K; the other
 formats were on the mmq tile already and mostly pay for the second code (Q8_0
 also takes the wide 128x64 two-code tile on the rows, so its figures are not the
-fused tile alone), and the nine without a `native_gemm_mmq_lo_spv` build
-(`Q2_K`, `Q3_K`, `Q4_0`, `IQ4_NL`, `IQ4_XS`, `IQ2_S`, `IQ3_S`, `MXFP4`, `NVFP4`)
-run the whole GEMM twice. Measured on the A750, previous defaults against the
-rows: Qwen3-0.6B `Q4_0` `pp512@d0` 0.5625x, `pp2048@d0` 0.6260x and
-`pp512@d16384` 0.9507x; `IQ4_XS` 0.5648x, 0.6205x and 0.9535x; `Q8_0` 0.9372x,
-1.0087x and 1.0039x; `Q4_K_M` at `pp32@d0`/`pp64@d0` 0.8313x/0.8434x on
-Qwen3-0.6B and 0.8368x/0.8370x on Qwen3-1.7B. The five repeated cells count the
-last 20 of `-r 40` (the four `Q4_K_M` cells) or the last 4 of `-r 8` (`Q4_0`
-`pp512@d16384`, second attempt), leaving out llama.cpp's slow first repetitions;
-the other cells count every repetition except the first.
+fused tile alone), and the seven without a `native_gemm_mmq_lo_spv` build
+(`Q2_K`, `Q3_K`, `IQ4_NL`, `IQ2_S`, `IQ3_S`, `MXFP4`, `NVFP4`) run the whole
+GEMM twice; Q4_0 and IQ4_XS have fused builds now
+([`testing/gpu-tolerance.md`](testing/gpu-tolerance.md)). Measured on the A750,
+previous defaults A against the rows, with fused build C where one exists, and
+llama.cpp (order A B C C B A with llama.cpp before and after, after a discarded
+`-r 1` warm-up; A ran base binary 64c810e43 with
+`INFR_TUNE=gemm.dp4a_kq=true,gemm.mmq_wide=off,gemm.mmq_lo=false`, B base
+default rows, C fused): Qwen3-0.6B `Q4_0` `pp512@d0` A 8,017.09, B 4,800.06, C
+6,430.49 and llama.cpp 9,055.74 t/s (C/B 1.340x, C/A 0.802x; llama.cpp's mean is
+about 2% low from dips inside its counted repetitions: attempt 1's after run
+measured 9,266 and #202's price run 9,273; infr runs flat), `pp2048@d0` A
+6,451.68, B 4,087.57, C 5,343.39, llama.cpp 6,772.93 (C/B 1.307x, C/A 0.828x),
+`pp512@d16384` A 820.41, B 792.60, C 812.58, llama.cpp 941.71 (1.025x, 0.991x),
+`pp512@d32768` A 390.32, B 367.95, C 375.97, llama.cpp 495.95 (1.022x, 0.963x).
+`IQ4_XS` `pp512@d0` A 7,638.65, B 4,549.22, C 6,061.00, llama.cpp 6,139.46 (C/B
+1.332x, C/A 0.794x), `pp2048@d0` A 6,192.62, B 3,913.86, C 5,091.47, llama.cpp
+5,011.33 (1.301x, 0.822x), `pp512@d16384` A 819.44, B 781.51, C 797.14,
+llama.cpp 889.91 (1.020x, 0.973x), `pp512@d32768` A 385.56, B 374.02, C 372.58,
+llama.cpp 481.35 (0.996x, 0.966x; level, two-pass rounds 376.6 and 371.4, fused
+372.6 and 372.5); llama.cpp's `pp512@d0` mean 6,139.46 is also about 2% low (its
+counted-run medians are 6,267 and 6,263, and 24 of 160 counted repetitions are
+more than 3% under them), so 0.987 is about 0.967 against the median. Q4_0's Run
+4 fused build is `4e794b7c2` (a commit on the contributor's fork, not in this
+repo); Run 5 and IQ4_XS used `ae6d2411d` (a commit on the contributor's fork,
+not in this repo); base `64c810e43`. The `Q8_0` and `Q4_K_M` figures are Run 3's
+(build `6d0264b2d`, order A D D A, with A = previous defaults and D = the rows):
+`Q8_0` (fused wide tile) 0.9372x, 1.0087x and 1.0039x D/A; `Q4_K_M` at
+`pp32@d0`/`pp64@d0` 0.8313x/0.8434x on Qwen3-0.6B and 0.8368x/0.8370x on
+Qwen3-1.7B. The four `Q4_K_M` repeated cells count the last 20 of `-r 40`,
+leaving out llama.cpp's slow first repetitions; the `Q8_0` cells count every
+repetition except the first. Run 4 ran `-r 41/21/9` (40, 20 and 8 counted, first
+dropped), with `pp512@d0` and `pp512@d16384` repeated at `-r 81/17` (80/16
+counted), halves within 2%, load 0.92 to 2.79 over the counted attempts,
+2026-12-27 23:16:04 to 23:28:46 UTC. Run 5 ran `-r 41/21/9/9` (40, 20, 8 and 8
+counted), `IQ4_XS` `pp512@d0` repeated at `-r 81` (80 counted), halves within
+2%, load 0.77 to 2.43 over the counted attempts, 2026-12-28 00:51:08 to 01:19:51
+UTC. `INFR_TUNE=gemm.mmq_lo@q4_0=false` (or `gemm.mmq_lo@iq4_xs=false`) keeps
+that format on one code; plain `gemm.mmq_lo=false` also takes Q4_K_M to one
+code, which failed the deep Qwen3 test. No tolerance gate runs a Q4_0 or IQ4_XS
+model in this repository.
 
 `gemm.dp4a_kq` and `gemm.dp4a_kq_min_rows` control the non-coopmat tier's Q4_K,
 Q5_K and Q6_K prefill GEMMs on the register-blocked int8-dot GEMM
@@ -3260,7 +3293,8 @@ weight for the f16 GEMM, and `exl3_mmv`, the decode GEMV over the trellis; plan
 31 S7d) take four parameters, and `exl3.native` chooses whether a model uses
 them. The native path (plan 31 S7d-3) runs `exl3_mmv` for one row,
 `exl3_mmv_mrow` (its multi-row build) for 2 to `EXL3_MROW_MAX` rows, and
-`exl3_dequant` plus the f16 GEMM for more; `exl3_dequant.tiles`,
+`exl3_dequant` for more, followed by the multi-row f16 GEMV up to
+`GEMV_MROW_M16_ROWS` rows and the f16 GEMM beyond; `exl3_dequant.tiles`,
 `exl3_mmv.warps` and `exl3_mmv.split_k` are unmeasured and no row sets them,
 while `exl3_mmv.fuse_had` is measured on four devices and enabled by a built-in
 row where it wins:
@@ -3534,12 +3568,12 @@ block-aligned weight offsets (`256` for `Q4_K`/`Q6_K`/`TQ1_0`, `128` for
 `PQ2_0`/`Q1_0`/`PTQ1_0`, `64` for `Q2_0`/`PQ1_0`, `32` for
 `Q5_0`/`Q5_1`/`Q8_0`), and shared memory within the device's limit.
 
-Four parameters are not kernel choices; they decide a forward's default prefill
-chunk height and how a forward is cut into submits, so that no submit runs long
-enough for a driver's watchdog to reset the GPU and drop the work. That limit is
-a time, about 2 s by default on both systems measured: Windows' `TdrDelay`, and
-amdgpu's `lockup_timeout` on Linux (2000 ms, issue 94). Vulkan does not report
-either, so the defaults assume it.
+Five parameters are not kernel choices; they decide a forward's default prefill
+chunk height and how a forward is cut into submits. The splitter's cuts are
+there so that no submit runs long enough for a driver's watchdog to reset the
+GPU and drop the work. That limit is a time, about 2 s by default on both
+systems measured: Windows' `TdrDelay`, and amdgpu's `lockup_timeout` on Linux
+(2000 ms, issue 94). Vulkan does not report either, so the defaults assume it.
 
 `submit.initial_dispatches` is the submit splitter's dispatch cap before any
 forward has been measured (`0` = no cap). Its default is 128 on an integrated
@@ -3556,8 +3590,25 @@ that forward's submits at 250 ms each (never below 16), and never raises it
 again in that process. So `device.submit_dispatches = N`
 (`INFR_SUBMIT_DISPATCHES=N`) sets where the cap STARTS, not where it ends: on
 issue 94's RX 580, 128 and 256 both ended on the 62 the measured forwards asked
-for. `device.submit_dispatches = 0` is the kill switch: one submit per forward,
-nothing measured, and no cut from the work bound below either.
+for. `device.submit_dispatches = 0` is the splitter's kill switch: nothing is
+measured, and neither the splitter nor the work bound below cuts a forward. The
+early submits have counts of their own, so one submit per forward also needs
+`submit.early_dispatches = 0` and, for a paged model,
+`paging.early_submit_dispatches = 0`.
+
+`submit.early_dispatches` (default 64, `0` = off) is not a bound but a head
+start. A short forward left as one command buffer keeps the GPU idle while the
+host plans and records it, and in back-to-back forwards a card can clock down in
+the gaps. So a resident forward submits its open segment once, at the first op
+boundary where it holds that many dispatches, and records the rest while the GPU
+runs it; after a cut between ops there is no early one (a cut the work bound
+makes inside an op does not count, so an early one can follow it, which is
+harmless). It does not change which kernels run or their output. A decode replay
+and a chained decode record their own way and do not take it, and a profiled
+forward (`prof.stages`, `prof.ops`) is not cut, since its submit waits for the
+GPU. A paged forward takes `paging.early_submit_dispatches` instead
+([config](config.md)). The measurements are in
+[`internals/vulkan-memory.md`](internals/vulkan-memory.md#the-early-submit-of-a-resident-forward).
 
 `submit.budget_ms` bounds work rather than dispatches, on every device and from
 the first forward. Its default is 250 on an integrated GPU or a slow-class

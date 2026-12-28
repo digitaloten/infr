@@ -13,6 +13,8 @@ mod facts;
 mod inputs;
 mod listing;
 mod logs;
+mod messages;
+mod messages_stream;
 mod script;
 mod timing;
 
@@ -289,7 +291,7 @@ async fn completion_reply(script: Script, extra: &str) -> Reply {
 const LEFT_MAX: Duration = Duration::from_secs(5);
 
 /// Wait until `done`, or fail with `what`.
-async fn until(what: &str, done: impl Fn() -> bool) {
+pub async fn until(what: &str, done: impl Fn() -> bool) {
     let waited = async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(5)).await;
