@@ -2683,9 +2683,13 @@ layers. The likely reason, not tested, is that the short loop has the loads of
 one key in flight instead of two, which a dispatch over few keys cannot hide
 behind other threads. The one-head head-dim-128 build does not spill. With 4
 heads a workgroup half the keys were not enough (147:568 to 69:244), so there is
-no short build of it; `attn_split.decode_gqa_heads` is 2 by default, so a model
-with 4 query heads to a kv head, such as Qwen3-8B, runs the two-head build
-unless 4 is asked for.
+no short build of it; `attn_split.decode_gqa_heads` is 2 by default on other
+devices, so a model with 4 query heads to a kv head, such as Qwen3-8B, ran the
+two-head short build in the table below (on discrete Intel Xe1 under Mesa ANV,
+`intel-xe1-discrete-decode-g4-rowsplit` now switches those 4- and 8-head models
+to the row-split build described under `attn_decode.g4_rowsplit`, leaving the
+Qwen3-8B rows below as pre-row measurements rather than that card's default
+route).
 
 Decode on that A750 (`tg64`, 2026-12-26, commit `8c92028a` on the branch
 `measured/decode-short-pipeline` of the contributor's fork, not in this
@@ -2750,24 +2754,71 @@ iGPU's ladder takes there: those two cells compare two heads short against one
 head full. Qwen3-1.7B was not measured at those two depths. Why the integrated
 part loses is not explained ([open](backlog/xe-anv-register-spills.md)).
 
-`attn_decode.g4_rowsplit` (bool, default `false` on every device) selects the
-row-split 4-head builds (`attn_decode_g4_rowsplit` and
-`attn_decode_g4_rowsplit_dynac`, compiled from `attn_decode.comp -DG4_ROWSPLIT`)
-for decode split-K attention when `attn_split.decode_gqa_heads` selects 4 query
-heads per workgroup at head dim 128 without a sliding window. Instead of every
-lane holding all 4 heads' Q·K and P·V registers, the row-split build runs 128
-invocations arranged as 4 pinned 32-lane subgroups, one subgroup per query head,
-with each subgroup holding one head's Q·K and P·V registers across two phases
-separated by a workgroup barrier that aligns the start of the P·V phase across
-the 4 subgroups for L1D V reuse. Compiled by Mesa 26.3.3 ANV (`INTEL_DEBUG=cs`
-on an Arc A750, pinned SIMD32), `attn_decode_g4` compiles to 6,113 instructions
-with 151:545 spills:fills (`attn_decode_g4_dynac`: 6,179 instructions, 147:568
-spills:fills), whereas `attn_decode_g4_rowsplit` compiles to 1,043 instructions
-with 0:0 spills:fills (`attn_decode_g4_rowsplit_dynac`: 1,072 instructions, 0:0
-spills:fills). Shapes outside head dim 128, sliding-window layers, and 1- or
-2-head dispatches are unchanged. On a device that cannot pin subgroup size 32 or
-that runs the wave64 path, the parameter resolves back to `false` with the
-reason in `infr tune show`.
+`attn_decode.g4_rowsplit` (bool, default `false`, `true` on discrete Intel Xe1
+under Mesa ANV via `intel-xe1-discrete-decode-g4-rowsplit`, which also sets
+`attn_split.decode_gqa_heads = "4"`) selects the row-split 4-head builds
+(`attn_decode_g4_rowsplit` and `attn_decode_g4_rowsplit_dynac`, compiled from
+`attn_decode.comp -DG4_ROWSPLIT`) for decode split-K attention when
+`attn_split.decode_gqa_heads` selects 4 query heads per workgroup at head dim
+128 without a sliding window. Instead of every lane holding all 4 heads' Q·K and
+P·V registers, the row-split build runs 128 invocations arranged as 4 pinned
+32-lane subgroups, one subgroup per query head, with each subgroup holding one
+head's Q·K and P·V registers across two phases separated by a workgroup barrier
+that aligns the start of the P·V phase across the 4 subgroups for L1D V reuse.
+Compiled by Mesa 26.3.3 ANV (`INTEL_DEBUG=cs` on an Arc A750, pinned SIMD32),
+`attn_decode_g4` compiles to 6,113 instructions with 151:545 spills:fills
+(`attn_decode_g4_dynac`: 6,179 instructions, 147:568 spills:fills), whereas
+`attn_decode_g4_rowsplit` compiles to 1,043 instructions with 0:0 spills:fills
+(`attn_decode_g4_rowsplit_dynac`: 1,072 instructions, 0:0 spills:fills). Shapes
+outside head dim 128, sliding-window layers, and 1- or 2-head dispatches are
+unchanged: `attn_decode_gqa_heads` returns 1 for `hd != 128 || window != 0`, and
+2-head GQA models (such as Qwen3-0.6B and Qwen3-1.7B) stay on
+`attn_decode_g2_dynac_short`. Turning off `attn_decode.g4_rowsplit=false` alone
+on discrete Xe1 leaves `attn_split.decode_gqa_heads = "4"`, which falls back to
+the spilling `attn_decode_g4{,_dynac}` build (147:568 spills:fills); to revert
+to the 2-head short-pipeline build set both
+`attn_decode.g4_rowsplit=false,attn_split.decode_gqa_heads=2`, or disable
+built-in rows. On a device that cannot pin subgroup size 32 or that runs the
+wave64 path, the parameter resolves back to `false` with the reason in
+`infr tune show`.
+
+Decode on an Arc A750 under Mesa 26.3.3 ANV (`tg64`, 2026-12-28, under
+`gatr perf`; parent release build at `f627af3be` default tuning running
+`attn_decode_g2_dynac_short` against row-split release build at `811c221e7` with
+`attn_decode.g4_rowsplit=true,attn_split.decode_gqa_heads=4` running
+`attn_decode_g4_rowsplit_dynac`; order `llama.cpp`, before, after, after,
+before, `llama.cpp`; discarded warm-up at `d0`; `-r 6` at `d0`, `-r 5` at
+`d4096`, `-r 4` at `d16384`, first repetition dropped for both tools; all halves
+within 0.00% to 0.76%). `llama.cpp` is `5090ef2882aa` for Qwen3-8B and
+ERNIE-4.5-0.3B-PT, and `llama.cpp-bonsai` `30256a29ac56` for Ternary-Bonsai-8B:
+
+| Model                      | GQA | Depth | llama.cpp t/s | Before t/s | After t/s | after/before |
+| -------------------------- | --- | ----- | ------------- | ---------- | --------- | ------------ |
+| Qwen3-8B Q4_K_M            | 4   | 0     | 49.67         | 50.45      | 51.12     | 1.013        |
+| Qwen3-8B Q4_K_M            | 4   | 4096  | 41.04         | 39.06      | 41.57     | 1.064        |
+| Qwen3-8B Q4_K_M            | 4   | 16384 | 26.87         | 24.03      | 27.33     | 1.137        |
+| ERNIE-4.5-0.3B-PT Q4_K_M   | 8   | 0     | 243.74        | 433.82     | 445.53    | 1.027        |
+| ERNIE-4.5-0.3B-PT Q4_K_M   | 8   | 4096  | 190.18        | 272.78     | 288.48    | 1.058        |
+| ERNIE-4.5-0.3B-PT Q4_K_M   | 8   | 16384 | 113.49        | 128.36     | 139.50    | 1.087        |
+| ERNIE-4.5-0.3B-PT Q4_K_M\* | 8   | 32768 | 74.92         | 73.76      | 97.02     | 1.315        |
+| Ternary-Bonsai-8B Q2_0_g64 | 4   | 0     | 80.79         | 70.22      | 72.04     | 1.026        |
+| Ternary-Bonsai-8B Q2_0_g64 | 4   | 4096  | 57.64         | 50.05      | 54.38     | 1.087        |
+| Ternary-Bonsai-8B Q2_0_g64 | 4   | 16384 | 32.70         | 27.79      | 32.21     | 1.159        |
+
+\*Measured on `5aa099387` default against `8987eadd4`
+(`measured/attn-g4-rowsplit-2`, no `INFR_TUNE`, same protocol); on the same base
+`Qwen3-8B` confirmed `50.40 -> 51.15` (`1.015x`) at `d0` and `24.08 -> 27.34`
+(`1.136x`) at `d16384` (`d32768` not run for 8B models on this 8 GB card). At
+depth llama-bench restores its cache before every repetition and starts cold,
+infr did not pause here (#199), so llama.cpp's figures are too low.
+
+Prefill check (`Qwen3-1.7B` `Q4_K_M`, `pp512`, `-r 4`, drop-1, on `5aa099387`
+against `8987eadd4` with `llama.cpp` `5090ef2882aa` beside each cell; same #199
+note): `d16384` `679.71 -> 683.45 t/s` (`1.006x`, `llama.cpp` `805.07`,
+`after/llama.cpp 0.849x`) and `d32768` `359.06 -> 358.15 t/s` (`0.997x`,
+`llama.cpp` `461.58`, `after/llama.cpp 0.776x`). Only the Arc A750 has been
+timed among discrete Xe1 cards
+([`xe1-discrete-rows-untimed`](backlog/xe1-discrete-rows-untimed.md)).
 
 `attn_split.decode_gqa_heads` (`auto`, 1, 2, 4, or a ladder) is how many query
 heads of one KV group a workgroup of the decode split-K attention
@@ -2777,12 +2828,14 @@ so the heads that share a KV head each load that chunk's K and V rows; at 2 or 4
 loads serves that many heads. It applies at head dim 128 without a sliding
 window, where those builds exist; other layers take 1, and a layer whose heads
 per KV head the value does not divide takes the largest of 2 and 1 that does.
-Each head's arithmetic is that of 1, and both are held to the CPU reference
-within its bound. It pays where a layer's K/V no longer fits the device's
-last-level cache: on the RX 7900 XTX, Qwen3-8B decode at depth 32768 is 24.3%
-faster at 2 than at 1, on the Raphael iGPU Qwen3-1.7B at depth 8192 is 7.0%
-faster, on integrated Intel Xe1 Qwen3-0.6B is 11% to 43% faster at depths 16384
-to 32768, and on the NVIDIA MX550 Qwen3-0.6B at depth 4096 is 3.5% faster
+Without `attn_decode.g4_rowsplit`, each head's arithmetic is that of 1; the
+row-split 4-head build sums its `P·V` pass in another order, and all builds are
+held to the CPU reference within their computed bound. It pays where a layer's
+K/V no longer fits the device's last-level cache: on the RX 7900 XTX, Qwen3-8B
+decode at depth 32768 is 24.3% faster at 2 than at 1, on the Raphael iGPU
+Qwen3-1.7B at depth 8192 is 7.0% faster, on integrated Intel Xe1 Qwen3-0.6B is
+11% to 43% faster at depths 16384 to 32768, and on the NVIDIA MX550 Qwen3-0.6B
+at depth 4096 is 3.5% faster
 ([`perf/vulkan-long-context.md`](perf/vulkan-long-context.md)). Default: `2` (a
 cross-tier win across discrete AMD RDNA3, integrated AMD RDNA2, integrated Intel
 Xe1, and NVIDIA MX550). `auto` selects the built-in ladder `1@0;2@1;4@4` over
@@ -2794,7 +2847,9 @@ in the tuning file, config, `INFR_TUNE` or `--set` replaces the default.
 Built-in ladder rows override the default where measured: `auto` (`1@0;2@1;4@4`)
 on the RX 7900 XTX under Mesa RADV (`radv-rx7900xtx-decode-gqa-ladder`),
 `"2@0;4@4"` on the RX 9060 XT under RADV (`radv-rx9060xt-decode-gqa-ladder`),
-and `"1@0;2@1"` on integrated Intel Xe1 under Mesa ANV
+`"4"` paired with `attn_decode.g4_rowsplit = true` on discrete Intel Xe1 under
+Mesa ANV (`intel-xe1-discrete-decode-g4-rowsplit`), and `"1@0;2@1"` on
+integrated Intel Xe1 under Mesa ANV
 (`intel-xe-lp-anv-integrated-decode-gqa-ladder`) and on the NVIDIA MX550
 (`nvidia-mx550-decode-gqa-ladder`), taking `1` while the layer fits cache and
 `2` past it, without `auto`'s `4@4` step, which loses on those two devices.

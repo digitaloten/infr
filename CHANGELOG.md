@@ -126,13 +126,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   reaches the client. History goes to the template as llama.cpp puts it, and a
   forced `tool_choice` and `response_format` constrain the call or the `final`
   message, without reasoning first.
-- **`attn_decode.g4_rowsplit` Vulkan tuning parameter** (off by default on every
-  device) selecting two-phase row-split 4-head decode split-K attention builds
-  (`attn_decode_g4_rowsplit` and `attn_decode_g4_rowsplit_dynac`, 128 threads
-  arranged as four pinned 32-lane subgroups, one query head per subgroup) at
-  head dim 128 without a sliding window when `attn_split.decode_gqa_heads`
-  selects 4 heads per workgroup. Resolves back to `false` where subgroup size 32
-  cannot be pinned or the wave64 path is active.
+- **`attn_decode.g4_rowsplit` Vulkan tuning parameter** (default `false`; on for
+  discrete Intel Arc Xe1 (DG2) cards under Mesa ANV alongside
+  `attn_split.decode_gqa_heads = "4"` via
+  `intel-xe1-discrete-decode-g4-rowsplit`) selecting two-phase row-split 4-head
+  decode split-K attention builds (`attn_decode_g4_rowsplit` and
+  `attn_decode_g4_rowsplit_dynac`, 128 threads arranged as four pinned 32-lane
+  subgroups, one query head per subgroup) at head dim 128 without a sliding
+  window when 4 query heads share a workgroup. Resolves back to `false` where
+  subgroup size 32 cannot be pinned or the wave64 path is active. On an Arc
+  A750, the only discrete Xe1 card timed, `tg64` decode is 1.013× to 1.315× as
+  fast across Qwen3-8B `Q4_K_M`, ERNIE-4.5-0.3B-PT `Q4_K_M` (including depth
+  32,768) and Ternary-Bonsai-8B `Q2_0_g64`; 2-head GQA models, non-128 head dims
+  and sliding-window layers keep their existing kernels.
 - **`infr bench --rep-pause-ms`** busy-waits before each rep with no GPU work
   (Vulkan, off by default). The result line and `--json` show it where it was
   set.
