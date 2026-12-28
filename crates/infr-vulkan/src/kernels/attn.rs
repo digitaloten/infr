@@ -619,14 +619,27 @@ pub const ATTN_DECODE_DSW: u32 = 32;
 /// 512 — every other head dim keeps `attn_partial`'s runtime `hd4` loops. `gqa_heads` 2 and 4
 /// (the `-DGQA_G` builds, see [`attn_decode_gqa_heads`]) exist for hd 128 without a window only.
 /// `short` (`attn_decode.short_pipeline`, asked for this head dim) takes the `-DQK_SHORT` twin
-/// where there is one: hd 256, and hd 128 with two heads.
+/// where there is one: hd 256, and hd 128 with two heads. `g4_rowsplit`
+/// (`attn_decode.g4_rowsplit`) takes the 4×SIMD32 two-phase row-split builds
+/// (`attn_decode_g4_rowsplit{,_dynac}`) for `(128, false, _, 4)`.
 pub fn attn_decode_kernel(
     hd: usize,
     swa: bool,
     dynac: bool,
     gqa_heads: usize,
     short: bool,
+    g4_rowsplit: bool,
 ) -> Option<(&'static str, &'static [u32])> {
+    if g4_rowsplit && hd == 128 && !swa && gqa_heads == 4 {
+        return Some(if dynac {
+            (
+                "attn_decode_g4_rowsplit_dynac",
+                attn_decode_g4_rowsplit_dynac_spv(),
+            )
+        } else {
+            ("attn_decode_g4_rowsplit", attn_decode_g4_rowsplit_spv())
+        });
+    }
     if short && let Some(build) = attn_decode_short_kernel(hd, swa, dynac, gqa_heads) {
         return Some(build);
     }

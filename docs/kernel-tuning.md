@@ -2685,6 +2685,20 @@ iGPU's ladder takes there: those two cells compare two heads short against one
 head full. Qwen3-1.7B was not measured at those two depths. Why the integrated
 part loses is not explained ([open](backlog/xe-anv-register-spills.md)).
 
+`attn_decode.g4_rowsplit` (bool, default `false` on every device) selects the
+row-split 4-head builds (`attn_decode_g4_rowsplit` and
+`attn_decode_g4_rowsplit_dynac`, compiled from `attn_decode.comp -DG4_ROWSPLIT`)
+for decode split-K attention when `attn_split.decode_gqa_heads` selects 4 query
+heads per workgroup at head dim 128 without a sliding window. Instead of every
+lane holding all 4 heads' Q·K and P·V registers (which spills heavily on
+128-register SIMD32 parts), the row-split build runs 128 invocations arranged as
+4 pinned 32-lane subgroups, one subgroup per query head, with each subgroup
+holding one head's Q·K and P·V registers across two phases separated by a
+workgroup barrier so the 4 subgroups share K and V loads in L1D. Shapes outside
+head dim 128, sliding-window layers, and 1- or 2-head dispatches are unchanged.
+On a device that cannot pin subgroup size 32 or that runs the wave64 path, the
+parameter resolves back to `false` with the reason in `infr tune show`.
+
 `attn_split.decode_gqa_heads` (`auto`, 1, 2, 4, or a ladder) is how many query
 heads of one KV group a workgroup of the decode split-K attention
 (`attn_decode`) takes. At 1 each workgroup takes one head and one chunk of keys,

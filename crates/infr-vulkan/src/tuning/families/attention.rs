@@ -622,6 +622,22 @@ pub(super) const PARAMS: &[Param] = &[
     },
     Param {
         family: "attn_decode",
+        name: "g4_rowsplit",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "at head dim 128 without a sliding window and 4 query heads a workgroup \
+              (attn_split.decode_gqa_heads), take the 4xSIMD32 two-phase row-split builds \
+              (attn_decode_g4_rowsplit{,_dynac}, 128 threads, 1 query head per pinned 32-lane \
+              subgroup) instead of attn_decode_g4{,_dynac}. A device that cannot pin 32-lane \
+              subgroups, or runs the wave64 path, resolves it to false",
+        rule: "false on every device (rows can turn it on where it is measured faster)",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.attn_decode_g4_rowsplit),
+        set: |t, _, v| t.attn_decode_g4_rowsplit = v.flag(),
+    },
+    Param {
+        family: "attn_decode",
         name: "dsw",
         kind: Kind::Fixed,
         ty: Ty::Set(&[32]),

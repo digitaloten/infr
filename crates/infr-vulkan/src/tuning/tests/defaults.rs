@@ -119,6 +119,7 @@ fn defaults_are_the_pre_table_rules() {
             super::ShortPipeline::Off
         };
         assert_eq!(t.attn_decode_short_pipeline, short, "{id}");
+        assert!(!t.attn_decode_g4_rowsplit, "{id}");
         assert_eq!(t.attn_mrows_mode, super::AttnMrowsMode::Auto, "{id}");
         assert_eq!(
             t.attn_mrows_gqa_heads,
