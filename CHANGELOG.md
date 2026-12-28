@@ -83,7 +83,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   that the previous default failed. Other formats pay for it: Q4_0 and IQ4_XS
   prompts run at 0.56 to 0.63 of the previous speed at short context and about
   0.95 at 16k, Q8_0 at 0.94 to 1.01, and Q4_K_M prompts of 32 or 64 tokens at
-  about 0.83.
+  about 0.83. Set
+  `INFR_TUNE=gemm.mmq_lo@q4_0=false` (or `gemm.mmq_lo@iq4_xs=false`) to keep
+  that format on one code.
 - **Vulkan: compute barriers name storage accesses only.** On a Vulkan 1.3
   device the barrier between dependent dispatches uses `synchronization2` and
   orders storage reads and writes, where it named every kind of shader read
