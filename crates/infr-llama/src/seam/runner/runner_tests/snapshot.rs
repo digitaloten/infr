@@ -3,7 +3,7 @@ use super::harness::{
     Hooked, LFM3_RING_CTX, Q35_FIRST, Q35_VOCAB, Q35Run, VkHooks, lfm3_gguf, qwen35_gguf,
     with_vulkan_run,
 };
-use super::{Config, EngineConfig};
+use super::{Config, EngineConfig, SeamKv};
 use infr_core::backend::Backend as _;
 use infr_testkit::gguf::{Fill, Meta, SyntheticModel, TempGguf};
 
@@ -67,6 +67,15 @@ fn q35_boundary_reference(
     logits
 }
 
+/// An empty slot whose cache has decoded before. On a new cache the first step runs alone, which
+/// measures the pace a chain is cut to, so a reply stopped at its first token would never chain.
+fn paced_slot(vk: &infr_vulkan::VulkanBackend, run: &Q35Run<'_>) -> Option<SeamKv> {
+    let mut slot = None;
+    run(vk, &[5, 9], 2, &mut slot, None, None);
+    slot.as_mut().expect("slot initialized").reset();
+    slot
+}
+
 /// A chained decode runs every step of its chain on the device, so a stop partway through
 /// leaves qwen35's recurrent state past the tokens `cached` records. A next prompt that
 /// extends `cached` must not reuse that state, and must not pay for it with a prefill from
@@ -81,7 +90,7 @@ fn qwen35_chain_stopped_early_is_not_reused_vulkan() {
         let reference = q35_boundary_reference(vk, run, &first, &second);
 
         // Stop after the first kept token of a chain several steps long.
-        let mut slot = None;
+        let mut slot = paced_slot(vk, run);
         let req = crate::sampling::RequestCtx::new(Default::default());
         run(vk, &first, 6, &mut slot, Some(&req), None);
         let kv = slot.as_ref().expect("slot initialized");
@@ -472,7 +481,7 @@ fn lfm3_chain_stopped_early_resumes_past_the_window_vulkan() {
         let second = [&first[..], &[7, 2]].concat();
         let reference = q35_boundary_reference(vk, run, &first, &second);
 
-        let mut slot = None;
+        let mut slot = paced_slot(vk, run);
         let req = crate::sampling::RequestCtx::new(Default::default());
         run(vk, &first, 6, &mut slot, Some(&req), None);
         let kv = slot.as_ref().expect("slot initialized");

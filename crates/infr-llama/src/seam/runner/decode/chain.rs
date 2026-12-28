@@ -223,6 +223,9 @@ pub(super) fn chain_step<F: FnMut(u32)>(
         {
             let mut stop = false;
             let mut overflowed = false;
+            if ids.len() < n && ids.last() != Some(&u32::MAX) {
+                st.chain_allowed = st.chain_allowed.map(|a| a.min(ids.len()));
+            }
             let mut fed = 0usize;
             for &id in &ids {
                 if gpu_sample && id == u32::MAX {

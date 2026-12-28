@@ -17,15 +17,49 @@ impl DecodeReplay {
     }
 
     /// Replay the recording `n` times in one submit, or once in a submit a segment, and feed its
-    /// time to decode's cap.
-    pub(super) fn run(&self, be_: &VulkanBackend, n: usize) -> Result<()> {
+    /// time to decode's cap and to the pace of the cache it decoded into.
+    pub(super) fn run(&self, be_: &VulkanBackend, bindings: &Bindings, n: usize) -> Result<()> {
         let took = if n == 1 {
             self.recorded.replay()?
         } else {
             self.recorded.replay_n(n)?
         };
         be_.observe_replay(took, n, self.recorded.dispatches());
+        if let Some(cell) = self.pace(be_, bindings) {
+            cell.set(crate::pacing::Pace {
+                step_ns: took.as_nanos() as u64 / n as u64,
+                depth: held_in_params(read_pos0(be_, self.params.as_ref())?)?,
+            });
+        }
         Ok(())
+    }
+
+    /// The pace of the cache this decodes into, where a chain is bounded by one: on a device whose
+    /// decode has a cap of its own, and for a recording that can chain.
+    fn pace<'a>(
+        &self,
+        be_: &VulkanBackend,
+        bindings: &'a Bindings,
+    ) -> Option<&'a crate::pacing::PaceCell> {
+        if !be_.shared.separate_decode_cap || self.ring.is_none() {
+            return None;
+        }
+        let cache = bindings.get(self.paced_cache?)?;
+        crate::buffer::as_vk_buf(cache).ok().map(|b| &b.pace)
+    }
+
+    /// How many of the `n` steps asked for may run in one submit over a cache holding `held` rows:
+    /// under two, none may ([`crate::pacing::chain_steps`]).
+    pub(super) fn chain_length(
+        &self,
+        be_: &VulkanBackend,
+        bindings: &Bindings,
+        held: usize,
+        n: usize,
+    ) -> usize {
+        self.pace(be_, bindings).map_or(n, |cell| {
+            n.min(crate::pacing::chain_steps(cell.get(), held))
+        })
     }
 }
 
@@ -543,6 +577,10 @@ fn record_decode_replay(
         positions,
         recorded,
         cut_at,
+        paced_cache: graph.ops.iter().find_map(|op| match op {
+            Op::Attention { k_cache, .. } => Some(*k_cache),
+            _ => None,
+        }),
         epoch,
         aliases_rev,
         gqa,

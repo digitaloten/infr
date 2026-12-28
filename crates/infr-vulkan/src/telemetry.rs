@@ -181,6 +181,13 @@ impl VulkanBackend {
             .expect("decode refusal poisoned") = refusal;
     }
 
+    /// How many chained decodes this backend declined because the KV cache's pace allowed no two
+    /// steps in one submit: a new cache, a jump in depth, or a slow step. Each cost one step run
+    /// alone.
+    pub fn chains_unpaced(&self) -> u64 {
+        self.shared.chains_unpaced.load(Ordering::Relaxed)
+    }
+
     /// Test hook: move the dense streaming session's placement epoch
     /// (`pager::DensePagerSession::placement_epoch`) just before the `n`th decode replay from now
     /// checks it (`n >= 1`; `0` cancels a pending move). Nothing is re-placed, so a correct
