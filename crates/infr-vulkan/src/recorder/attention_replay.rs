@@ -635,6 +635,7 @@ impl<'a> Recorder<'a> {
             true,
             gqa,
             self.be.tuning().attn_decode_short_pipeline.covers(hd),
+            self.be.tuning().attn_decode_g4_rowsplit,
         );
         build.map(|(n, s)| (n, s, gqa))
     }
