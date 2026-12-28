@@ -441,7 +441,11 @@ replay = true # false records no decode replay tape
 # (attn_decode_g4_rowsplit{,_dynac}, 128 threads, 1 query head per pinned
 # 32-lane subgroup) instead of attn_decode_g4{,_dynac}. Resolves back to false
 # on devices that cannot pin 32-lane subgroups or run the wave64 path.
-# Default: false.
+# Default: false, true on a discrete Intel Xe1 under Mesa ANV (measured on an
+# Arc A750, paired with attn_split.decode_gqa_heads = "4"). Setting this to
+# false alone on discrete Xe1 leaves decode_gqa_heads = "4" (the spilling
+# attn_decode_g4 build); to revert to the 2-head short build set both
+# attn_decode.g4_rowsplit=false and attn_split.decode_gqa_heads=2.
 # "attn_decode.g4_rowsplit" = false
 # Small-m (rows > 1) static split-K pass 1 uses the row-major grid
 # (rows * group, n_chunks, nkv) (-DROWS_X builds of attn_partial.comp,
