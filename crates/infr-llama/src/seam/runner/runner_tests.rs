@@ -12,6 +12,8 @@ use super::{
 // A file a `#[path]` loads looks for its modules beside itself, so each names its own.
 #[path = "runner_tests/arena_estimate.rs"]
 mod arena_estimate;
+#[path = "runner_tests/bench_depth.rs"]
+mod bench_depth;
 #[path = "runner_tests/bound.rs"]
 mod bound;
 #[path = "runner_tests/context.rs"]
@@ -22,6 +24,10 @@ mod decode;
 mod deltanet;
 #[path = "runner_tests/denoise.rs"]
 mod denoise;
+#[path = "runner_tests/denoise_emulated.rs"]
+mod denoise_emulated;
+#[path = "runner_tests/denoise_feed.rs"]
+mod denoise_feed;
 #[path = "runner_tests/device_memory.rs"]
 mod device_memory;
 #[path = "runner_tests/harness.rs"]
@@ -30,6 +36,8 @@ mod harness;
 mod rope;
 #[path = "runner_tests/rules.rs"]
 mod rules;
+#[path = "runner_tests/shutdown.rs"]
+mod shutdown;
 #[path = "runner_tests/snapshot.rs"]
 mod snapshot;
 #[path = "runner_tests/turns.rs"]

@@ -1,15 +1,25 @@
 use super::*;
+use crate::compare::reps::{DEPTH_NOTE, DEPTH_NOTE_UNMATCHED};
+
+/// A run that counts `rates`: one warm-up rep of 2 s, then they.
+fn run_of(rates: &[f64]) -> Run {
+    let reps = std::iter::once(1.0)
+        .chain(rates.iter().copied())
+        .map(|ts| Rep { ts, secs: 2.0 })
+        .collect();
+    Run::new(&Cell::pp(512, 0), reps, 1)
+}
 
 fn ran(rounds: &[&[f64]]) -> Side {
-    Side::Ran(rounds.iter().map(|r| r.to_vec()).collect())
+    Side::Ran(rounds.iter().map(|r| run_of(r)).collect())
 }
 
 #[test]
 fn a_cell_runs_infr_llama_llama_infr() {
     let mut order = Vec::new();
-    let (infr, llama) = run_cell(|tool| {
+    let (infr, llama) = run_cell(ABBA, |tool| {
         order.push(tool);
-        Ok(vec![order.len() as f64])
+        Ok(run_of(&[order.len() as f64]))
     });
     assert_eq!(order, [Tool::Infr, Tool::Llama, Tool::Llama, Tool::Infr]);
     // infr ran 1st and 4th, llama.cpp 2nd and 3rd.
@@ -20,11 +30,11 @@ fn a_cell_runs_infr_llama_llama_infr() {
 #[test]
 fn a_failing_tool_is_recorded_and_the_other_still_runs() {
     let mut calls = Vec::new();
-    let (infr, llama) = run_cell(|tool| {
+    let (infr, llama) = run_cell(ABBA, |tool| {
         calls.push(tool);
         match tool {
             Tool::Infr => Err(Failure::Memory),
-            Tool::Llama => Ok(vec![10.0, 20.0]),
+            Tool::Llama => Ok(run_of(&[10.0, 20.0])),
         }
     });
     assert_eq!(infr, Side::NotRun("not run: memory".into()));
@@ -36,12 +46,12 @@ fn a_failing_tool_is_recorded_and_the_other_still_runs() {
 #[test]
 fn a_failure_in_the_second_round_keeps_the_first_and_says_so() {
     let mut infr_runs = 0;
-    let (infr, llama) = run_cell(|tool| match tool {
-        Tool::Llama => Ok(vec![50.0]),
+    let (infr, llama) = run_cell(ABBA, |tool| match tool {
+        Tool::Llama => Ok(run_of(&[50.0])),
         Tool::Infr => {
             infr_runs += 1;
             if infr_runs == 1 {
-                Ok(vec![100.0, 102.0])
+                Ok(run_of(&[100.0, 102.0]))
             } else {
                 Err(Failure::Memory)
             }
@@ -49,13 +59,15 @@ fn a_failure_in_the_second_round_keeps_the_first_and_says_so() {
     });
     assert_eq!(
         infr,
-        Side::Partial(vec![vec![100.0, 102.0]], "memory".into())
+        Side::Partial(vec![run_of(&[100.0, 102.0])], "memory".into())
     );
     assert_eq!(llama, ran(&[&[50.0], &[50.0]]));
     let row = CellRow {
         model: "m".into(),
         quant: "q".into(),
         shape: "pp512@d0".into(),
+        at_depth: false,
+        matched: false,
         load: None,
         infr,
         llama,
@@ -73,7 +85,7 @@ fn a_failure_in_the_second_round_keeps_the_first_and_says_so() {
 
 #[test]
 fn a_partial_figure_names_its_cause_without_repeating_not_run() {
-    let rounds = vec![vec![100.0, 102.0]];
+    let rounds = vec![run_of(&[100.0, 102.0])];
     assert_eq!(
         Side::Partial(rounds.clone(), Failure::Memory.cause()).text(),
         "101 (partial: memory)"
@@ -85,12 +97,21 @@ fn a_partial_figure_names_its_cause_without_repeating_not_run() {
 }
 
 #[test]
-fn the_figure_is_the_mean_of_every_rep_and_keeps_full_precision() {
+fn the_figure_is_the_mean_of_the_rounds_counted_reps_and_keeps_full_precision() {
     let side = ran(&[&[100.0, 101.0, 102.0], &[103.0, 104.0, 105.5]]);
-    assert_eq!(side.avg(), Some(615.5 / 6.0));
+    assert_eq!(side.avg(), Some((101.0 + 312.5 / 3.0) / 2.0));
     assert_eq!(side.text(), "103");
     assert_eq!(side.spread(), "100-106");
-    assert_eq!(side.to_json()["avg"], json!(615.5 / 6.0));
+    assert_eq!(side.to_json()["avg"], json!((101.0 + 312.5 / 3.0) / 2.0));
+    let rep = &side.to_json()["rounds"][0]["reps"];
+    assert_eq!(rep[0], json!({ "t_s": 1.0, "secs": 2.0, "counted": false }));
+    assert_eq!(rep[1]["counted"], true);
+    assert_eq!(
+        side.to_json()["drift"],
+        Value::Null,
+        "too few reps to compare"
+    );
+    assert_eq!(side.first_reps(), "1.0, 1.0");
     assert_eq!(ran(&[&[12.34]]).text(), "12.3");
 }
 
@@ -158,27 +179,32 @@ const INFR_JSON: &str = r#"[{"avg_ts": 1356.56, "reps_ts": [1353.29, 1356.00, 13
 /// `llama-bench -o json` rows: the field names its `json_printer` writes, with a distractor
 /// row beside the one asked for.
 const LLAMA_JSON: &str = r#"[
-{"build_commit": "d8c5a344f", "build_number": 7500, "cpu_info": "cpu", "gpu_info": "NVIDIA GeForce MX550", "backends": "Vulkan", "model_filename": "m.gguf", "model_type": "qwen3 0.6B Q4_K - Medium", "model_size": 396705792, "model_n_params": 596049920, "n_batch": 2048, "n_ubatch": 512, "n_threads": 8, "type_k": "f16", "type_v": "f16", "n_gpu_layers": 999, "flash_attn": -1, "n_prompt": 512, "n_gen": 0, "n_depth": 0, "test_time": "2026-12-15T00:00:00Z", "avg_ns": 1, "stddev_ns": 1, "avg_ts": 9999.0, "stddev_ts": 1.0, "samples_ts": [9999.0, 9999.0, 9999.0]},
-{"build_commit": "d8c5a344f", "build_number": 7500, "cpu_info": "cpu", "gpu_info": "NVIDIA GeForce MX550", "backends": "Vulkan", "model_filename": "m.gguf", "model_type": "qwen3 0.6B Q4_K - Medium", "model_size": 396705792, "model_n_params": 596049920, "n_batch": 2048, "n_ubatch": 512, "n_threads": 8, "type_k": "f16", "type_v": "f16", "n_gpu_layers": 999, "flash_attn": -1, "n_prompt": 2048, "n_gen": 256, "n_depth": 16384, "test_time": "2026-12-15T00:00:00Z", "avg_ns": 1, "stddev_ns": 1, "avg_ts": 1229.374319, "stddev_ts": 15.2, "samples_ts": [1251.58, 1220.87, 1215.68]}
+{"build_commit": "d8c5a344f", "build_number": 7500, "cpu_info": "cpu", "gpu_info": "NVIDIA GeForce MX550", "backends": "Vulkan", "model_filename": "m.gguf", "model_type": "qwen3 0.6B Q4_K - Medium", "model_size": 396705792, "model_n_params": 596049920, "n_batch": 2048, "n_ubatch": 512, "n_threads": 8, "type_k": "f16", "type_v": "f16", "n_gpu_layers": 999, "flash_attn": -1, "n_prompt": 512, "n_gen": 0, "n_depth": 0, "test_time": "2026-12-15T00:00:00Z", "avg_ns": 1, "stddev_ns": 1, "avg_ts": 9999.0, "stddev_ts": 1.0, "samples_ns": [51205, 51205, 51205], "samples_ts": [9999.0, 9999.0, 9999.0]},
+{"build_commit": "d8c5a344f", "build_number": 7500, "cpu_info": "cpu", "gpu_info": "NVIDIA GeForce MX550", "backends": "Vulkan", "model_filename": "m.gguf", "model_type": "qwen3 0.6B Q4_K - Medium", "model_size": 396705792, "model_n_params": 596049920, "n_batch": 2048, "n_ubatch": 512, "n_threads": 8, "type_k": "f16", "type_v": "f16", "n_gpu_layers": 999, "flash_attn": -1, "n_prompt": 2048, "n_gen": 256, "n_depth": 16384, "test_time": "2026-12-15T00:00:00Z", "avg_ns": 1, "stddev_ns": 1, "avg_ts": 1229.374319, "stddev_ts": 15.2, "samples_ns": [1840873, 1887178, 1895236], "samples_ts": [1251.58, 1220.87, 1215.68]}
 ]"#;
+
+fn rates(reps: &[Rep]) -> Vec<f64> {
+    reps.iter().map(|r| r.ts).collect()
+}
 
 #[test]
 fn an_infr_bench_row_gives_its_reps_and_placement() {
-    let (reps, row) = parse_infr_output(true, INFR_JSON.as_bytes(), "").unwrap();
-    assert_eq!(reps, [1353.29, 1356.00, 1360.38]);
+    let cell = Cell::pp(512, 0);
+    let (reps, row) = parse_infr_output(&cell, 3, true, INFR_JSON.as_bytes(), "").unwrap();
+    assert_eq!(rates(&reps), [1353.29, 1356.00, 1360.38]);
     assert_eq!(row["ubatch"], 512);
     assert_eq!(row["kv_k"], "f16");
     assert_eq!(
-        parse_infr_output(false, b"", &no_kv_fits_stderr()).unwrap_err(),
+        parse_infr_output(&cell, 3, false, b"", &no_kv_fits_stderr()).unwrap_err(),
         Failure::Memory,
         "a failed child is classified from its whole stderr"
     );
     assert!(matches!(
-        parse_infr_output(true, b"not json", ""),
+        parse_infr_output(&cell, 3, true, b"not json", ""),
         Err(Failure::Error(_))
     ));
     assert!(matches!(
-        parse_infr_output(true, br#"[{"avg_ts": 1.0}]"#, ""),
+        parse_infr_output(&cell, 3, true, br#"[{"avg_ts": 1.0}]"#, ""),
         Err(Failure::Error(_))
     ));
 }
@@ -186,19 +212,20 @@ fn an_infr_bench_row_gives_its_reps_and_placement() {
 #[test]
 fn a_llama_bench_row_is_picked_by_its_shape_and_gives_its_samples() {
     let cell = Cell::pg(2048, 256, 16384);
-    let (reps, row) = parse_llama_output(&cell, LLAMA_JSON.as_bytes(), "").unwrap();
-    assert_eq!(reps, [1251.58, 1220.87, 1215.68]);
+    let (reps, row) = parse_llama_output(&cell, 3, LLAMA_JSON.as_bytes(), "").unwrap();
+    assert_eq!(rates(&reps), [1251.58, 1220.87, 1215.68]);
     assert_eq!(row["build_commit"], "d8c5a344f");
     assert_eq!(row["n_ubatch"], 512);
     // A shape the run printed no row for.
     assert!(matches!(
-        parse_llama_output(&Cell::tg(128, 0), LLAMA_JSON.as_bytes(), ""),
+        parse_llama_output(&Cell::tg(128, 0), 3, LLAMA_JSON.as_bytes(), ""),
         Err(Failure::Error(_))
     ));
     // No JSON at all: the cause is on stderr.
     assert_eq!(
         parse_llama_output(
             &cell,
+            3,
             b"",
             "ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory\n"
         )
@@ -212,6 +239,8 @@ fn row(infr: Side, llama: Side) -> CellRow {
         model: "Qwen3-0.6B".into(),
         quant: "Q4_K_M".into(),
         shape: "pp512@d0".into(),
+        at_depth: false,
+        matched: false,
         load: Some(0.5),
         infr,
         llama,
@@ -232,7 +261,7 @@ fn a_table_row_has_the_plan_s_six_columns() {
     );
     assert_eq!(
         r.detail_row(),
-        "| Qwen3-0.6B | pp512@d0 | 2764-2764 | 2649-2649 | 0.50 |"
+        "| Qwen3-0.6B | pp512@d0 | 2764-2764 | 2649-2649 | 1.0 | 1.0 | - | - | 0.50 |"
     );
 }
 
@@ -416,8 +445,10 @@ mod stubs {
         let stub = Stub::printing(INFR_JSON);
         let mb = bench_harness(stub.exe.clone(), Vec::new());
         let mut prov = Provenance::default();
-        let reps = mb.standard_infr(&Cell::pp(512, 0), &mut prov).unwrap();
-        assert_eq!(reps, [1353.29, 1356.00, 1360.38]);
+        let reps = mb
+            .standard_infr(&Cell::pp(512, 0), 3, None, &mut prov)
+            .unwrap();
+        assert_eq!(rates(&reps), [1353.29, 1356.00, 1360.38]);
         let infr = prov.infr.unwrap();
         assert_eq!(infr["ubatch"], 512);
         assert_eq!(infr["kv_v"], "f16");
@@ -430,7 +461,7 @@ mod stubs {
         let stub = Stub::failing(&no_kv_fits_stderr());
         let mb = bench_harness(stub.exe.clone(), Vec::new());
         let err = mb
-            .standard_infr(&Cell::pp(4096, 16384), &mut Provenance::default())
+            .standard_infr(&Cell::pp(4096, 16384), 3, None, &mut Provenance::default())
             .unwrap_err();
         assert_eq!(err, Failure::Memory);
     }
@@ -441,10 +472,11 @@ mod stubs {
         let mut mb = bench_harness("infr".into(), Vec::new());
         mb.llama_bench = stub.exe.to_string_lossy().into_owned();
         let mut prov = Provenance::default();
-        let reps = mb
-            .standard_llama(&Cell::pg(2048, 256, 16384), &mut prov)
+        let (reps, pause) = mb
+            .standard_llama(&Cell::pg(2048, 256, 16384), 3, &mut prov)
             .unwrap();
-        assert_eq!(reps, [1251.58, 1220.87, 1215.68]);
+        assert_eq!(pause, None, "the stub printed no progress");
+        assert_eq!(rates(&reps), [1251.58, 1220.87, 1215.68]);
         let llama = prov.llama.unwrap();
         assert_eq!(llama["build_commit"], "d8c5a344f");
         assert_eq!(llama["build_number"], 7500);
@@ -461,8 +493,266 @@ mod stubs {
         let mut mb = bench_harness("infr".into(), Vec::new());
         mb.llama_bench = stub.exe.to_string_lossy().into_owned();
         let err = mb
-            .standard_llama(&Cell::pp(512, 0), &mut Provenance::default())
+            .standard_llama(&Cell::pp(512, 0), 3, &mut Provenance::default())
             .unwrap_err();
         assert_eq!(err, Failure::Memory);
+    }
+
+    /// A stub tool that notes each `-r` in `calls` and prints the reps that `-r` asks for: a
+    /// first one half as fast, then warm ones of 2 ms.
+    fn counting_tool(json: &str) -> Stub {
+        Stub::new(&format!(
+            r#"[ $# -eq 0 ] && exit 0
+r=1
+while [ $# -gt 0 ]; do [ "$1" = -r ] && r=$2; shift; done
+echo "$r" >> "$(dirname "$0")/calls"
+awk -v r="$r" 'function list(first, warm,   i, s) {{
+  s = first; for (i = 1; i < r; i++) s = s ", " warm; return s }}
+BEGIN {{ {json} }}'"#
+        ))
+    }
+
+    fn calls(stub: &Stub) -> String {
+        std::fs::read_to_string(stub.dir.join("calls")).unwrap()
+    }
+
+    #[test]
+    fn both_tools_get_the_same_reps_and_drop_the_same_ones() {
+        // 512 tokens at 256000 t/s is 2 ms.
+        let infr =
+            counting_tool(r#"printf "[{\"avg_ts\": 1, \"reps_ts\": [%s]}]", list(128000, 256000)"#);
+        let llama = counting_tool(
+            r#"printf "[{\"n_prompt\": 512, \"n_gen\": 0, \"avg_ts\": 1, ";
+printf "\"samples_ts\": [%s], \"samples_ns\": [%s]}]", list(128000, 256000), list(4000000, 2000000)"#,
+        );
+        let mut mb = bench_harness(infr.exe.clone(), Vec::new());
+        mb.llama_bench = llama.exe.to_string_lossy().into_owned();
+        mb.reps = 3;
+        let cell = Cell::pp(512, 0);
+        let i = mb.infr(&cell, None).unwrap();
+        let l = mb.llama(&cell).unwrap();
+        assert_eq!(calls(&infr), "4\n1020\n");
+        assert_eq!(calls(&llama), "4\n1020\n");
+        for run in [i, l] {
+            assert_eq!(run.figure(), Some(256_000.0));
+            assert_eq!(run.first().unwrap().ts, 128_000.0);
+            assert!(!run.short());
+        }
+    }
+
+    /// At depth llama.cpp runs first, and infr's child gets its restore as the rep pause.
+    #[test]
+    fn at_depth_infr_s_reps_pause_as_long_as_llama_s_restore() {
+        let infr = Stub::new(
+            r#"[ $# -eq 0 ] && exit 0
+echo "$*" >> "$(dirname "$0")/calls"
+echo '[{"reps_ts": [1000, 1000]}]'"#,
+        );
+        let llama = Stub::new(
+            r#"[ $# -eq 0 ] && exit 0
+echo "$*" >> "$(dirname "$0")/calls"
+for l in "depth run 1/2" "prompt run 1/2"; do echo "$l" >&2; done
+sleep 0.3
+for l in "depth run 2/2 (cached)" "prompt run 2/2"; do echo "$l" >&2; done
+echo '[{"n_prompt": 4, "n_gen": 0, "samples_ts": [1000, 1000], "samples_ns": [1, 1]}]'"#,
+        );
+        let mut mb = bench_harness(infr.exe.clone(), Vec::new());
+        mb.llama_bench = llama.exe.to_string_lossy().into_owned();
+        let cell = Cell::pp(4, 4096);
+        let mut pause_ms = None;
+        let mut prov = Provenance::default();
+        let mut run = |tool| standard_run(&mb, &cell, 1, tool, &mut pause_ms, &mut prov);
+        let (i, l) = run_cell(mb.round_order(&cell), &mut run);
+        let restored: f64 = l.pauses(true).split(", ").next().unwrap().parse().unwrap();
+        // Well under the stub's sleep: a loaded machine can read the lines before it late.
+        assert!((150.0..5000.0).contains(&restored), "{restored}");
+        // Both of infr's rounds follow llama.cpp's first one.
+        assert_eq!(i.pauses(true), format!("{restored:.1}, {restored:.1}"));
+        let json = i.to_json()["rounds"][0]["rep_pause_ms"].as_f64().unwrap();
+        assert!((json - restored).abs() < 0.1, "{json}");
+        let args = calls(&infr);
+        assert!(
+            args.contains(&format!("--rep-pause-ms {restored:.1}")),
+            "{args}"
+        );
+        assert!(calls(&llama).contains("--progress"));
+        // At depth 0 nothing is read and nothing pauses.
+        assert!(!mb.matches_restore(&Cell::pp(4, 0)));
+        assert_eq!(mb.round_order(&Cell::pp(4, 0))[0], Tool::Infr);
+        mb.ngl = 0;
+        assert!(!mb.matches_restore(&cell));
+        mb.ngl = 99;
+        for dev in ["metal", "cpu"] {
+            mb.dev = dev.into();
+            assert!(!mb.matches_restore(&cell), "{dev}");
+        }
+    }
+
+    /// The pair `infr compare` and `--sweep` measure: llama.cpp first at depth, its restore
+    /// handed to infr, and the old order without a pause at depth 0.
+    #[test]
+    fn both_tools_run_in_the_order_the_pause_needs() {
+        let log = std::env::temp_dir().join(format!("infr-compare-order-{}", std::process::id()));
+        let infr = Stub::new(&format!(
+            r#"[ $# -eq 0 ] && exit 0
+echo "infr $*" >> "{}"
+echo '[{{"reps_ts": [1, 1]}}]'"#,
+            log.display()
+        ));
+        let llama = Stub::new(&format!(
+            r#"[ $# -eq 0 ] && exit 0
+echo "llama $*" >> "{}"
+case "$*" in *"-d 4096"*) ns=1 ;; *) ns=2000000000 ;; esac
+for l in "depth run 1/2" "prompt run 1/2"; do echo "$l" >&2; done
+sleep 0.3
+for l in "depth run 2/2 (cached)" "prompt run 2/2"; do echo "$l" >&2; done
+echo "[{{\"n_prompt\": 4, \"n_gen\": 0, \"samples_ts\": [1, 1], \"samples_ns\": [$ns, $ns]}}]""#,
+            log.display()
+        ));
+        let mut mb = bench_harness(infr.exe.clone(), Vec::new());
+        mb.llama_bench = llama.exe.to_string_lossy().into_owned();
+        let measured = |cell| {
+            std::fs::remove_file(&log).ok();
+            let (infr, llama) = mb.measure_both(&cell, None);
+            let order = std::fs::read_to_string(&log).unwrap();
+            (infr.unwrap(), llama.unwrap(), order)
+        };
+        let (i, l, order) = measured(Cell::pp(4, 4096));
+        let ms = l.pause_ms().unwrap();
+        assert!(ms >= 150.0, "{ms}");
+        assert_eq!(i.pause_ms(), Some(ms));
+        assert!(order.starts_with("llama "), "{order}");
+        assert!(
+            order.contains(&format!("--rep-pause-ms {ms:.1}")),
+            "{order}"
+        );
+        let (i, l, order) = measured(Cell::pp(4, 0));
+        assert_eq!((i.pause_ms(), l.pause_ms()), (None, None));
+        assert!(order.starts_with("infr "), "{order}");
+        assert!(!order.contains("--rep-pause-ms"), "{order}");
+        std::fs::remove_file(&log).ok();
+    }
+
+    #[test]
+    fn a_tool_that_returns_fewer_reps_than_asked_has_no_figure() {
+        let one = r#"printf "[{\"avg_ts\": 9, \"reps_ts\": [9]}]""#;
+        let infr = counting_tool(one);
+        let llama = Stub::printing(
+            r#"[{"n_prompt": 512, "n_gen": 0, "avg_ts": 9, "samples_ts": [9], "samples_ns": [1]}]"#,
+        );
+        let mut mb = bench_harness(infr.exe.clone(), Vec::new());
+        mb.llama_bench = llama.exe.to_string_lossy().into_owned();
+        let cell = Cell::pp(512, 0);
+        let err = mb.infr(&cell, None).unwrap_err().to_string();
+        assert_eq!(err, "infr bench: 1 reps in reps_ts, expected 2");
+        let log = crate::test_log::logged(|| assert!(mb.llama(&cell).is_none()));
+        assert!(log.contains("1 reps in samples_ts, expected 2"), "{log}");
+    }
+}
+
+#[test]
+fn the_depth_note_goes_with_a_cell_at_depth() {
+    let run = |at_depth| {
+        let mut r = row(ran(&[&[1.0]]), ran(&[&[1.0]]));
+        r.at_depth = at_depth;
+        ModelRun {
+            name: "m".into(),
+            quant: "q".into(),
+            n_ctx_train: None,
+            prov: Provenance::default(),
+            rows: vec![r],
+            status: None,
+        }
+    };
+    let o = opts(&[], &[]);
+    assert_eq!(standard_json(&o, &[run(false)])["depth_note"], Value::Null);
+    assert_eq!(standard_json(&o, &[run(true)])["depth_note"], DEPTH_NOTE);
+    // Where no restore is read, the note says that infr did not pause.
+    let metal = StandardOpts {
+        dev: "metal",
+        ..opts(&[], &[])
+    };
+    assert_eq!(
+        standard_json(&metal, &[run(true)])["depth_note"],
+        DEPTH_NOTE_UNMATCHED
+    );
+}
+
+/// A restore that was to be matched and was not read says so in the details.
+#[test]
+fn an_unread_restore_is_said_in_the_details() {
+    let mut r = row(ran(&[&[1.0]]), ran(&[&[1.0]]));
+    assert!(
+        r.detail_row().contains("| - | - | 0.50 |"),
+        "{}",
+        r.detail_row()
+    );
+    r.matched = true;
+    assert!(
+        r.detail_row().contains("| not read | not read | 0.50 |"),
+        "{}",
+        r.detail_row()
+    );
+}
+
+/// Two rounds of unequal length weigh alike: the mean of their means, not of their reps.
+#[test]
+fn a_long_round_weighs_no_more_than_a_short_one() {
+    let side = ran(&[&[100.0], &[200.0, 200.0, 200.0]]);
+    assert_eq!(side.avg(), Some(150.0));
+    assert_eq!(side.text(), "150");
+}
+
+#[test]
+fn a_short_side_says_so_in_its_json() {
+    let cell = Cell::pp(2, 0);
+    let reps = vec![
+        Rep {
+            ts: 1.0,
+            secs: 1e-4
+        };
+        MAX_RUN_REPS
+    ];
+    let side = Side::Ran(vec![Run::new(&cell, reps, 1)]);
+    assert_eq!(side.to_json()["short"], true);
+    assert_eq!(side.to_json()["rounds"][0]["short"], true);
+    assert_eq!(ran(&[&[1.0]]).to_json()["short"], false);
+}
+
+#[test]
+fn each_tool_s_first_rep_is_in_its_own_column() {
+    let side = |first: f64| {
+        let reps = [first, 50.0].map(|ts| Rep { ts, secs: 2.0 }).to_vec();
+        Side::Ran(vec![Run::new(&Cell::pp(512, 0), reps, 1)])
+    };
+    assert_eq!(
+        row(side(7.0), side(9.0)).detail_row(),
+        "| Qwen3-0.6B | pp512@d0 | 50.0-50.0 | 50.0-50.0 | 7.0 | 9.0 | - | - | 0.50 |"
+    );
+}
+
+#[test]
+fn a_row_knows_whether_its_cell_is_at_depth() {
+    let run = ModelRun::failed("m".into(), "q".into(), None, "x".into());
+    let none = || Side::NotRun("x".into());
+    let at = |cell| CellRow::new(&run, &cell, false, None, none(), none()).at_depth;
+    assert!(at(Cell::pp(4, 4096)));
+    assert!(!at(Cell::pp(4096, 0)));
+}
+
+/// The header says that llama.cpp goes first at depth only where it does.
+#[test]
+fn the_header_gives_the_order_the_cells_run_in() {
+    let on = |dev, ngl| {
+        header(&StandardOpts {
+            dev,
+            ngl,
+            ..opts(&[], &[])
+        })
+    };
+    let first = "ABBA order (llama.cpp first at depth), llama-bench";
+    assert!(on("Vulkan0", 99).contains(first));
+    for other in [on("metal", 99), on("Vulkan0", 0)] {
+        assert!(other.contains("ABBA order, llama-bench"), "{other}");
     }
 }

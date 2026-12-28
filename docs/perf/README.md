@@ -92,6 +92,7 @@ Each session updates the pages it owns after each slice that can change speed
 | `rx9060xt-radv.md`                    | `linux-9060xt-infr`                  |
 | `rx9060xt-amdwin.md`, `rdna4-amdwin/` | `windows-9060xt-infr`                |
 | `mx550.md`, `xe1-anv.md`              | `office-infr`                        |
+| `arc-a750-anv.md`                     | the Arc A750 box                     |
 
 **File name.** `<gpu>-<driver>.md` (`rx7900xtx-radv.md`, `xe1-anv.md`) for a
 discrete card or an integrated GPU that exists on one machine. The Raphael iGPU
@@ -149,9 +150,16 @@ containing **only** the runs referenced by the two tables. A `Runs` entry gives
 the date, the `infr` sha, the compared engine's `build_commit` (and fork or
 engine name, when not upstream `llama.cpp`) and build type, the driver, the
 exact command, the arm order, the reps, the load range or `gatr perf` window
-(start–end), and each tool's ubatch. Per-run per-cell spread/load sub-tables are
+(start–end), and each tool's ubatch. For each cell at depth it also gives the
+restore time infr's reps paused (`--rep-pause-ms`), which changes with the
+model, the depth and the run. Per-run per-cell spread/load sub-tables are
 explicitly not kept; the load range (min–max / start–end) is folded into the
 run's bullet.
+
+`infr compare`'s figures leave out each run's warm-up reps
+([the rule](benchmarking.md#the-warm-up-before-a-figure)). A figure recorded
+before the rule includes them, so do not read a short cell's change across it as
+a change in either tool.
 
 The required models and shapes come first, in the order of the canonical shapes
 in `docs/perf/benchmarking.md` (until moved into `docs/perf/benchmarking.md`,
@@ -204,7 +212,11 @@ change speed, not only the sweeps, so that it stays current:
 
 1. Once the slice has landed, measure infr at that commit on the cells the slice
    touches, plus `pp512@d16k` and `pp512@d32k`, with the command, reps and
-   settings the page's figure was taken with.
+   settings the page's figure was taken with. At depth, pass the reference run's
+   restore time as `--rep-pause-ms`
+   ([depth cells](benchmarking.md#depth-cells-start-from-an-idle-card)); without
+   it a warm infr is divided by a cold llama.cpp. A reference taken without the
+   pause has no such value: measure both tools on that cell.
 2. Do not run the compared engine again. Its recorded `t/s` is a fixed
    reference: the new ratio is the new infr `t/s` over the recorded one, to two
    decimals where either `t/s` is a rounded integer. A cell with no reference
@@ -212,8 +224,9 @@ change speed, not only the sweeps, so that it stays current:
 3. Replace the infr `t/s`, the ratio and the run in the cell's row, and move the
    row to the other table when it crosses 1.0. Slower results are recorded too.
 4. Add one `Runs` entry for the slice: date, infr sha, driver, command, reps and
-   load. The `Run` column reads `19, ref 11`: infr from Run 19, the compared
-   engine from Run 11. An entry stays as long as a row names it, either way.
+   load, and the `--rep-pause-ms` of its depth cells. The `Run` column reads
+   `19, ref 11`: infr from Run 19, the compared engine from Run 11. An entry
+   stays as long as a row names it, either way.
 5. Commit the page on its own right after the slice, since it names the slice's
    sha.
 

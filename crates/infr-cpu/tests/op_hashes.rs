@@ -393,7 +393,7 @@ fn linear_cases() -> Vec<Case> {
             .filter(|d| !matches!(d, DType::Turbo2 | DType::Turbo3 | DType::Turbo4)),
     );
     for dt in dts {
-        // Production F16 and Bf16 dots use AVX-512F / AVX-512-BF16 reductions that intentionally
+        // Production F16 and Bf16 dots use AVX-512F reductions that intentionally
         // differ from 8-lane scalar; pin their op-hash cases in reference mode so cross-tier and
         // cross-OS bit-identity remains verified.
         for m in [1usize, 5, 19] {
@@ -1553,6 +1553,10 @@ fn moe(name: &str, dt: DType, rows: usize, gating: MoeGating, variant: u8) -> Ca
         weight_before: variant == 3,
         ep_band: None,
         exp_probs_b,
+        router_b: None,
+        gate_exps_b: None,
+        up_exps_b: None,
+        down_exps_b: None,
         n_expert_groups: if variant == 1 { 4 } else { 0 },
         n_expert_groups_used: if variant == 1 { 2 } else { 0 },
         expert_ids,
@@ -1573,6 +1577,7 @@ fn moe_route(name: &str, rows: usize, gating: MoeGating, biased: bool) -> Case {
         router_x: x,
         router,
         exp_probs_b,
+        router_b: None,
         dst_ids,
         dst_scores,
         ne: ne as u32,

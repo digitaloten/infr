@@ -99,6 +99,45 @@ the unified runner's phase 4.
   grows by C) and the loop advances. `-n` derives the block count:
   `blocks = ceil(n_predict / canvas_length)`.
 
+A canvas step is a phase of its own, `Phase::Denoise`, in the precision report
+and in the emulated reference's table: filed under the prefill or the per-token
+decode, its batched kernels would read as a phase that mixes data types.
+
+Vulkan and Metal build the canvas norm and the self-conditioning into the step's
+graph (`emit_canvas_embed`), and the CPU computes both on the host. An emulated
+reference has to run the graph the GPU ran, so it builds them into its graph too
+(`GraphShape::canvas_in_graph`, `CpuBackend::with_canvas_in_graph`), reading the
+previous step's logits from the ping pair as Vulkan does. It emulates what the
+report files of the step, the projections and the attention; the softmax, the
+norms and the activation functions run in f32.
+
+**One ulp can flip a rounding in that reference.** The emulated canvas step
+follows the card to f32 rounding until a difference of one ulp flips a coarser
+rounding, f16 or int8, and as each step conditions on its own logits the gap
+then grows. Measured on the card test's synthetic model
+(`quantized_canvas_gguf`) against the Raphael's run (RADV), with random noise of
+up to 1 ulp on each non-integer f32 result of the emulated run's ops, over 300
+seeds: the first of the four steps stayed within 5e-7 of the largest logit, and
+at the three after, 48, 65 and 65 runs ended more than 3.5e-4 from the card, by
+up to 0.040, 0.21 and 0.54. With `self_cond_pre_norm.weight` stored `Q4_0` as
+well, the run without noise already stands 2.1e-3 from the card at the fourth
+step. Read op by op with nothing fed, that step's first gap is at the second
+layer's attention output (3.5e-4), ahead of any int8 Linear that differs; Q and
+KV are f16 there, so an f16 rounding is the likely first flip (inferred). No
+known file stores that weight quantized: the published GGUF has it in F32, and
+llama.cpp's quantizer skips 1-D and `_norm.weight` tensors.
+
+So the card test of the emulated canvas step
+(`an_emulated_canvas_step_writes_what_the_card_wrote_op_by_op`) feeds every op
+what the card's read, and only prints the end-to-end distances.
+
+The canvas step also takes the routing tap of the tolerance comparison
+(`RouteTap`, on CPU and Vulkan): its positions are the canvas rows from 0, so
+one step's selections force the same step of another run, and a selection of
+another shape is refused. Vulkan takes a forced selection only with resident
+experts: its paged MoE path refuses one. Metal has no `Op::MoeRoute` and refuses
+a tapped step.
+
 ## FFN block wiring (exact, from `gemma4_build_ffn_moe`)
 
 The GELU of both FFNs was read from the fork's source. It has not been compared
@@ -261,12 +300,9 @@ diffusiongemma-26B-A4B-it-Q4_K_M.gguf dg-e2e     |   14.0t/s@48st |   46.8t/s@23
 
 ## Metal implementation notes (Phase D)
 
-Written BLIND on a Linux box: `infr-metal` compiles here
-(`#![cfg(target_os = "macos")]` strips the whole crate off-macOS, so
-`cargo check`/`clippy` only syntax-check it), but `.metal` shaders only actually
-compile+run on a real Metal device, and macOS CI has no GPU-attached runner for
-this arch's model files. Same situation as the KV-quant Metal work, which
-shipped this way and landed CI-green.
+`infr-metal` is `#![cfg(target_os = "macos")]`, so on Linux
+`cargo clippy --target aarch64-apple-darwin` lints its Rust and nothing compiles
+the `.metal` shaders; that takes a Metal device (CI's macOS job, or a Mac).
 
 - **Canvas attention** (`AttnMask::Canvas`,
   `crates/infr-metal/shaders/attention.metal`): every one of Metal's existing

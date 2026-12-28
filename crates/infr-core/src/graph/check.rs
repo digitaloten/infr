@@ -1,4 +1,4 @@
-use super::{AttnMask, Graph, HADAMARD_MAX_BLOCK, Op, TensorKind};
+use super::{Activation, AttnMask, Graph, HADAMARD_MAX_BLOCK, Op, TensorKind};
 use crate::tensor::{DType, TensorId};
 
 /// Refuse a graph whose norm op reads a weight that is not f32, naming the op, the tensor and its
@@ -72,6 +72,85 @@ pub fn check_freq_factors(g: &Graph) -> Result<(), String> {
                 op.kind(),
                 d.numel(),
                 d.dtype
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What a gated op asks for of [`Activation::SwigluOai`] and the biases of [`Op::MoeFfn`] and
+/// [`Op::MoeRoute`], which not every backend or route computes: the one list of them, so that no
+/// check misses one.
+#[derive(Clone, Copy, Debug)]
+pub struct GatedFields {
+    /// The op's activation; `None` for [`Op::MoeRoute`], which has none.
+    pub act: Option<Activation>,
+    pub router_b: Option<TensorId>,
+    pub gate_exps_b: Option<TensorId>,
+    pub up_exps_b: Option<TensorId>,
+    pub down_exps_b: Option<TensorId>,
+}
+
+impl GatedFields {
+    /// The fields of `op`; `None` for an op that has none of them.
+    pub fn of(op: &Op) -> Option<Self> {
+        let none = Self {
+            act: None,
+            router_b: None,
+            gate_exps_b: None,
+            up_exps_b: None,
+            down_exps_b: None,
+        };
+        match *op {
+            Op::MoeFfn {
+                act,
+                router_b,
+                gate_exps_b,
+                up_exps_b,
+                down_exps_b,
+                ..
+            } => Some(Self {
+                act: Some(act),
+                router_b,
+                gate_exps_b,
+                up_exps_b,
+                down_exps_b,
+            }),
+            Op::MoeRoute { router_b, .. } => Some(Self { router_b, ..none }),
+            Op::GatedAct { act, .. } | Op::GatedActFused { act, .. } => Some(Self {
+                act: Some(act),
+                ..none
+            }),
+            _ => None,
+        }
+    }
+
+    /// The first of the fields that is set, by name.
+    pub fn first(&self) -> Option<&'static str> {
+        [
+            (
+                self.act == Some(Activation::SwigluOai),
+                "Activation::SwigluOai",
+            ),
+            (self.router_b.is_some(), "router_b"),
+            (self.gate_exps_b.is_some(), "gate_exps_b"),
+            (self.up_exps_b.is_some(), "up_exps_b"),
+            (self.down_exps_b.is_some(), "down_exps_b"),
+        ]
+        .into_iter()
+        .find_map(|(set, name)| set.then_some(name))
+    }
+}
+
+/// Refuses every one of [`GatedFields`]. A backend, or a route of one, that implements none of
+/// them runs this when it compiles a graph, so that none is ignored. `Err` names the op and what
+/// it asks for.
+pub fn check_unimplemented_gated_fields(g: &Graph) -> Result<(), String> {
+    for (i, op) in g.ops.iter().enumerate() {
+        if let Some(what) = GatedFields::of(op).and_then(|f| f.first()) {
+            return Err(format!(
+                "op {i} ({}) uses {what}, which this backend does not implement",
+                op.kind()
             ));
         }
     }

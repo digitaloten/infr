@@ -8,10 +8,20 @@ Localized and fixed on the Windows machine (the Ryzen integrated GPU, and the RX
 7900 XTX with `INFR_NO_COOPMAT=1`, AMD proprietary driver 2.0.353):
 `docs/testing/gpu-tolerance.md`, "gemma-3 on the non-coopmat dp4a tier". The
 prefill GEMM of that tier (`NcGemm::Mmq`) runs on two int8 codes per activation
-when the Vulkan tuning parameter `gemm.mmq_lo` is on. It is off by default: both
-AMD devices pass gemma-3's gate on one code at `infr tune check`'s prompts, so
-they keep the speed. What is left:
+when the Vulkan tuning parameter `gemm.mmq_lo` is on. It is off by default on
+AMD: one code passed gemma-3's gate there at `infr tune check`'s prompts. The
+33-token prompt has since been shown to pass or fail by chance on one code (the
+same doc, "How far one ulp moves the 33-token prompt"), and the owner decided to
+keep one code there. What is left:
 
+- **With two codes on Q5_0 and Q8_0 only, the card is further out than its
+  emulation** (RADV Raphael, 2026-12-27, 24 files): the prefill leaves the row
+  on 9 against 1, paired p = 0.0004 (the doc above, "How far one ulp moves the
+  33-token prompt"). With one code everywhere the two do not differ (10 against
+  7, p = 0.51). Either a kernel or the emulation is wrong in that mix. No
+  shipped setting runs it. One file with two codes on one format at a time did
+  not settle which format it is; next is the 24 files with Q5_0 alone, then Q8_0
+  alone.
 - **The dp4a K-quant tile off on the RX 7900 XTX without coopmat** (the AMD
   session, 2026-11-29, `a314dafc`, AMD Windows driver 2.0.353, `infr bench -r 3`
   pp512, 4 rounds flipped, load 0.1 to 9.7%): the figures are in
@@ -95,4 +105,4 @@ they keep the speed. What is left:
   give the block a finite scale (the NaN element's code is whatever the device's
   float-to-int conversion makes of it). An all-NaN block is covered by
   `two_code_quantizer_matches_the_plain_one_at_f16_range_edges`.
-- **Not run:** Intel ANV with the fix, RADV, GCN.
+- **Not run:** Intel ANV with the fix, GCN.

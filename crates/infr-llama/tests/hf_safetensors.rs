@@ -849,6 +849,10 @@ fn gpu_runs_an_exl3_directory_as_its_dense_twin() {
 /// paired by construction in `read_trellis` (`seam::runner::weight_order::bytes`), the one path
 /// that yields a `DType::Exl3` upload, which also records the name the sign uploads follow. That
 /// the native kernels ran is asserted, because the dense route also lands inside the row.
+///
+/// The prefill kernel depends on its row count (one row fewer than the prompt's tokens), so two
+/// prompts are run: one whose prefill takes the multi-row trellis GEMV and one long enough that
+/// it dequantizes for the GEMM. The forced decode steps take the one-row trellis GEMV in both.
 #[test]
 #[ignore = "needs a Vulkan GPU"]
 fn gpu_native_exl3_directory_agrees_with_the_cpu_reference() {
@@ -856,54 +860,72 @@ fn gpu_native_exl3_directory_agrees_with_the_cpu_reference() {
     use infr_llama::tolerance::gate::{forced_along, forced_reference, try_score};
     use infr_llama::tolerance::{PathClass, lookup};
     let row = lookup("exl3-qwen3-0.6b-3.0bpw", PathClass::Float).expect("the EXL3 Float row");
-    let prompt = [0u32, 1, 2, 3, 4];
+    let max_mrow = infr_vulkan::EXL3_MROW_MAX;
+    let short: Vec<u32> = (0..5).collect();
+    let long: Vec<u32> = (0..max_mrow as u32 + 2).collect();
+    assert!((2..=max_mrow).contains(&(short.len() - 1)));
+    assert!(long.len() - 1 > max_mrow);
     let (exl3, twin) = exl3_dirs("gpu-native", "F16", 128, 128, 128, 128);
-    let reference = forced_reference(&load(&exl3), &prompt, 2).expect("reference run");
+    let cpu = load(&exl3);
     let mut cfg = infr_testkit::env_device_config();
     cfg.kernels.vulkan.tune.pin("exl3.native", "true");
     let model = SeamModel::load_with(&exl3, None, std::sync::Arc::new(cfg)).expect("load");
-    let run = forced_along(
-        &model,
-        ForcedOn::Vulkan,
-        |_| {},
-        PrefillHead::All,
-        &reference,
-        None,
-    );
+    let runs = [short, long].map(|prompt| {
+        let reference = forced_reference(&cpu, &prompt, 2).expect("reference run");
+        let run = forced_along(
+            &model,
+            ForcedOn::Vulkan,
+            |_| {},
+            PrefillHead::All,
+            &reference,
+            None,
+        );
+        (prompt.len() - 1, reference, run)
+    });
     for d in [&exl3, &twin] {
         std::fs::remove_dir_all(d).expect("remove temp dir");
     }
-    let run = run.expect("native EXL3 on Vulkan");
-    // The dense route sits well inside the row too, so say that the native kernels ran: the
-    // 5-row prefill dequantizes, the forced decode steps take the trellis GEMV.
-    for stem in ["exl3_dequant", "exl3_mmv"] {
+    for (rows, reference, run) in runs {
+        let run = run.expect("native EXL3 on Vulkan");
+        // A chunked prefill would run other row counts than the prompt names.
+        assert_eq!(run.chunk_starts, [0], "{rows}-row prefill was chunked");
+        // The dense route sits well inside the row too, so say that the native kernels ran.
+        let has = |stem: &str| run.kernels.iter().any(|k| k.starts_with(stem));
+        let kernels = &run.kernels;
         assert!(
-            run.kernels.iter().any(|k| k.starts_with(stem)),
-            "the run built no {stem} kernel, so it was not the native route: {:?}",
-            run.kernels
+            has("exl3_mmv_w") || has("exl3_mmv_had_w"),
+            "{rows} rows: decode built no one-row trellis GEMV: {kernels:?}"
         );
-    }
-    let scored = try_score(&reference, &run, row.steady.near_tie, row.first.near_tie)
-        .expect("score native against the reference");
-    for (phase, score) in scored.phases() {
-        let tol = if phase == "first" {
-            &row.first
-        } else {
-            &row.steady
-        };
-        eprintln!(
-            "native EXL3 {phase}: KL {:.3e} (mean {:.3e}), top-k cosine {:.9}, logit deviation {:.3e}",
-            score.kl.worst.value,
-            score.kl.mean(),
-            score.topk_cos.worst.value,
-            score.logit_dev.worst.value
+        let (mrow, dequant) = (has("exl3_mmv_mrow"), has("exl3_dequant"));
+        assert_eq!(
+            (mrow, dequant),
+            (rows <= max_mrow, rows > max_mrow),
+            "{rows} rows: (multi-row GEMV, dequantizer) built: {kernels:?}"
         );
-        let why = tol.violations(score);
-        assert!(
-            why.is_empty(),
-            "native EXL3 on Vulkan, {phase} rows, outside the EXL3 row: {why:?}"
-        );
-        assert!(score.positions > 0, "{phase}: no rows were scored");
+        let scored = try_score(&reference, &run, row.steady.near_tie, row.first.near_tie)
+            .expect("score native against the reference");
+        for (phase, score) in scored.phases() {
+            let tol = if phase == "first" {
+                &row.first
+            } else {
+                &row.steady
+            };
+            eprintln!(
+                "native EXL3, {rows}-row prefill, {phase}: KL {:.3e} (mean {:.3e}), top-k \
+                 cosine {:.9}, logit deviation {:.3e}",
+                score.kl.worst.value,
+                score.kl.mean(),
+                score.topk_cos.worst.value,
+                score.logit_dev.worst.value
+            );
+            let why = tol.violations(score);
+            assert!(
+                why.is_empty(),
+                "native EXL3 on Vulkan, {rows}-row prefill, {phase} rows, outside the EXL3 row: \
+                 {why:?}"
+            );
+            assert!(score.positions > 0, "{phase}: no rows were scored");
+        }
     }
 }
 
@@ -930,17 +952,22 @@ fn an_exl3_weight_stored_at_the_wrong_width_is_refused() {
 }
 
 /// The bound on the GPU's logits against the CPU reference, relative to the largest reference
-/// logit. The weights are half-precision floats and the GPU runs f16 activations, so the two
-/// agree to rounding; a norm weight misread as twice as many f32s is wrong by far more (NaN, in
-/// the failure that motivated this).
-const GPU_LOGIT_REL_TOL: f32 = 1e-3;
+/// logit. Both sides run f32 activations over the exact bf16 weights (the GPU's Linears shift the
+/// bf16 bits into f32 and its norms read f32) and keep K and V in f16, so they differ by the order
+/// and precision of the f32 arithmetic. A K or V value near an f16 rounding tie could be stored
+/// one step apart on the two sides, but flipping those near a tie on the CPU does not move the
+/// logits of this test's prompt, so the bound has no room for a flip. A CPU that narrows its
+/// activations to bf16, or a misread norm weight, is outside it.
+const GPU_LOGIT_REL_TOL: f32 = 1e-5;
 
-/// A directory whose norm weights are F16 or BF16 runs on Vulkan as it does on the CPU. The GPU
-/// norm kernels read f32 weights, so the loader widens them; unwidened, the kernel reads each
-/// 2-byte weight pair as one float and runs off the buffer's end.
+/// A directory whose norm weights are F16 or BF16 runs on Vulkan as it does on the CPU reference,
+/// on the device `INFR_DEV` names. The GPU norm kernels read f32 weights, so the loader widens
+/// them; unwidened, the kernel reads each 2-byte weight pair as one float and runs off the
+/// buffer's end.
 #[test]
 #[ignore = "requires a Vulkan GPU: run with INFR_DEV=Vulkan0 and --run-ignored all"]
 fn f16_and_bf16_norms_in_a_directory_run_on_vulkan_as_on_the_cpu() {
+    use infr_core::backend::Backend;
     for norm_dtype in ["F16", "BF16"] {
         let dir = synthetic_qwen2_dir(
             &format!("norm-gpu-{norm_dtype}"),
@@ -949,7 +976,14 @@ fn f16_and_bf16_norms_in_a_directory_run_on_vulkan_as_on_the_cpu() {
             norm_dtype,
             64,
         );
-        let model = load(&dir);
+        let mut cfg = infr_testkit::env_device_config();
+        // The CPU side is `CpuBackend::reference()`'s path.
+        cfg.kernels.cpu.reference = true;
+        let cfg = std::sync::Arc::new(cfg);
+        let probe = infr_vulkan::VulkanBackend::new_with(cfg.clone()).expect("vulkan init");
+        eprintln!("device: {}", probe.capabilities().name);
+        drop(probe);
+        let model = SeamModel::load_with(&dir, None, cfg).expect("load");
         let prompt = [0, 1, 2, 3, 4];
         let cpu = model.prefill_logits_cpu(&prompt).expect("cpu prefill");
         let gpu = model

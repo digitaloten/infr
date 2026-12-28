@@ -22,6 +22,7 @@ use infr_core::tensor::DType;
 use infr_cpu::CpuBackend;
 use infr_gguf::{Gguf, TensorBytes};
 
+mod bench_depth;
 mod binders;
 mod dsv4_emit;
 mod dsv4_plan;
@@ -54,6 +55,12 @@ pub(crate) use sc::DenoiseReq;
 pub use sc::{DenoiseOutcome, EbReduced};
 pub(crate) use weights::SeamKv;
 
+#[cfg(test)]
+use binders::DenseStreamParams;
+#[cfg(test)]
+use binders::decide_dense_residency;
+#[cfg(test)]
+use binders::decide_dense_stream_budget;
 #[cfg(target_os = "macos")]
 use binders::metal_upload_bind;
 #[cfg(test)]

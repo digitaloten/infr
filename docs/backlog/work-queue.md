@@ -5,20 +5,20 @@
 Read this first when picking up the project. Replace it, do not append to it,
 whenever the queue changes.
 
-**Open batch** (since `17e7cf1b0`): still open before v0.11.0 are two accuracy
-questions on the Raphael and the stale known-defect entries of the RX 9060 XT
-under Windows. Then one commit is the candidate, and every machine runs the full
-round on it. The two questions:
-
-- gemma-3-1b `Q4_K_M`, config `gpu`, prompt 1: its prefill leaves the Int8 row
-  on the Raphael at `e1a9bd342`. Under RADV that is how far the prompt scatters:
-  of 24 one-ulp perturbations of a norm weight, 8 leave the row before
-  `54af6ceae` and 10 with it (paired by seed, p = 0.60). Open: the same under
-  AMD's driver, and what `gemm.mmq_lo` (a second int8 code) costs, which brings
-  the prompt far inside the row (infr-linux-9060xt, infr-windows-9060xt).
-- LFM3 `Q4_K_M` under AMD Windows, prompts 1 and 2: at `2d58193c3` the emulated
-  gate refused the report. `97b199776`, which came later, fixes this symptom;
-  the rerun has to show it (infr-windows-9060xt).
+**Open batch** (since `17e7cf1b0`): every machine ran the full round on
+`dbc3dd9a1`. Since then the tree gained the fixes for the slower short prompts
+(byte-range barriers, cached kernel admissions, the row limit of the fused
+norm), which each machine checks with a short round, the fix for GGUF files of
+llama.cpp 1.2.0 and later, docs, and test-only tolerance changes (removed
+known-defect entries, and `Int8` rows for the Bonsai `PTQ1_0` and `Q1_0`
+models). v0.11.0 follows once those checks are through. gemma-3-1b's red cells
+on the Raphael and the RX 7900 XTX don't hold it: they are documented as
+unstable ([`gpu-tolerance.md`](../testing/gpu-tolerance.md), "How far one ulp
+moves the 33-token prompt"). The two Bonsai gates pass with their new rows on
+the RX 7900 XTX and mxaddict-pc's Raphael; the other cards still owe them
+([`run-decode-other-drivers`](run-decode-other-drivers.md)), and the RX 9060 XT
+under RADV is expected to stay red on `Q1_0`
+([`rdna4-q1-float-row`](rdna4-q1-float-row.md)).
 
 **Priority (owner, 2026-12-26).** Accuracy defects first, then the model
 families, in the order of "Post-perf model priority order" in
@@ -104,15 +104,16 @@ of coders is a start: each session adjusts it to what its machine carries.
   [`i8cm-kq-per-format`](i8cm-kq-per-format.md)'s RDNA3 measurement and the two
   AMD Windows device pages (last full sweeps older than the RADV ones).
 - **infr-linux-intel-xe1-mx550** (Intel and NVIDIA kernels, and plan 23): plan
-  60's S3, S4 and S8; S9 for its two GPUs;
+  60's S3 (the missing shapes and the adapter's routes; its runs on other
+  drivers go to the machines that have them), S4 and S8; S9 for its two GPUs;
   [`xe1-mx550-beat-llama`](xe1-mx550-beat-llama.md) (Slices 16 to 18);
   [`qwen35-mixed-decode`](qwen35-mixed-decode.md) and
   [`qwen35-mx550-mixed-prefill`](qwen35-mx550-mixed-prefill.md) (re-check after
   S9); [`experimental-int8-kq-warp`](experimental-int8-kq-warp.md);
   [`xe1-verify-subgroup-width`](xe1-verify-subgroup-width.md);
   [`int8-tests-other-cards`](int8-tests-other-cards.md).
-- **infr-windows-9060xt:** the stale entries; the LFM3 question above; plan 60's
-  S7; plan 59 from slice 7 on; [`amdwin-gates-owed`](amdwin-gates-owed.md) and
+- **infr-windows-9060xt:** plan 60's S7; plan 59 from slice 7 on;
+  [`amdwin-gates-owed`](amdwin-gates-owed.md) and
   [`amdwin-big-moe-gates`](amdwin-big-moe-gates.md);
   [`amdwin-int8-decode-drift`](amdwin-int8-decode-drift.md);
   [`amdwin-rx9060xt-tuning-recheck`](amdwin-rx9060xt-tuning-recheck.md); the
@@ -124,7 +125,7 @@ of coders is a start: each session adjusts it to what its machine carries.
   fill); `windows-9060xt/refcache-floor-entries` (not on `main`; waits for S9);
   [`amdwin-sweep-owed`](amdwin-sweep-owed.md). The orchestrator owes the
   decision in [`amdwin-mrows-row-depth4096`](amdwin-mrows-row-depth4096.md).
-- **infr-linux-9060xt:** the Gemma 3 question above; the
+- **infr-linux-9060xt:** the
   [latent attention's prefill](../plan/latent-attention-prefill.md); the submit
   limit for the kernels in [`work-bound-gaps`](work-bound-gaps.md); byte ranges
   in the precision log; plan 60's S1, then S5; plan 52's S2 (`mistral3`); plan

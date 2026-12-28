@@ -218,9 +218,11 @@ pub struct CpuBackend {
     /// Whether any weight buffer this backend made is host-paged (set by [`Self::paged_weight`]
     /// and [`Self::paged_experts_weight`]); `pin_op_weights` skips its per-op scan while unset.
     paged_weights: std::sync::atomic::AtomicBool,
-    /// The phase [`Backend::op_phase`] last set, which the emulation's table is keyed by:
-    /// `false` prefill, `true` decode.
-    decode_phase: std::sync::atomic::AtomicBool,
+    /// The phase [`Backend::op_phase`] last set, which the emulation's table is keyed by;
+    /// prefill until the first call.
+    phase: Mutex<infr_core::precision::Phase>,
+    /// [`Backend::asks_canvas_in_graph`]: [`Self::with_canvas_in_graph`].
+    canvas_in_graph: bool,
     /// The forwards an emulated reference has executed of each graph ([`precision::graph_id`])
     /// in each phase, which number its forwards as the GPU's precision log numbered the run's:
     /// the table can hold an op forward by forward.
@@ -279,8 +281,9 @@ impl CpuBackend {
     /// process-wide debug switch. Every construction applies it ([`infr_core::simd::set_max`];
     /// unset = no ceiling, the widest tier the CPU has; a ceiling above the CPU's widest runs the
     /// widest, and so does another architecture's tier, with a warning), so the backend built last
-    /// decides the SIMD tier of every kernel and math slice for every backend in the process. Only
-    /// speed is at stake: every tier gives the same bits.
+    /// decides the SIMD tier of every kernel and math slice for every backend in the process. It
+    /// changes speed, and the bits only of the F16 and BF16 weights' dots outside reference mode,
+    /// which from AVX-512 up sum in another order.
     pub fn new_with(cfg: Arc<Config>) -> Self {
         if let Some(t) = cfg.kernels.cpu.max_tier.filter(|t| !t.native()) {
             tracing::warn!(
@@ -304,7 +307,8 @@ impl CpuBackend {
             gated_rmsnorm: false,
             emulation_refusal: Mutex::default(),
             paged_weights: std::sync::atomic::AtomicBool::new(false),
-            decode_phase: std::sync::atomic::AtomicBool::new(false),
+            phase: Mutex::new(infr_core::precision::Phase::Prefill),
+            canvas_in_graph: false,
             emulated_forwards: Mutex::default(),
             #[cfg(test)]
             double_whole_bank_stride: std::sync::atomic::AtomicBool::new(false),
@@ -378,6 +382,14 @@ impl CpuBackend {
             gated_rmsnorm,
             ..Self::reference_with(cfg)
         }
+    }
+
+    /// Ask the runner for a canvas denoise step's norm and self-conditioning in this
+    /// backend's graph ([`Backend::asks_canvas_in_graph`]), as the run it is a reference of
+    /// did, instead of computing them on the host.
+    pub fn with_canvas_in_graph(mut self, in_graph: bool) -> Self {
+        self.canvas_in_graph = in_graph;
+        self
     }
 
     /// An error unless this emulated reference executed, of every graph the emulated GPU run
@@ -705,12 +717,16 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn asks_canvas_in_graph(&self) -> bool {
+        self.canvas_in_graph
+    }
+
     /// Kept for the emulated reference, whose table is keyed by phase.
     fn op_phase(&self, phase: infr_core::precision::Phase) {
-        self.decode_phase.store(
-            phase == infr_core::precision::Phase::Decode,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        *self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = phase;
     }
 
     /// The arena the first paged buffer among `weights` reads from: a model's paged weights all

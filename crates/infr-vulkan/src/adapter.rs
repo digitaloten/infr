@@ -26,6 +26,8 @@ mod exec;
 mod exl3_linear;
 mod linear_route;
 mod lower;
+mod moe_fields;
+pub use moe_fields::check_multi_device_fields;
 mod paged_handoff;
 mod paged_moe;
 mod paged_stream;
@@ -158,6 +160,7 @@ pub fn plan_is_forward(plan: &dyn Plan) -> bool {
 
 #[cfg_attr(feature = "profile", infr_prof::instrument)]
 pub fn compile(be_: &VulkanBackend, graph: &Graph) -> Result<Box<dyn Plan>> {
+    moe_fields::check_moe_fields(be_, graph)?;
     infr_core::graph::check_norm_weights_f32(graph)
         .and_then(|()| infr_core::graph::check_freq_factors(graph))
         .map_err(|e| be(format!("vulkan adapter: {e}")))?;

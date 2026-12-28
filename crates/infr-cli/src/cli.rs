@@ -474,6 +474,11 @@ pub enum Cmd {
         /// needs is refused, never repeated. Every result line names its workload.
         #[arg(long, value_name = "WORKLOAD")]
         workload: Option<String>,
+        /// Busy-wait this long before each rep, after the depth is truncated to, restored or
+        /// refilled, with no GPU work meanwhile (Vulkan). `infr compare` passes llama-bench's
+        /// restore time at depth, so that both tools' reps start on a card equally idle.
+        #[arg(long, value_name = "MS", default_value_t = 0.0)]
+        rep_pause_ms: f64,
         /// Shared device/config flags: `--dev` (Vulkan/metal/cpu), `-u`/`--ubatch`, `-t`/`--threads`
         /// (`--ctx` is accepted too; it just sets INFR_CTX).
         #[command(flatten)]
@@ -494,7 +499,9 @@ pub enum Cmd {
         /// The benchmark standard (docs/plan/40-benchmark-standard.md) on EVERY model given: the
         /// shallow, continuity, first-prompt and per-depth cells, with the depths from `--ctx`,
         /// the reply from `--gen` and the turns from `--turn`. Each cell runs twice per tool in
-        /// ABBA order (infr, llama.cpp, llama.cpp, infr) at `-r` reps each, and prints a
+        /// ABBA order (infr, llama.cpp, llama.cpp, infr; llama.cpp first at depth, where infr's
+        /// reps pause as long as llama-bench's restore) at `-r` counted reps or more each (see
+        /// `-r`), and prints a
         /// `Model | Quant | Shape | infr t/s | llama.cpp t/s | infr/llama` markdown table. A cell
         /// whose depth + prompt + reply passes the model's trained context, or that does not fit
         /// the device, is listed as `not run: context` or `not run: memory`, a tool failure as
@@ -507,10 +514,10 @@ pub enum Cmd {
         #[arg(long, conflicts_with = "sweep")]
         standard: bool,
         /// With `--standard`: print one JSON object on stdout instead of the table, with each
-        /// round's reps (infr's as `infr bench --json` writes them, llama.cpp's at full
-        /// precision), the means computed from them unrounded, the load, both tools' build and
-        /// placement, and every model including those that did not run. The progress rows go to
-        /// stderr.
+        /// round's reps, their times and whether each counted (infr's rates as `infr bench --json`
+        /// writes them, llama.cpp's at full precision), the means computed from them unrounded, the
+        /// load, both tools' build and placement, and every model including those that did not run.
+        /// The progress rows go to stderr.
         #[arg(long, requires = "standard")]
         json: bool,
         /// Depth of the sweep's at-depth cells (`tg64@d<N>`, `pp4@d<N>`).
@@ -526,7 +533,10 @@ pub enum Cmd {
         /// CPU threads for the -ngl 0 path on both tools (matches llama-bench -t). 0 = all cores.
         #[arg(short = 't', long, default_value_t = 0)]
         threads: usize,
-        /// Repetitions per measurement (reported value is the average).
+        /// The least counted repetitions per measurement; the reported value is their average. At
+        /// depth 0 each tool's leading reps up to 1 s of timed work are left out, at depth the
+        /// first; a run of short reps counts at least 20, and is run again where needed
+        /// (docs/perf/benchmarking.md, "The warm-up before a figure").
         #[arg(short = 'r', long, default_value_t = 3)]
         reps: usize,
         /// Pin the ubatch (per-forward chunk) on both tools. 0 = each tool's own default.

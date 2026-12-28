@@ -63,6 +63,7 @@ pub(in crate::adapter) fn moe_route(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()>
         router_x,
         router,
         exp_probs_b,
+        router_b,
         dst_ids,
         dst_scores,
         ne,
@@ -92,6 +93,7 @@ pub(in crate::adapter) fn moe_route(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()>
         Some(epb) => r(*epb)?,
         None => be_.unused_binding()?,
     };
+    let router_b = router_b.map(r).transpose()?;
     let logits = pooled(pool, be_, "moe_route_logits", rows * n_expert * 4)?;
     // `moe_topk` writes a weight per slot as well; nothing reads these.
     let wts = pooled(pool, be_, "moe_route_wts", rows * n_used * 4)?;
@@ -104,7 +106,8 @@ pub(in crate::adapter) fn moe_route(cx: LowerCtx<'_, '_>, op: &Op) -> Result<()>
     } else {
         rec.linear(rw, rxb, pool[&logits].as_ref(), rows, ne, n_expert);
     }
-    rec.moe_topk(
+    rec.moe_topk_biased(
+        router_b,
         pool[&logits].as_ref(),
         r(*dst_ids)?,
         pool[&wts].as_ref(),
@@ -168,6 +171,10 @@ struct MoeFfnCx<'a, 'c> {
     gating_u32: u32,
     bias_buf: &'c dyn Buffer,
     has_bias: bool,
+    router_b: Option<&'c dyn Buffer>,
+    gate_exps_b: Option<&'c dyn Buffer>,
+    up_exps_b: Option<&'c dyn Buffer>,
+    down_exps_b: Option<&'c dyn Buffer>,
     hash_buf: &'c dyn Buffer,
     hash: bool,
     op_idx: usize,
@@ -179,13 +186,19 @@ struct MoeFfnCx<'a, 'c> {
 pub(in crate::adapter) const MOE_RELU_SQUARED_REFUSAL: &str =
     "vulkan adapter: MoeFfn does not implement Activation::ReluSquared";
 
+/// What the dense and paged activation arms answer for [`Activation::SwigluOai`], which
+/// `compile` refuses first.
+pub(in crate::adapter) const SWIGLU_OAI_REFUSAL: &str =
+    "vulkan adapter: this route does not compute Activation::SwigluOai";
+
 /// Whether the batched MoE arms fuse the gated activation's output Q8 quantization into its own
-/// dispatch (`silu_mul_q8` / `silu_mul_fused_q8` / `gelu_mul_fused_q8` / `gelu_mul_q8`) instead
+/// dispatch (`silu_mul_q8` / `silu_mul_fused_q8` / `gelu_mul_fused_q8` / `gelu_mul_q8` /
+/// `swiglu_oai_mul_q8` / `swiglu_oai_mul_fused_q8`) instead
 /// of writing `ae` for a separate `quant_q8` pass. Requires the down-projection on the plain
 /// quantizer (`down_hi == false`, so no outlier remainder buffer), a 32-aligned FFN width whose
 /// `n_pairs * nff` total fits in `u32` (the fused kernels' push-constant element count), and an
-/// activation with a `-DQ8` build: SiLU or GELU, split or fused. Sigmoid and ReluSquared have
-/// none.
+/// activation with a `-DQ8` build: SiLU, GELU or SwigluOai, split or fused. Sigmoid and
+/// ReluSquared have none.
 pub(in crate::adapter) fn fuses_act_q8(
     act: Activation,
     down_hi: bool,
@@ -199,7 +212,10 @@ pub(in crate::adapter) fn fuses_act_q8(
             .checked_mul(nff)
             .and_then(|n| u32::try_from(n).ok())
             .is_some()
-        && matches!(act, Activation::Silu | Activation::Gelu)
+        && matches!(
+            act,
+            Activation::Silu | Activation::Gelu | Activation::SwigluOai
+        )
 }
 
 /// MoE FFN over any number of rows: router GEMV → GPU-resident top-k (gating-dependent weighting,
@@ -253,6 +269,10 @@ pub(in crate::adapter) fn moe_ffn(
         n_expert_groups_used,
         swiglu_clamp,
         expert_ids,
+        router_b,
+        gate_exps_b,
+        up_exps_b,
+        down_exps_b,
     } = op
     else {
         unreachable!("`lower_op` sends only `Op::MoeFfn` here");
@@ -281,6 +301,13 @@ pub(in crate::adapter) fn moe_ffn(
         be_.unused_binding()?
     };
     let has_bias = exp_probs_b.is_some();
+    let bias = |id: &Option<TensorId>| id.map(r).transpose();
+    let (router_b, gate_exps_b, up_exps_b, down_exps_b) = (
+        bias(router_b)?,
+        bias(gate_exps_b)?,
+        bias(up_exps_b)?,
+        bias(down_exps_b)?,
+    );
     // DeepSeek V4 hash routing: the selection arrives pre-gathered, so `moe_topk` copies
     // it in and skips its whole selection phase (see `moe_topk.comp`). Same dummy-bind
     // shape as `bias_buf` when absent. The two SELECTION-only inputs have nothing left to
@@ -415,6 +442,10 @@ pub(in crate::adapter) fn moe_ffn(
         gating_u32,
         bias_buf,
         has_bias,
+        router_b,
+        gate_exps_b,
+        up_exps_b,
+        down_exps_b,
         hash_buf,
         hash,
         op_idx,

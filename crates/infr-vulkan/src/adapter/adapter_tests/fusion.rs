@@ -23,7 +23,6 @@ fn arena_with(slots: Vec<ArenaSlot>) -> ArenaPlan {
         alignment: 16,
         slots,
         scratch_slots: Vec::new(),
-        live_lower_bound: 16,
     }
 }
 
@@ -139,6 +138,10 @@ fn moe_graph_for_arena() -> (Graph, TensorId, TensorId, TensorId) {
         weight_before: false,
         ep_band: None,
         exp_probs_b: None,
+        router_b: None,
+        gate_exps_b: None,
+        up_exps_b: None,
+        down_exps_b: None,
         n_expert_groups: 0,
         n_expert_groups_used: 0,
         expert_ids: None,
@@ -307,6 +310,7 @@ fn add_rms_norm_q8_scratch_spans_the_fused_pair_and_its_linear_consumer() {
         mmv_mw_min_elems: 0,
         rmsnorm_fuse_q8: true,
         rmsnorm_fuse_q8_max_dim: 4096,
+        rmsnorm_fuse_q8_wide_min_rows: crate::tuning::DEFAULT_RMSNORM_FUSE_Q8_WIDE_MIN_ROWS,
         ..Default::default()
     };
     let env = scratch_env(&caps, &cfg.kernels.vulkan, &tuning);
@@ -383,6 +387,7 @@ fn q8_producer_aliasing_gate_applies_only_at_rows_one() {
         rmsnorm_wide: true,
         rmsnorm_fuse_q8: true,
         rmsnorm_fuse_q8_max_dim: 4096,
+        rmsnorm_fuse_q8_wide_min_rows: crate::tuning::DEFAULT_RMSNORM_FUSE_Q8_WIDE_MIN_ROWS,
         ..Default::default()
     };
     let caps = nc_caps(true);
@@ -723,6 +728,10 @@ fn moe_add_graph(rows: usize, unfused: bool, dst_is_a: bool) -> (Graph, Vec<Tens
         weight_before: false,
         ep_band: None,
         exp_probs_b: None,
+        router_b: None,
+        gate_exps_b: None,
+        up_exps_b: None,
+        down_exps_b: None,
         n_expert_groups: 0,
         n_expert_groups_used: 0,
         expert_ids: None,

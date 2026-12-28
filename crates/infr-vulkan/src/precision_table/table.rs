@@ -740,7 +740,6 @@ pub static TABLE: &[Row] = &[
             Stem::Exact("native_gemv_f16_anyk_noext"),
             Stem::Exact("native_gemv_f16_anyk_res"),
             Stem::Prefix("native_bf16_sgrot"),
-            Stem::Prefix("native_gemv_kq_"),
             Stem::Prefix("native_id_"),
             Stem::Prefix("native_idm_bf16"),
             Stem::Prefix("native_idm_f32"),
@@ -840,6 +839,16 @@ pub static TABLE: &[Row] = &[
         reason: Some(
             "no per-kernel case yet: the dequantizing GEMVs over quantized weights, and the float GEMV variants that only a tuning knob or a device capability selects (docs/backlog/per-kernel-gemv-gemm-cases.md)",
         ),
+    },
+    Row {
+        stems: &[Stem::Prefix("native_gemv_kq_")],
+        unit: Some(ComputeUnit::Fma),
+        allowed: &[F32_LINEAR],
+        narrow: &[],
+        router: false,
+        orders: &[],
+        case: Some("kq_gemv"),
+        reason: None,
     },
     Row {
         stems: &[
@@ -1216,11 +1225,8 @@ pub static TABLE: &[Row] = &[
         narrow: &[],
         router: false,
         orders: &[],
-        case: None,
-        reason: Some(
-            "no per-kernel harness case yet: the 1-warp K-quant GEMVs on int8 activations are \
-             held by the kq_warp_i8_gemv_and_mrow_parity host-reference test (docs/backlog/per-kernel-int8-cases.md)",
-        ),
+        case: Some("kq_gemv"),
+        reason: None,
     },
     Row {
         stems: &[
@@ -1606,6 +1612,32 @@ pub static TABLE: &[Row] = &[
         reason: None,
     },
     Row {
+        stems: &[
+            Stem::Exact("swiglu_oai_mul"),
+            Stem::Exact("swiglu_oai_mul_fused"),
+        ],
+        unit: Some(ComputeUnit::Scalar),
+        allowed: &[],
+        narrow: &[],
+        router: false,
+        orders: &[],
+        case: Some("moe_swiglu_oai"),
+        reason: None,
+    },
+    Row {
+        stems: &[
+            Stem::Exact("swiglu_oai_mul_fused_q8"),
+            Stem::Exact("swiglu_oai_mul_q8"),
+        ],
+        unit: Some(ComputeUnit::Scalar),
+        allowed: &[],
+        narrow: &[Store::Int8, Store::F16],
+        router: false,
+        orders: &[],
+        case: Some("moe_swiglu_oai"),
+        reason: None,
+    },
+    Row {
         stems: &[Stem::Exact("softcap")],
         unit: Some(ComputeUnit::Scalar),
         allowed: &[],
@@ -1948,7 +1980,7 @@ pub static TABLE: &[Row] = &[
         ),
     },
     Row {
-        stems: &[Stem::Exact("moe_topk")],
+        stems: &[Stem::Exact("moe_topk"), Stem::Exact("moe_topk_router_bias")],
         unit: Some(ComputeUnit::Scalar),
         allowed: &[],
         narrow: &[],
@@ -1960,10 +1992,14 @@ pub static TABLE: &[Row] = &[
     Row {
         stems: &[
             Stem::Exact("moe_accumulate"),
+            Stem::Exact("moe_accumulate_bias"),
+            Stem::Exact("moe_accumulate_bias_res"),
             Stem::Exact("moe_accumulate_res"),
             Stem::Exact("moe_accumulate_scaled"),
             Stem::Exact("moe_accumulate_scaled_res"),
             Stem::Exact("moe_scatter_reduce"),
+            Stem::Exact("moe_scatter_reduce_bias"),
+            Stem::Exact("moe_scatter_reduce_bias_res"),
             Stem::Exact("moe_scatter_reduce_res"),
             Stem::Exact("moe_weight_scale"),
         ],

@@ -458,20 +458,20 @@ Intel Xe1 `gemv.kq_fma` rows below); `gemm.kq_fma` is off everywhere unless set;
   and the host tier because the weights are already in GPU-accessible system
   memory. On discrete GPUs and single-heap integrated GPUs (such as Intel Xe1
   under ANV, which exposes no non-device-local system heap), `system` is a no-op
-  and resolves to `device_local`. No built-in row selects `system`: it remains
-  opt-in through `memory.placement=system`. On the Ryzen 9 9950X3D's RDNA2
-  integrated GPU under Mesa RADV 26.3.3 (kernel `7.3.10-arch1-1`, release at
-  `25f3a9b5b`), an end-to-end ABBA run (`system` / `device_local` /
-  `device_local` / `system`, under `gatr perf`) had `device_local` ahead on
-  every cell: Qwen3-0.6B Q4_K_M `tg128@d0` 60.19 t/s (60.17 / 60.20) against
-  78.39 t/s (78.40 / 78.38) (+30.2%), `pp512@d0` 621.99 (622.17 / 621.80)
-  against 638.73 (638.99 / 638.47) (+2.7%); Qwen3-1.7B Q4_K_M `tg128@d0` 23.28
-  (23.28 / 23.27) against 30.40 (30.39 / 30.40) (+30.6%), `pp512@d0` 239.89
-  (239.96 / 239.82) against 247.45 (247.43 / 247.46) (+3.2%). System reads
-  matched device-local bandwidth in the earlier probe
-  ([vulkan-uma-memory.md](perf/vulkan-uma-memory.md)), but the end-to-end result
-  decides the default; AMD Windows Raphael (where system reads are 2.0 to 3.4x
-  slower) also stays on `device_local`.
+  and resolves to `device_local`; the startup log and `infr tune show` say so,
+  with the reason. No built-in row selects `system`: it remains opt-in through
+  `memory.placement=system`. On the Ryzen 9 9950X3D's RDNA2 integrated GPU under
+  Mesa RADV 26.3.3 (kernel `7.3.10-arch1-1`, release at `25f3a9b5b`), an
+  end-to-end ABBA run (`system` / `device_local` / `device_local` / `system`,
+  under `gatr perf`) had `device_local` ahead on every cell: Qwen3-0.6B Q4_K_M
+  `tg128@d0` 60.19 t/s (60.17 / 60.20) against 78.39 t/s (78.40 / 78.38)
+  (+30.2%), `pp512@d0` 621.99 (622.17 / 621.80) against 638.73 (638.99 / 638.47)
+  (+2.7%); Qwen3-1.7B Q4_K_M `tg128@d0` 23.28 (23.28 / 23.27) against 30.40
+  (30.39 / 30.40) (+30.6%), `pp512@d0` 239.89 (239.96 / 239.82) against 247.45
+  (247.43 / 247.46) (+3.2%). System reads matched device-local bandwidth in the
+  earlier probe ([vulkan-uma-memory.md](perf/vulkan-uma-memory.md)), but the
+  end-to-end result decides the default; AMD Windows Raphael (where system reads
+  are 2.0 to 3.4x slower) also stays on `device_local`.
 - `memory.block_min_mib` and `memory.block_max_mib` (1 to 4096 each) are the
   block schedule of the Vulkan pool (heapr) for a memory type that is not
   host-visible: a type's first shared block is the minimum, each further open
@@ -504,17 +504,31 @@ Intel Xe1 `gemv.kq_fma` rows below); `gemm.kq_fma` is off everywhere unless set;
   reclaimable room (`VramInfo::held`, the unified-memory spill and the
   `kv.overflow` placement), and an allocation the guard or the driver refuses
   destroys them before it is tried again.
+- `rmsnorm.fuse_q8` (bool, default `true`) quantizes an RMSNorm's output in the
+  norm's own dispatch when the next `Linear` takes int8 activations.
+  `rmsnorm.fuse_q8_max_dim` (default `1024`) is the widest row that does so,
+  except in a batch of at least `rmsnorm.fuse_q8_wide_min_rows` rows (default
+  `32`): the fused kernel quantizes a row in one workgroup, serially. On the RX
+  7900 XTX under RADV (`Vulkan0`), prefill with fusion on against
+  `rmsnorm.fuse_q8=false` ran at 0.93 to 0.99 of the speed for 2 to 16 rows and
+  0.995 to 1.01 for 32 and 64 (`pp2` to `pp64`, Qwen3-1.7B, Qwen3-8B and
+  gemma-3-1b `Q4_K_M`, rows 2048, 4096 and 1152 wide). At several rows the int8
+  blocks and scales are the same either way. At one row, 288 to 1024 wide, the
+  fused route takes the wide build and the separate one the narrow build, so `y`
+  can differ in its last bits ([backlog](backlog/rmsnorm-q8-wide-sum-order.md)).
 - `memory.act_arena` (bool) packs a static forward's used `Internal` activation
   tensors and op-internal `ScratchPool` scratch, including batched MoE routing
   and DeltaNet split-scan scratch, into one lifetime-planned arena buffer
   (`infr_core::graph::plan_arena_with_scratch`) instead of allocating one buffer
   per tensor, explicitly zeroing only tensors read before a clean full write and
   falling back to `Internal`-only or separate buffers when the planned arena
-  exceeds `maxStorageBufferRange`. Default: `true` on every device. Validated
-  bit-identical across Qwen3-8B, Qwen3-30B-A3B, gemma-3-12b, Qwen3.5-4B-MTP, and
-  LFM3-1.7B on the RX 7900 XTX (`Vulkan0`, RADV): `pp2048` is +0.1–0.2% faster,
-  `tg128` at `d0` and `d16384` is within 0.2%, and the activation reserve drops
-  by ~55% on Qwen3-8B and ~64% on Qwen3-30B-A3B.
+  exceeds `maxStorageBufferRange`. The recorder places barriers by the byte
+  range each command binds or copies (`Recorder::sync`), so views of the arena
+  that share no bytes do not wait for each other. Default: `true` on every
+  device. Validated bit-identical across Qwen3-8B, Qwen3-30B-A3B, gemma-3-12b,
+  Qwen3.5-4B-MTP, and LFM3-1.7B on the RX 7900 XTX (`Vulkan0`, RADV): `pp2048`
+  is +0.1–0.2% faster, `tg128` at `d0` and `d16384` is within 0.2%, and the
+  activation reserve drops by ~55% on Qwen3-8B and ~64% on Qwen3-30B-A3B.
 - `logits.decode_row` chooses where the LM head writes a session's decode logits
   row (`auto` or `direct`). `auto` (the default) writes a device-local buffer
   that the host reads through one copy per row it reads (recorded in-graph as an
@@ -2635,9 +2649,11 @@ cell:
 | gemma-3-1b-it Q4_K_M | 256      | 16384 | 107.47        | 111.85        | 103.79         | 0.928      | 1.041          | 0.966           |
 | gemma-3-1b-it Q4_K_M | 256      | 32768 | 96.94         | 105.54        | 98.23          | 0.931      | 1.089          | 1.013           |
 
-Qwen3-8B: at d16384 the runs of both arms kept 0.54 GiB of the 2.29 GiB f16 KV
-cache in system memory, since it does not fit beside the weights in 8 GB; d32768
-was not run (memory). The row `intel-xe1-discrete-decode-short-pipeline` turns
+Qwen3-8B: at d16384 both arms ran at a 128-row prefill chunk with the submit
+splitter off: pre-load placement logged a 0.54 GiB spill warning and pinned 128
+rows against ANV's 90%-capped pre-load budget, while post-load measured room
+kept all 2.29 GiB of f16 KV cache in VRAM with zero bytes spilled; d32768 was
+not run (memory). The row `intel-xe1-discrete-decode-short-pipeline` turns
 `hd128` on for the class, not only for that card: the output is the same bits,
 and the spill comes from the 128 registers and the compiler the class shares. No
 other discrete card has been timed.
@@ -3102,13 +3118,36 @@ one code fails gemma-3's Int8 row there (`CHANGELOG.md`), and
 `intel-xe-lp-anv-integrated-mmq-lo-q2-off` turns `gemm.mmq_lo@q2_0` and
 `gemm.mmq_lo@pq2_0` back off (`+41.6%` to `+50.5%` on Bonsai `Q2_0`/`PQ2_0`
 `pp512`, with both `gpu_seam_tolerance_bonsai2` and
-`gpu_seam_tolerance_bonsai2_pq2_0` passing single-code). Unqualified
-`INFR_TUNE=gemm.mmq_lo=false` or `=true` sets all 18 formats; a qualified key
-such as `gemm.mmq_lo@q2_0=true` overrides one format. Cooperative-matrix
-devices, the decode GEMVs and the routed experts' GEMMs do not read it. The
-accuracy and the prefill cost measured are in
+`gpu_seam_tolerance_bonsai2_pq2_0` passing single-code); and on a discrete Intel
+Xe1 GPU under Mesa ANV, where `intel-xe1-discrete-gemm-mmq-lo` turns it on for
+the 16 formats other than `@q2_0` and `@pq2_0`, leaving those two off because
+both pass their gates on one code there and two codes cost speed. The row costs
+speed; its reason is accuracy: the deep Qwen3 test
+([`testing/gpu-tolerance.md`](testing/gpu-tolerance.md), "Two int8 codes per
+activation"). Unqualified `INFR_TUNE=gemm.mmq_lo=false` or `=true` sets all 18
+formats; a qualified key such as `gemm.mmq_lo@q2_0=true` overrides one format.
+Cooperative-matrix devices, the decode GEMVs and the routed experts' GEMMs do
+not read it. `intel-xe1-discrete-gemm-mmq-lo` matches every discrete Xe1 card
+under Mesa ANV, like its sibling rows `intel-xe1-discrete-no-dp4a-kq` and
+`intel-xe1-discrete-gemm-mmq-wide`; among the discrete cards only the Arc A750
+was measured, and a figure from an A770, A580 or A380 is welcome. The accuracy
+and the prefill cost measured are in
 [`testing/gpu-tolerance.md`](testing/gpu-tolerance.md), "Two int8 codes per
-activation".
+activation", and the row `intel-xe1-discrete-gemm-mmq-lo` in `table.toml`.
+
+Outside Q4_K_M, `gemm.dp4a_kq=false` acts only on Q4_K, Q5_K and Q6_K; the other
+formats were on the mmq tile already and mostly pay for the second code (Q8_0
+also takes the wide 128x64 two-code tile on the rows, so its figures are not the
+fused tile alone), and the nine without a `native_gemm_mmq_lo_spv` build
+(`Q2_K`, `Q3_K`, `Q4_0`, `IQ4_NL`, `IQ4_XS`, `IQ2_S`, `IQ3_S`, `MXFP4`, `NVFP4`)
+run the whole GEMM twice. Measured on the A750, previous defaults against the
+rows: Qwen3-0.6B `Q4_0` `pp512@d0` 0.5625x, `pp2048@d0` 0.6260x and
+`pp512@d16384` 0.9507x; `IQ4_XS` 0.5648x, 0.6205x and 0.9535x; `Q8_0` 0.9372x,
+1.0087x and 1.0039x; `Q4_K_M` at `pp32@d0`/`pp64@d0` 0.8313x/0.8434x on
+Qwen3-0.6B and 0.8368x/0.8370x on Qwen3-1.7B. The five repeated cells count the
+last 20 of `-r 40` (the four `Q4_K_M` cells) or the last 4 of `-r 8` (`Q4_0`
+`pp512@d16384`, second attempt), leaving out llama.cpp's slow first repetitions;
+the other cells count every repetition except the first.
 
 `gemm.dp4a_kq` and `gemm.dp4a_kq_min_rows` control the non-coopmat tier's Q4_K,
 Q5_K and Q6_K prefill GEMMs on the register-blocked int8-dot GEMM
@@ -3116,10 +3155,10 @@ Q5_K and Q6_K prefill GEMMs on the register-blocked int8-dot GEMM
 `m > gemm.dp4a_kq_min_rows` (`1..=4096`, default `64`); at or below that row
 floor, or with `gemm.dp4a_kq = false`, they take the per-dtype
 `native_gemm_mmq_*` tile instead, on one int8 code or on two (`gemm.mmq_lo`)
-alike. Default: `gemm.dp4a_kq = true` (except on integrated Intel Xe1 under Mesa
-ANV via `intel-xe-lp-anv-integrated-no-dp4a-kq` and on the NVIDIA MX550 via
-`nvidia-mx550-no-dp4a-kq`, where table rows turn it off) and
-`gemm.dp4a_kq_min_rows = 64`. `INFR_TUNE=gemm.dp4a_kq=false` turns it off
+alike. Default: `gemm.dp4a_kq = true` (except on Intel Xe1 under Mesa ANV via
+`intel-xe-lp-anv-integrated-no-dp4a-kq` and `intel-xe1-discrete-no-dp4a-kq`, and
+on the NVIDIA MX550 via `nvidia-mx550-no-dp4a-kq`, where table rows turn it off)
+and `gemm.dp4a_kq_min_rows = 64`. `INFR_TUNE=gemm.dp4a_kq=false` turns it off
 everywhere; it has no older spelling. The floor of 64 was measured on Qwen3
 only: pp64 139.3 t/s on the dp4a GEMM against 145.3 on the mmq tile, pp80 162.6
 against 93.8.
@@ -3158,7 +3197,8 @@ alongside `split_k.fixed_grid`, `split_k.fill_per_cu`, and
 The EXL3 trellis kernels (`exl3_dequant`, the trellis to the exact fp16 rotated
 weight for the f16 GEMM, and `exl3_mmv`, the decode GEMV over the trellis; plan
 31 S7d) take four parameters, and `exl3.native` chooses whether a model uses
-them. The native path (plan 31 S7d-3) runs `exl3_mmv` for one row and
+them. The native path (plan 31 S7d-3) runs `exl3_mmv` for one row,
+`exl3_mmv_mrow` (its multi-row build) for 2 to `EXL3_MROW_MAX` rows, and
 `exl3_dequant` plus the f16 GEMM for more; `exl3_dequant.tiles`,
 `exl3_mmv.warps` and `exl3_mmv.split_k` are unmeasured and no row sets them,
 while `exl3_mmv.fuse_had` is measured on four devices and enabled by a built-in
@@ -3229,16 +3269,16 @@ row where it wins:
   9060 XT, and the MX550's dense arm (the dense model does not fit its 2 GiB).
 
 - `exl3.prefill_coopmat` (default `false` everywhere) lets the native path's
-  multi-row linear take the f16 cooperative-matrix GEMM on a device that has it
-  (`native_gemm_f16`, or `native_gemm_warp_f16_sk` split along k). The coopmat
-  GEMM rounds the activations to f16 after the `suh` rotation, which spreads a
-  first token's massive activation over every lane; off, the linear takes
-  `native_gemm_fma_f16` (f32 activations, the same f16 `W_hat`), the GEMM a
-  device without f16 cooperative matrices already runs. With
-  `kernels.vulkan.mmq_fallback` off, the non-coopmat tier is off too and these
-  rows take the per-row GEMV instead, slower. It reaches only this linear: no
-  other model's GEMM choice changes. On the RX 7900 XTX (Vulkan0, RADV) with it
-  on, `gpu_seam_tolerance_exl3_qwen3` fails at prefill position 0 and with it
+  linear past `EXL3_MROW_MAX` rows take the f16 cooperative-matrix GEMM on a
+  device that has it (`native_gemm_f16`, or `native_gemm_warp_f16_sk` split
+  along k). The coopmat GEMM rounds the activations to f16 after the `suh`
+  rotation, which spreads a first token's massive activation over every lane;
+  off, the linear takes `native_gemm_fma_f16` (f32 activations, the same f16
+  `W_hat`), the GEMM a device without f16 cooperative matrices already runs.
+  With `kernels.vulkan.mmq_fallback` off, the non-coopmat tier is off too and
+  these rows take the per-row GEMV instead, slower. It reaches only this linear:
+  no other model's GEMM choice changes. On the RX 7900 XTX (Vulkan0, RADV) with
+  it on, `gpu_seam_tolerance_exl3_qwen3` fails at prefill position 0 and with it
   off passes ([`internals/model-formats.md`](internals/model-formats.md), "On
   Vulkan"). Its cost in prefill speed on the RX 7900 XTX is the native coopmat
   column above (the fma route costs 0.72x of it at pp512, 0.88x at d16384); the
@@ -3415,18 +3455,23 @@ GEMMs (`native_gemm_mmq_*_xp*`):
 
 `gemm.mmq_wide` and `gemm.mmq_wide_min_m` select the wide, register-cached,
 bank-conflict-free non-coopmat dp4a prefill MMQ GEMM (`native_gemm_mmq_wide`:
-`Q4_K`, `Q6_K`, `Q5_0`, `Q8_0`, `Q2_0`, and `PQ2_0`, plain and `-DACT_LO`
-two-code alike) when `gemm.dp4a_kq` does not take the shape. `gemm.mmq_wide`
-accepts `off`, `128x64`, or `128x128` (default `off`; built-in rows set `128x64`
-on integrated Intel Xe1 under Mesa ANV via
-`intel-xe-lp-anv-integrated-gemm-mmq-wide`, on integrated AMD RDNA2 under
+`Q4_K`, `Q6_K`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_0`, `PQ2_0`, `Q1_0`, `PQ1_0`,
+`TQ1_0`, and `PTQ1_0`, plain and `-DACT_LO` two-code alike) when `gemm.dp4a_kq`
+does not take the shape. Those measured on the Arc A750 are `Q4_K`, `Q6_K`,
+`Q5_0`, and `Q8_0` (in the `Q4_K_M` models); the rest take the wide tile too and
+have no timing cell on discrete Intel Xe1: `Q5_1`, `Q2_0`, `PQ2_0`, `Q1_0`,
+`PQ1_0`, `TQ1_0`, and `PTQ1_0`. `gemm.mmq_wide` accepts `off`, `128x64`, or
+`128x128` (default `off`; built-in rows set `128x64` on Intel Xe1 under Mesa ANV
+via `intel-xe-lp-anv-integrated-gemm-mmq-wide` and
+`intel-xe1-discrete-gemm-mmq-wide`, on integrated AMD RDNA2 under
 `AMD_PROPRIETARY` via `amd-proprietary-rdna2-integrated-mmq-wide`, and on the
 NVIDIA MX550 via `nvidia-mx550-gemm-mmq-wide`). `gemm.mmq_wide_min_m`
 (`1..=max`, default `65`) is the fewest rows `m` that take the wide tile;
-smaller batches stay on the 64×64 `mmq` tile. Requires `in_f % 64 == 0`
-(`in_f % 128 == 0` for `PQ2_0`), `out_f % bn == 0`, block-aligned weight offsets
-(`256` for `Q4_K`/`Q6_K`, `128` for `PQ2_0`, `64` for `Q2_0`, `32` for
-`Q5_0`/`Q8_0`), and shared memory within the device's limit.
+smaller batches stay on the 64×64 `mmq` tile. Requires `in_f` a multiple of 64
+(`128` for `PQ2_0`/`Q1_0`/`PTQ1_0`, `256` for `TQ1_0`), `out_f % bn == 0`,
+block-aligned weight offsets (`256` for `Q4_K`/`Q6_K`/`TQ1_0`, `128` for
+`PQ2_0`/`Q1_0`/`PTQ1_0`, `64` for `Q2_0`/`PQ1_0`, `32` for
+`Q5_0`/`Q5_1`/`Q8_0`), and shared memory within the device's limit.
 
 Four parameters are not kernel choices; they decide a forward's default prefill
 chunk height and how a forward is cut into submits, so that no submit runs long

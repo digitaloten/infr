@@ -362,10 +362,10 @@ doc comment in `crates/infr-server/src/request.rs`).
 ## How a reply ended
 
 `finish_reason` is `stop`, `length` or `tool_calls`. A `length` reply used up
-its budget (`max_tokens`, or the request deadline) or filled the context. When
-the context was full before the budget was used, the choice also carries
-`"context_full": true`, on a whole reply and on the finishing chunk of a stream,
-on both generation routes:
+its budget (`max_tokens`, or the request deadline), filled the context, or was
+cut by a [stop of the server](#stopping-the-server). When the context was full
+before the budget was used, the choice also carries `"context_full": true`, on a
+whole reply and on the finishing chunk of a stream, on both generation routes:
 
 ```json
 {
@@ -660,6 +660,33 @@ every request shares one cache. `serve.prefix_cache_per_key`
 (`INFR_SERVE_PREFIX_CACHE_PER_KEY`) overrides this either way: `false` shares
 across keys, for keys that trust each other, and `true` with no key is refused
 at startup. See [Configuration](config.md).
+
+## Stopping the server
+
+After SIGINT or SIGTERM, `infr serve` and `infr multi` accept no new connection.
+A reply being generated stops at its next token and is sent with what it has,
+with `finish_reason: "length"`, on both generation routes; one stopped before it
+had a token (a prompt fed token by token, a diffusion block, or an MTP prime on
+the CPU or Metal) is an empty reply that says the same. On Vulkan, a stop that
+arrives while a forward is being recorded fails the request instead: a `500`, or
+an error frame on a stream. A request still waiting for a slot, or still reading
+its prompt in chunks, is answered with an error.
+
+Once no request is being prepared or generated, each connection that is left has
+a limit, counted from the later of that moment and the last byte it accepted:
+
+- 3 seconds for one with nothing left to write, such as an idle connection or a
+  request still arriving. A request that arrives within them is answered;
+- 30 seconds for one whose reply its client is behind on. The reply is cut off
+  if no byte of it is accepted for that long. A full send buffer accepts nothing
+  until the client has read a good part of it, so a slow enough client can be
+  cut off while still reading. On Windows a reply that isn't streamed is handed
+  to the system at once, so this limit doesn't apply to it there: the server
+  doesn't wait for the client, and the system still delivers the reply after the
+  server has closed the connection.
+
+The connections are closed, and the process ends, once every one of them has
+reached its limit. A second signal ends the process at once.
 
 ## Server errors
 

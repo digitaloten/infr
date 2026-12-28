@@ -6,6 +6,7 @@
 //! `VK_KHR_shader_subgroup_extended_types`. See docs/architecture.md.
 
 mod adapter;
+mod admissions;
 mod alloc;
 mod attn_chunk;
 #[cfg(test)]
@@ -103,8 +104,8 @@ pub use p2p::{P2pExport, P2pHandleType};
 pub use pacing::SegmentCuts;
 pub use pipeline::{PipelineBackend, PipelineBuffer};
 pub use recorder::{
-    DELTANET_CHUNKED_SHARED_BYTES, DELTANET_SPLIT_SHARED_BYTES, FlashStage, RecordedCmd, Recorder,
-    check_bda_chunk_cap,
+    DELTANET_CHUNKED_SHARED_BYTES, DELTANET_SPLIT_SHARED_BYTES, EXL3_MROW_MAX, FlashStage,
+    RecordedCmd, Recorder, check_bda_chunk_cap,
 };
 pub use staging::{
     WeightLoadCost, staging_ring_bytes, staging_ring_charge_from, staging_ring_price_from,
@@ -222,9 +223,9 @@ pub struct VulkanBackend {
     /// `backend_drop_frees_device_after_moe_pager`.
     bda_weight_arena: Mutex<Option<BdaWeightArena>>,
     /// The native EXL3 path's `W_hat` scratch (see [`VulkanBackend::provision_exl3_scratch`]):
-    /// one device-address buffer shared by every multi-row trellis linear, provisioned at compile,
-    /// grown when a graph needs more and otherwise reused. Owned by the backend handle, not
-    /// `VulkanShared`, for the reason `bda_weight_arena` gives.
+    /// one device-address buffer shared by every trellis linear past `EXL3_MROW_MAX` rows,
+    /// provisioned at compile, grown when a graph needs more and otherwise reused. Owned by the
+    /// backend handle, not `VulkanShared`, for the reason `bda_weight_arena` gives.
     exl3_scratch: Mutex<Option<std::sync::Arc<dyn Buffer>>>,
     /// Resident replacements for paged MoE expert banks: a paged
     /// placeholder's identity -> the owned `Weights` buffer that now holds its layer's bytes (see
@@ -305,6 +306,16 @@ impl VulkanBackend {
             return l;
         }
         self.shared.kernel_limits
+    }
+
+    /// Whether the pipeline `shape` makes of `spv` fits this device
+    /// ([`caps::KernelLimits::admits`] at the backend's wave64 path), asked once per kernel and
+    /// shape.
+    pub(crate) fn admits(&self, spv: &'static [u32], shape: spec::Shape) -> bool {
+        let shared = &self.shared;
+        shared
+            .admissions
+            .admits(self.kernel_limits(), spv, shape, shared.wave64)
     }
 
     /// `maxComputeSharedMemorySize` for the active device — the per-workgroup shared-memory budget

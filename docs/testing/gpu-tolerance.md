@@ -273,10 +273,11 @@ an f16 store, a KV store or dequantize), any other as neutral
 (`Recorder::neutral`: a split-K reduce, a softmax combine, a router's top-k).
 The recorder's dispatch chokepoint files each dispatch under the open op and the
 phase the runner last marked (`Backend::op_phase`, which the dense runner calls
-before the batched prefill and before the per-token forwards; it is backend
-state, so a forward recorded on another path, an MTP verify say, is filed under
-the phase set last). A producer that writes the KV cache itself, absorbing the
-`WriteKv` after it (`Rope`/`QkNormRope → WriteKv`, `QkNorm → WriteKv`, or the
+before the batched prefill, before the per-token forwards, and around a
+DiffusionGemma canvas denoise step, `Phase::Denoise`; it is backend state, so a
+forward recorded on another path, an MTP verify say, is filed under the phase
+set last). A producer that writes the KV cache itself, absorbing the `WriteKv`
+after it (`Rope`/`QkNormRope → WriteKv`, `QkNorm → WriteKv`, or the
 `Rope → QkNorm → WriteKv` chain; `infr_core::fusion`'s `kv_write` peephole), is
 filed as that `WriteKv`, under its index: the graph still holds the store, and
 an emulated reference (below) has to find it. Every other op is not filed at
@@ -712,10 +713,13 @@ counted as fixed, and for that the log of a declared run sets both offsets side
 by side: to the run computed in the order and to the f32 `Forward`. The run is
 built to the GPU run's graph shape (`ForcedLogits::shape`: `combined_gu`,
 whether the run fused qwen35's silu-gated RMSNorm into `Op::GatedRmsNorm`
-(`gated_rmsnorm`), and the prefill chunk height), since the report's ops are
-indexed in the GPU's graphs, and a graph, op or part of an op the report did not
-file is refused when it executes. A run whose ops declared two precisions in one
-forward, a dispatch that is inconsistent or untagged, and FP8 are refused whole.
+(`gated_rmsnorm`), whether a DiffusionGemma canvas step held its norm and
+self-conditioning in the graph (`canvas_in_graph`; the CPU otherwise computes
+them on the host, and the step's graph would have other ops), and the prefill
+chunk height), since the report's ops are indexed in the GPU's graphs, and a
+graph, op or part of an op the report did not file is refused when it executes.
+A run whose ops declared two precisions in one forward, a dispatch that is
+inconsistent or untagged, and FP8 are refused whole.
 
 **Forced routing: refused, and the refusal stands (2026-12-07).** The CPU
 computes a routed-expert FFN's router logits even when the selection is supplied
@@ -1145,7 +1149,9 @@ re-judged:
   naming them stale. On `gpu` and `gpu-ub32` alike, prompt 1, decode, Int8, no
   row is over its limit; the largest is kl_max `5.0563e-2` at pos 62, inside
   that row's floor `9.6837e-2`. kl_mean is `5.9520e-3`, still over its shadow
-  bound `3.7666e-3`, so the `kl-mean` and `mixed` entries stay. The run on main
+  bound `3.7666e-3`, so the `kl-mean` and `mixed` entries stayed (the `kl-mean`
+  ones until 2026-12-27,
+  [below](#entries-that-did-not-fire-on-dbc3dd9a1-2026-12-27)). The run on main
   `70cb7b8e` (2026-12-24, same card and driver) still had kl_max `3.6062e-2` at
   pos 53, over its row limit, and printed identical CPU reference offsets and
   floors, so the GPU's result moved between `70cb7b8e` and `c04bf9276`; the
@@ -1158,11 +1164,12 @@ re-judged:
   two stale entries: `gemma3-1b-gpu-int8-first-kl-max-mx550` and
   `gemma3-1b-gpu-ub32-int8-first-kl-max-mx550` (the floor passes those cells),
   which are pruned. `gemma3-1b-gpu-int8-decode-kl-max-mx550` and
-  `gemma3-1b-gpu-ub32-int8-decode-kl-max-mx550` stay (prompt 0, decode, kl_max
-  `1.5125e-2` at pos 11, over its row limit `1.2035e-2`). The confirming run on
-  the pruned tree (main `a991dc33` plus the prune) passed with no `STALE` line:
-  `Summary [650.656s] 1 test run: 1 passed (1 slow), 59 skipped`. Every MX550
-  entry is a `gemma3-1b` Int8 entry, so this re-judged all of them.
+  `gemma3-1b-gpu-ub32-int8-decode-kl-max-mx550` stayed (prompt 0, decode, kl_max
+  `1.5125e-2` at pos 11, over its row limit `1.2035e-2`) until 2026-12-27
+  ([below](#entries-that-did-not-fire-on-dbc3dd9a1-2026-12-27)). The confirming
+  run on the pruned tree (main `a991dc33` plus the prune) passed with no `STALE`
+  line: `Summary [650.656s] 1 test run: 1 passed (1 slow), 59 skipped`. Every
+  MX550 entry is a `gemma3-1b` Int8 entry, so this re-judged all of them.
 - AMD Windows RDNA4 (`RDNA4_QUANT`, `AMD_PROPRIETARY`), re-judged on
   windows-9060xt-infr (AMD Windows driver 26.11.2, RX 9060 XT, `Vulkan0`) with
   `gpu_seam_tolerance_ernie` on main `fde40810`, `INFR_TOL_REFCACHE=on`. It
@@ -1183,7 +1190,9 @@ re-judged:
   line. All three entries stay, since each still matches a real failure:
   `gemma3-1b-gpu-first-kl-max-rdna2-win`,
   `gemma3-1b-gpu-ub32-first-kl-max-rdna2-win`,
-  `qwen3-1.7b-gpu-ub32-decode-kl-max-rdna2-win`.
+  `qwen3-1.7b-gpu-ub32-decode-kl-max-rdna2-win`. The two Gemma-3 ones were later
+  reported stale and removed
+  ([The stale AMD Windows entries](#the-stale-amd-windows-entries)).
 
 Each phase that takes the floor shows `floor=` at its worst row and
 `floor_rows: lifted=L/N saved=S max_floor/bound=R worst_lifted=pos P floor=F set_by=A/B`:
@@ -1518,9 +1527,11 @@ gate or a route), and an F32 weight computed in a narrower type (f16 operands).
 each run's report, and `RunOutcome::precision` and `GreedyRun::precision` the
 union over a configuration's prompts. The gate logs one block per run and prompt
 (`… precision:`); `infr tune check` prints `precision  prefill: …` and
-`precision  decode: …` under each configuration, with the Linear kernels of each
-data type under a mixed phase, and its `--json` has a `precision` object per
-configuration. A mixed phase reads, for instance:
+`precision  decode: …` under each configuration, and `precision  denoise: …`
+when a canvas step ran, with the Linear kernels of each data type under a mixed
+phase. Its `--json` has a `precision` object per configuration, with a member
+for every phase. `scripts/score-gate-log.py` refuses a `denoise:` line, which it
+cannot score. A mixed phase reads, for instance:
 
 ```text
 decode: Int8 MIXED; linear F32 Int8/b32; attention F32; KV F16
@@ -2163,7 +2174,9 @@ plan 23 S8's known-defects list and follow-up kernel/emulation fixes):
      "The RDNA3 cooperative-matrix accumulate") is modelled per kernel, not
      whole-model) before quantizing K/V into `q8_0`; 1-ulp prefill perturbations
      flip `q8_0` KV codes that amplify at decode position 33. Tracked for S8 /
-     RDNA3 WMMA whole-model emulation evaluation.
+     RDNA3 WMMA whole-model emulation evaluation. The entry was removed on
+     2026-12-27, when the cell stopped failing
+     ([Entries that did not fire](#entries-that-did-not-fire-on-dbc3dd9a1-2026-12-27)).
 
 3. **P2 (emulation coverage gap, `NotEmulated`) — `exl3-qwen3-0.6b-3.0bpw` on
    BOTH `Vulkan0` and `Vulkan1` (`gpu`, `gpu-ub32`, `gpu-float-static`, all 3
@@ -2558,41 +2571,176 @@ the small Q4_K Linears the int8 multi-row GEMV: at `70cb7b8e`, setting only
 `mmv_mrow.min_elems=8388608` brings `native_q4k` back in a 12-token prefill,
 while the previous `mmv_mrow.min_m` (3) and `mmv_mw.min_elems` (2097152) do not.
 It is recorded as the known defect `lfm3-q4-gpu-prefill-mixed-f16-int8-rdna4`,
-not as a pass. Under the AMD Windows driver the two ERNIE Q4 decode-mix entries,
-reported stale, stay, so that gate still fails there until they are resolved
-([`mixed-precision-phases`](../backlog/mixed-precision-phases.md)); the stale
-Gemma-3, LFM3 Q4 and Qwen3-0.6B entries are removed (below). Exl3 runs are owed
+not as a pass. Under the AMD Windows driver the stale ERNIE Q4, Gemma-3, LFM3 Q4
+and Qwen3-0.6B entries are removed (below). Exl3 runs are owed
 ([`precision-s2-gaps`](../backlog/precision-s2-gaps.md)).
 
-#### The RX 9060 XT's stale AMD Windows entries
+**The exl3 entry on the RX 7900 XTX.** On 2026-12-27,
+`gpu_seam_tolerance_exl3_qwen3` on the RX 7900 XTX (Mesa RADV 26.3.3,
+`dbc3dd9a1`, `INFR_TOL_REFCACHE=on`, `turboderp/Qwen3-0.6B-exl3` branch
+`3.0bpw`) stayed inside its rows and reported only
+`exl3-qwen3-gpu-ub32-tail-conflict-rdna3-radv` stale, now removed: `gpu-ub32`
+prompt 1's prefill keeps 281 ops by forward. The Raphael iGPU (RADV) passed the
+same gate with nothing stale. The `exl3` graph-mismatch entries still match, so
+the cell is still not emulated, for that reason.
 
+#### The stale AMD Windows entries
+
+**The rerun.** Unless a sentence says otherwise, the figures below come from one
+rerun of the seam gates of Qwen3-0.6B, Gemma-3, LFM3 Q4 and ERNIE Q4 on both
+cards: a release build of `dbc3dd9a1` with the table and test edits that remove
+these entries (the `gemma3-1b-gpu-ub32-prefill-top1-rdna2-win` one was removed
+afterwards, on the rerun's own report), AMD Windows driver 26.12.1, 2026-12-27,
+one card at a time, `INFR_TOL_REFCACHE=on`, `INFR_TEST_REQUIRE_MODELS=all`.
+
+**RX 9060 XT: Qwen3-0.6B, Gemma-3 and LFM3 Q4.** Earlier runs of
 `gpu_seam_tolerance_qwen3`, `gpu_seam_tolerance_gemma3` and
-`gpu_seam_tolerance_lfm3_q4` on the RX 9060 XT (`Vulkan0`), AMD Windows driver
-26.12.1, commit `66c3a807c` (run before its rebase, with the same kernel code),
-2026-12-26/27, `INFR_TOL_REFCACHE=on`, `INFR_TEST_REQUIRE_MODELS=all`. Each
-failed only through `forced::settle` naming the entries below stale, and they
-are removed. In every mixed decode cell the decode's Linears now run `Int8/b32`
-only. The figures are the largest among the prompts the entry covered; kl_max is
+`gpu_seam_tolerance_lfm3_q4` on the RX 9060 XT (`Vulkan0`) named the entries
+below stale, and they are removed. All three gates passed on the rerun. In every
+mixed decode cell the decode's Linears now run `Int8/b32` only. The figures are
+the largest among the prompts the entry covered. In the decode rows, kl_max is
 held to its row's limit, the larger of the shadow bound and the row's floor, and
-kl_mean to its bound.
+kl_mean to its bound. The LFM3 Q4 prefill row is a mixed phase, so both its
+figures are shown against the strict limit for mixed phases (described below);
+the `gpu-ub32` prompt 0 prefill has the same figures.
 
 | Entry (`…-rdna4-win`)                     | Prompts | Runs as now               | Largest kl_max (limit)                  | Largest kl_mean (bound)   |
 | ----------------------------------------- | ------- | ------------------------- | --------------------------------------- | ------------------------- |
-| `qwen3-0.6b-gpu-decode-mixed-f32-i8`      | 0, 1, 2 | decode `Int8/b32`         | `8.8507e-3` p0 pos 33 (`2.8744e-2`)     | `1.1852e-3` (`2.5385e-3`) |
-| `qwen3-0.6b-gpu-ub32-decode-mixed-f32-i8` | 0, 2    | decode `Int8/b32`         | `8.8507e-3` p0 pos 33 (`2.8744e-2`)     | `1.1375e-3` (`2.1093e-3`) |
-| `gemma3-1b-gpu-decode-mixed-f32-i8`       | 0, 1, 2 | decode `Int8/b32`         | `2.9954e-2` p1 pos 46 (`1.6034e-1`)     | `3.8362e-3` (`7.1117e-3`) |
-| `gemma3-1b-gpu-ub32-decode-mixed-f32-i8`  | 0, 1, 2 | decode `Int8/b32`         | `2.9954e-2` p1 pos 46 (`1.6034e-1`)     | `3.8362e-3` (`7.1117e-3`) |
-| `gemma3-1b-gpu-float-ub32-decode-kl-max`  | 2       | decode `F32`              | `1.6221e-4` p2 pos 179 (`2.1558e-4`)    | `8.1517e-6` (`2.0000e-5`) |
-| `lfm3-q4-gpu-prefill-mixed-f32-f16-i8`    | 0       | `F16-operand`, `Int8/b32` | prefill `2.5818e-3` pos 6 (`1.0000e-2`) | `1.0756e-3` (`3.4833e-3`) |
-| `lfm3-q4-gpu-decode-mixed-f32-i8`         | 0, 1, 2 | decode `Int8/b32`         | `4.1429e-3` p1 pos 63 (`1.0000e-2`)     | `9.3732e-4` (`2.0000e-3`) |
-| `lfm3-q4-gpu-ub32-decode-mixed-f32-i8`    | 0, 2    | decode `Int8/b32`         | `3.0487e-3` p2 pos 184 (`1.0000e-2`)    | `6.6979e-4` (`2.0000e-3`) |
+| `qwen3-0.6b-gpu-decode-mixed-f32-i8`      | 0, 1, 2 | decode `Int8/b32`         | `5.8499e-3` p2 pos 195 (`4.8351e-2`)    | `9.7911e-4` (`2.5385e-3`) |
+| `qwen3-0.6b-gpu-ub32-decode-mixed-f32-i8` | 0, 2    | decode `Int8/b32`         | `1.4709e-2` p2 pos 195 (`2.3463e-2`)    | `1.2092e-3` (`2.1093e-3`) |
+| `gemma3-1b-gpu-decode-mixed-f32-i8`       | 0, 1, 2 | decode `Int8/b32`         | `1.2858e-2` p1 pos 62 (`3.0909e-1`)     | `2.2926e-3` (`7.1117e-3`) |
+| `gemma3-1b-gpu-ub32-decode-mixed-f32-i8`  | 0, 1, 2 | decode `Int8/b32`         | `1.2858e-2` p1 pos 62 (`3.0909e-1`)     | `2.2926e-3` (`7.1117e-3`) |
+| `gemma3-1b-gpu-float-ub32-decode-kl-max`  | 2       | decode `F32`              | `6.9080e-5` p2 pos 179 (`2.1558e-4`)    | `4.1212e-6` (`2.0000e-5`) |
+| `lfm3-q4-gpu-prefill-mixed-f32-f16-i8`    | 0       | `F16-operand`, `Int8/b32` | prefill `3.2228e-3` pos 6 (`8.2287e-3`) | `1.3165e-3` (`3.4833e-3`) |
+| `lfm3-q4-gpu-decode-mixed-f32-i8`         | 0, 1, 2 | decode `Int8/b32`         | `3.0103e-3` p1 pos 63 (`1.0000e-2`)     | `8.2392e-4` (`2.0000e-3`) |
+| `lfm3-q4-gpu-ub32-decode-mixed-f32-i8`    | 0, 2    | decode `Int8/b32`         | `2.5054e-3` p0 pos 24 (`1.0000e-2`)     | `5.3864e-4` (`2.0000e-3`) |
 
 The Gemma-3 `kl_max` cell read `2.4197e-4` at that position when it was entered.
 The LFM3 `gpu` prompt 0 prefill is not cleared: it lost its F32 `native_q4k` but
 still mixes, so it is logged `UNEXPECTED`
 ([`mixed-precision-phases`](../backlog/mixed-precision-phases.md), which lists
 the other such cells of these runs). The commit that moved each result was not
-isolated. No run on the pruned tree has confirmed the removal yet.
+isolated.
+
+**RX 9060 XT: ERNIE Q4. Raphael iGPU: ERNIE Q4, Qwen3-0.6B and Gemma-3.**
+Earlier runs of `gpu_seam_tolerance_ernie_q4` on the RX 9060 XT (`Vulkan0`), and
+of it, `gpu_seam_tolerance_qwen3` and `gpu_seam_tolerance_gemma3` on the Raphael
+iGPU (`Vulkan1`), named the entries below stale, and they are removed. Those
+runs, on 2026-12-27, were built from `main` at `2d58193c3` plus the earlier
+removals. The figures are from the rerun and read as in the table above. The
+ERNIE Q4 gate on both cards and the Raphael's Qwen3-0.6B gate passed on it.
+
+The Raphael's Gemma-3 gate did not: table rows are over their bounds on prompt 1
+of `gpu` and `gpu-ub32` and on prompt 2 of `gpu`, which is open. The rerun also
+logs `UNEXPECTED` on prompt 2's prefill of `gpu-float-ub32` and
+`gpu-float-nocoopmat-ub32`: `kl_max` `1.2064e-4` at pos 115 over its row limit
+`1.0666e-4` (shadow bound `6.3913e-5`). The earlier run had `7.5218e-5` there,
+inside the limit. Those two lines are not part of the test failure, and their
+cause has not been looked for.
+
+| Entry                                                  | Prompts | Runs as now       | Largest kl_max (limit)               | Largest kl_mean (bound)   |
+| ------------------------------------------------------ | ------- | ----------------- | ------------------------------------ | ------------------------- |
+| `ernie-0.3b-q4-gpu-decode-mixed-f32-i8-rdna4-win`      | 0, 1, 2 | decode `Int8/b32` | `1.5542e-2` p0 pos 36 (`1.7472e-2`)  | `2.7277e-3` (`3.5868e-3`) |
+| `ernie-0.3b-q4-gpu-ub32-decode-mixed-f32-i8-rdna4-win` | 0, 2    | decode `Int8/b32` | `1.5542e-2` p0 pos 36 (`1.7472e-2`)  | `2.7277e-3` (`3.5868e-3`) |
+| `ernie-0.3b-q4-gpu-decode-mixed-f32-i8-rdna2-win`      | 0, 1, 2 | decode `Int8/b32` | `1.0851e-2` p1 pos 41 (`1.9870e-2`)  | `2.5071e-3` (`5.7041e-3`) |
+| `ernie-0.3b-q4-gpu-ub32-decode-mixed-f32-i8-rdna2-win` | 0, 2    | decode `Int8/b32` | `9.0237e-3` p0 pos 36 (`1.7472e-2`)  | `1.8744e-3` (`3.5868e-3`) |
+| `qwen3-0.6b-gpu-decode-mixed-f32-i8-rdna2-win`         | 0, 1, 2 | decode `Int8/b32` | `1.1686e-2` p0 pos 33 (`2.8744e-2`)  | `1.3762e-3` (`4.5286e-3`) |
+| `qwen3-0.6b-gpu-ub32-decode-mixed-f32-i8-rdna2-win`    | 0, 2    | decode `Int8/b32` | `1.1686e-2` p0 pos 33 (`2.8744e-2`)  | `1.4833e-3` (`3.4663e-3`) |
+| `gemma3-1b-gpu-first-kl-max-rdna2-win`                 | 0       | first `Int8/b32`  | `7.2983e-3` p0 pos 1 (`1.2146e-2`)   | `3.8468e-3` (`7.2357e-3`) |
+| `gemma3-1b-gpu-ub32-first-kl-max-rdna2-win`            | 0       | first `Int8/b32`  | `7.2983e-3` p0 pos 1 (`1.2146e-2`)   | `3.8468e-3` (`7.2357e-3`) |
+| `gemma3-1b-gpu-decode-mixed-f32-i8-rdna2-win`          | 0, 1, 2 | decode `Int8/b32` | `5.5784e-2` p2 pos 179 (`7.5392e-1`) | `7.0759e-3` (`4.4920e-2`) |
+| `gemma3-1b-gpu-ub32-decode-mixed-f32-i8-rdna2-win`     | 0, 1, 2 | decode `Int8/b32` | `2.4265e-1` p2 pos 179 (`7.5392e-1`) | `1.5993e-2` (`4.4920e-2`) |
+
+`gemma3-1b-gpu-prefill-top1-rdna2-win` and its `gpu-ub32` twin excused a top-1
+miss, not a KL figure: position 156 of prompt 2's prefill, 1.682 nats against
+the 1.50-nat margin. In the earlier run and in the rerun, `gpu` agreed at 69 of
+69 positions above the margin, widest miss 0.465 nats. `gpu-ub32` agreed at 68
+of 69, widest 1.682, in the earlier run and at 69 of 69, widest 0.571, in the
+rerun. The cause was not isolated.
+
+The two `-tail-conflict-rdna2-win` entries excused a refusal, not a figure:
+`gpu-ub32` prompt 1 was not emulated, with 1 conflicted op for ERNIE Q4 (36
+tokens) and 56 for Qwen3-0.6B (34 tokens). Both cells are emulated now, with 109
+and 253 prefill ops kept by forward: the emulation works per forward
+(`1f858fd2`, "The precision report"), where kernels that differ between the
+prompt's chunks used to refuse the run. The unmixed phases are inside their
+limits. ERNIE Q4's first and prefill phases mix data types, so they are in the
+next table.
+
+| Model      | Phase   | kl_max (limit)                   | kl_mean (bound)           |
+| ---------- | ------- | -------------------------------- | ------------------------- |
+| ERNIE Q4   | decode  | `6.1300e-3` pos 41 (`1.9870e-2`) | `2.5315e-3` (`5.7041e-3`) |
+| Qwen3-0.6B | first   | `4.4685e-3` pos 0 (`8.5781e-2`)  | `3.9448e-3` (`4.6066e-2`) |
+| Qwen3-0.6B | prefill | `3.9574e-3` pos 23 (`2.3191e-2`) | `1.0290e-3` (`3.5363e-3`) |
+| Qwen3-0.6B | decode  | `1.7116e-2` pos 39 (`3.4142e-2`) | `1.8858e-3` (`4.5286e-3`) |
+
+The ERNIE Q4 cell still fails on its math: its prefill mixes F32
+`native_mrow_q6k` with Int8/b32 `native_gemm_mmq_*` and `native_mmv_mrow_*`, and
+no entry covers that, so it is logged `UNEXPECTED`. The RX 9060 XT's ERNIE Q4
+gate logs `UNEXPECTED` prefill mixes on `gpu` and `gpu-ub32` too
+([`mixed-precision-phases`](../backlog/mixed-precision-phases.md)).
+
+The gate still holds these mixed phases to the Int8 class. The owner's rule of
+2026-12-27 holds a mixed phase to the strictest fixed limit among its types, or
+2.5 times the run's own emulated offset where that is larger.
+`scripts/score-gate-log.py` computes that strict limit from the same logs, and
+all figures are inside the class the gate uses today:
+
+| Card, ERNIE Q4 cell                 | Types                      | Phase   | kl_max (strict limit)     | kl_mean (strict limit)    |
+| ----------------------------------- | -------------------------- | ------- | ------------------------- | ------------------------- |
+| Raphael, `gpu-ub32` p1              | F32, Int8/b32              | first   | `8.0884e-3` (`5.7377e-3`) | `4.0909e-3` (`5.1530e-3`) |
+| Raphael, `gpu-ub32` p1              | F32, Int8/b32              | prefill | `9.4985e-3` (`2.8467e-2`) | `2.6291e-3` (`5.8632e-3`) |
+| RX 9060 XT, `gpu` and `gpu-ub32` p0 | F16-operand, Int8/b32      | first   | `1.2144e-3` (`5.1423e-3`) | `6.1443e-4` (`4.7098e-3`) |
+| RX 9060 XT, `gpu` and `gpu-ub32` p0 | F16-operand, Int8/b32      | prefill | `3.2994e-3` (`5.6110e-3`) | `1.5067e-3` (`2.8608e-3`) |
+| RX 9060 XT, `gpu-ub32` p1           | F32, F16-operand, Int8/b32 | first   | `5.2509e-6` (`5.0000e-5`) | `2.8050e-6` (`2.0726e-5`) |
+| RX 9060 XT, `gpu-ub32` p1           | F32, F16-operand, Int8/b32 | prefill | `4.6835e-3` (`8.5662e-3`) | `1.7651e-4` (`3.3027e-4`) |
+
+Every figure is inside its strict limit but one: the Raphael's first-position
+kl_max is over it and under that row's order floor (`8.3526e-3`), which the
+script calls undecided.
+
+**Raphael iGPU: LFM3 Q4.** An earlier run of `gpu_seam_tolerance_lfm3_q4` there,
+built as the earlier runs above, named five entries stale. Two of them are the
+prefill entries for `gpu` and `gpu-ub32`, named only because prompts 1 and 2
+were refused in that run, so they stay. The other three are removed. The rerun's
+gate passed, with all three prompts judged.
+
+| Entry                                            | Prompts | Runs as now       | Largest kl_max (limit)               | Largest kl_mean (bound)   |
+| ------------------------------------------------ | ------- | ----------------- | ------------------------------------ | ------------------------- |
+| `lfm3-q4-gpu-decode-mixed-f32-i8-rdna2-win`      | 0, 1, 2 | decode `Int8/b32` | `4.7582e-3` p1 pos 60 (`1.0000e-2`)  | `1.7505e-3` (`2.8280e-3`) |
+| `lfm3-q4-gpu-ub32-decode-mixed-f32-i8-rdna2-win` | 0, 2    | decode `Int8/b32` | `5.3237e-3` p2 pos 181 (`1.5855e-2`) | `7.0136e-4` (`2.0000e-3`) |
+
+The third, `lfm3-q4-gpu-ub32-tail-conflict-rdna2-win`, excused a refusal:
+`gpu-ub32` prompt 1 (35 tokens) was not emulated, with 12 conflicted ops. It is
+emulated now, with 130 prefill ops kept by forward.
+
+`lfm3-q4-gpu-prefill-mixed-f32-i8-rdna2-win` and its `gpu-ub32` twin stay:
+prompts 1 and 2 of both cells still run `Int8 MIXED; linear F32 Int8/b32` in
+prefill, and the gate matches both entries.
+
+#### Entries that did not fire on `dbc3dd9a1` (2026-12-27)
+
+The gates on these cards named seven entries stale on `dbc3dd9a1`, and they are
+removed. Gemma-3's cells scatter under one-ulp changes of the file
+([how far one ulp moves the prompt](#how-far-one-ulp-moves-the-33-token-prompt)),
+so this says only that they do not fire on this tree, not that anything was
+fixed: the removed Gemma-3 cells may come back. The RDNA2 entry was named by the
+Raphael iGPUs of both Linux machines; each other entry rests on the gate of one
+card.
+
+- RX 7900 XTX (RADV, Mesa 26.3.3): `qwen3-0.6b-kv-q8-float-decode-kl-rdna3`.
+  Prompt 0 `KV8` decode kl_max is 2.6617e-3 against its 5.6855e-3 bound.
+- The Ryzen 9950X3D's integrated GPU (RADV, Mesa 26.3.3):
+  `gemma3-1b-gpu-ub32-int8-prefill-top1-rdna2`. The widest prefill top-1 miss on
+  prompt 2 is 0.465 nats, under the 1.50-nat near tie. Its `gpu` twin still
+  fires, at position 156, 1.682 nats.
+- Intel Xe1 (ANV, Mesa 26.3.1): `gemma3-1b-gpu-int8-decode-kl-mean-xe1` and its
+  `gpu-ub32` twin. Prompt 1 decode kl_mean is 2.4576e-3 and kl_max 1.1737e-2; 72
+  of 72 phases pass.
+- MX550 (NVIDIA 620.85.02): `gemma3-1b-gpu-int8-decode-kl-max-mx550` and its
+  `gpu-ub32` twin (prompt 0 decode kl_max 4.8085e-3 in both), and
+  `gemma3-1b-gpu-ub32-int8-prefill-top1-mx550` (the widest miss is 0.465 nats on
+  prompt 2). Its `gpu` twin still fires.
 
 ### linux-xtx: RX 7900 XTX and Raphael iGPU, ERNIE, LFM3 and Qwen3.5 (2026-12-13)
 
@@ -2796,26 +2944,26 @@ those cells), conflicts under
 and the `qwen35-0.8b` graph mismatches (5 and 5). Mixed entries match the exact
 math signature the run shows; `kl` ceilings sit 6.2% to 6.7% over the measured
 figure (three significant digits), which each note records; the two top-1
-entries (`gemma3-1b-gpu-prefill-top1-rdna2-win` and its `ub32` twin) follow the
-existing 1.8 ceiling (+7.0% over the 1.682-nat widest miss).
-`the_amd_windows_cells_are_all_accounted_for` replays the cells of the two runs
-that the older entries did not cover (the 77 and 47 `UNEXPECTED:` cells that
-remain after the two floor-cleared `Vulkan0` cells and the four `Vulkan1`
-`gemma3-1b` `gpu-float*` prompt 2 prefill cells were dropped; not the 12
-`known,` cells above, which the coopmat-scoped entries already matched) through
-the table, with each run's environment derived from its configuration by the
-shared `run_env_for`: no unexpected cell, no stale entry, every AMD Windows
-entry exercised. `the_amd_windows_entries_stay_scoped_to_their_devices` holds
-each entry off the other AMD Windows device, the other `i8_dot` class, a run
-with `gemm.float_coopmat` off, RADV (RDNA2, 3, 4), AMDVLK, RDNA3 under Windows,
-Xe1, the MX550 and a generic env. The scopes are the `AmdRdna4` and `AmdRdna2`
+entries (`gemma3-1b-gpu-prefill-top1-rdna2-win` and its `gpu-ub32` twin, both
+since removed as stale) followed the existing 1.8 ceiling (+7.0% over the
+1.682-nat widest miss). `the_amd_windows_cells_are_all_accounted_for` replays
+the cells of the two runs that the older entries did not cover (the 77 and 47
+`UNEXPECTED:` cells that remain after the two floor-cleared `Vulkan0` cells and
+the four `Vulkan1` `gemma3-1b` `gpu-float*` prompt 2 prefill cells were dropped;
+not the 12 `known,` cells above, which the coopmat-scoped entries already
+matched) through the table, with each run's environment derived from its
+configuration by the shared `run_env_for`: no unexpected cell, no stale entry,
+every AMD Windows entry exercised.
+`the_amd_windows_entries_stay_scoped_to_their_devices` holds each entry off the
+other AMD Windows device, the other `i8_dot` class, a run with
+`gemm.float_coopmat` off, RADV (RDNA2, 3, 4), AMDVLK, RDNA3 under Windows, Xe1,
+the MX550 and a generic env. The scopes are the `AmdRdna4` and `AmdRdna2`
 buckets under this driver, so they hold every RDNA4 and RDNA2 part under it
 (other RDNA4 cards, discrete RX 6000, other Raphael iGPUs), not only these two;
-three entries sit within about 2% of their shadow bound and could go stale on
-another part: `qwen3-1.7b-gpu-ub32-decode-kl-max-rdna2-win` (1.01x),
-`gemma3-1b-gpu-first-kl-max-rdna2-win` and its `gpu-ub32` twin (1.02x). Some
-`AmdRdna4` entries have since been removed as stale, with their replayed cells
-([above](#the-rx-9060-xts-stale-amd-windows-entries)).
+`qwen3-1.7b-gpu-ub32-decode-kl-max-rdna2-win` sits within about 2% of its shadow
+bound (1.01x) and could go stale on another part. Some entries of both buckets
+have since been removed as stale, with their replayed cells
+([above](#the-stale-amd-windows-entries)).
 
 **Live re-run:** the AMD Windows entries ran live on a tree carrying the port's
 entries, including the two since-removed STALE ones, on top of the S9 order
@@ -5323,7 +5471,7 @@ binding on a card once that card is switched to the emulated gate
 
 **Ternary-Bonsai-2-2B's `PTQ1_0` row was set 2026-12-06** (`models/bonsai.md`
 S4), Float alone (no Vulkan int8 tier took `PTQ1_0` then; one has since
-`beb3626cb`, and no `Int8` row is measured), from the same runs on the same
+`beb3626cb`, and the `Int8` row is below), from the same runs on the same
 devices. The checkpoint is ternary at group 128, so the `PTQ1_0` file holds the
 `PQ2_0` file's weights: compared on 2026-12-06, every quantized tensor of the
 two files decodes (the fork's `to_float`) to the same f32 bits and every f32
@@ -5336,11 +5484,11 @@ included (89 of 89 on the RX 7900 XTX after S2b's fix). No planted bug was run
 against this row.
 
 **Bonsai-1.7B's `Q1_0` row was set 2026-12-06** (`models/bonsai.md` S5), Float
-alone (no Vulkan int8 tier took `Q1_0` then; one has since `80cec1c59`, and no
-`Int8` row is measured), from the same kind of runs on the same devices. The
-model is `qwen3` with YaRN rope scaling in its file, which infr did not apply
-when the row was measured: the CPU reference and the GPU runs both left it out,
-so the row holds the GPU to infr's CPU and says nothing about the distance to
+alone (no Vulkan int8 tier took `Q1_0` then; one has since `80cec1c59`, and the
+`Int8` row is below), from the same kind of runs on the same devices. The model
+is `qwen3` with YaRN rope scaling in its file, which infr did not apply when the
+row was measured: the CPU reference and the GPU runs both left it out, so the
+row holds the GPU to infr's CPU and says nothing about the distance to
 llama.cpp. infr applies it now, on the CPU reference and the GPU alike, and the
 row stands unchanged with it. Re-measured 2026-12-07 (`measure_gpu_tolerance`
 with YaRN applied, release build of `7aa9925e`, reference cache refreshed for
@@ -5371,9 +5519,66 @@ YaRN applied, `gpu_seam_tolerance_bonsai_q1_0` passed on both GPUs, its greedy
 check included (101 of 101 tokens the reference's). No planted bug was run
 against this row.
 
-For every row but Qwen3-0.6B's, gemma-3's, the synthetic MoE's and
-Ternary-Bonsai-2-2B's (one planted bug, above), the gap is unmeasured: the
-tolerances are set from legitimate runs only.
+**The `PTQ1_0` and `Q1_0` `Int8` rows were set 2026-12-27.** Until then the
+files had a `Float` row alone, so `gpu` and `gpu-ub32`, which run int8 kernels,
+were held to it and both gates failed. With an `Int8` row each, the gate makes
+the five runs of a quantized model (`gpu`, `gpu-ub32`, `gpu-float`,
+`gpu-float-ub32`, `gpu-float-static`). The figures are from
+`measure_gpu_tolerance` on the production code of `dbc3dd9a1`, configurations
+`gpu` and `gpu-ub32`, on eight card and driver pairs: the RX 7900 XTX and the
+Ryzen 9950X3D's integrated GPU (RADV Mesa 26.3.3), the RX 9060 XT and a Raphael
+iGPU (RADV Mesa 26.3.1), the RX 9060 XT and a Ryzen 5 7600 iGPU (AMD Windows
+26.12.1), the MX550 (NVIDIA 620.85.02) and Intel Xe1 (ANV 26.3.1). Both rows
+also have the figures of an Arc A750 (ANV 26.3.3), measured at a contributor's
+fork commit based on `2da866610` (pull request #202), all within the worst
+values below. Worst values, first rows (measured less, so they take the steady
+bound) and then from position 2 on:
+
+| Row      | Rows  | KL max    | mean KL   | top-k cosine | logit deviation | rank | widest miss |
+| -------- | ----- | --------- | --------- | ------------ | --------------- | ---- | ----------- |
+| `PTQ1_0` | first | 3.5232e-4 | 1.9635e-4 | 0.999696     | 4.3728e-3       | 0    | none        |
+| `PTQ1_0` | rest  | 1.1644e-2 | 4.6488e-4 | 0.995990     | 9.8812e-3       | 1    | 0.072       |
+| `Q1_0`   | first | 3.7220e-4 | 2.1277e-4 | 0.999817     | 4.5496e-3       | 0    | none        |
+| `Q1_0`   | rest  | 2.6233e-3 | 2.3107e-4 | 0.997719     | 1.0146e-2       | 1    | 0.057       |
+
+The comments on the rows in `TABLE` name the card, configuration and position of
+each. Every steady bound is the rule's product cut to two figures (more for a
+cosine near 1) toward the tight side, so none is looser than the rule. The first
+rows take the steady bounds, looser than the rule applied to their own figures,
+because the table holds a row's first `kl_max` to at least its steady one
+(`well_formed`); the near tie is the 1-nat int8 floor. `PTQ1_0`'s worst steady
+KL is at position 183 of prompt 2, the decode step at which the `Q2_0` file of
+the same model lands outside its own tighter row on some cards
+([`mx550-bonsai2-decode-bound`](../backlog/mx550-bonsai2-decode-bound.md)); this
+row does not change that one.
+
+With the rows, `gpu_seam_tolerance_bonsai2_ptq1_0` and
+`gpu_seam_tolerance_bonsai_q1_0` pass on the RX 7900 XTX and the Ryzen 9950X3D's
+integrated GPU (RADV Mesa 26.3.3, `INFR_TOL_REFCACHE=on`, 2026-12-27). On the RX
+9060 XT under RADV the `Q1_0` gate is expected to stay red: `gpu-float`, prompt
+2, prefill measures KL 7.9793e-6 over the `Float` row's 7.1e-6
+([`rdna4-q1-float-row`](../backlog/rdna4-q1-float-row.md)).
+
+Four bugs were planted against the two rows on the Ryzen 9950X3D's integrated
+GPU (RADV, Mesa 26.3.3), configuration `gpu`, by a temporary test over the
+planted demonstrations' machinery ("Mutations") that is not committed. Cells are
+the worst steady KL over its bound, mean KL in brackets:
+
+| Bug                                        | `PTQ1_0`                     | `Q1_0`                                  |
+| ------------------------------------------ | ---------------------------- | --------------------------------------- |
+| clean control (passes)                     | 0.12 (0.20)                  | 0.21 (0.39)                             |
+| (b) mask drops the last visible key        | caught: 11 (35)              | caught: 2.5e3 (1.0e4)                   |
+| (c) RMSNorm epsilon x10                    | caught: 2.7e2 (1.2e3)        | caught on the cosine alone: 0.84 (0.53) |
+| (e) gate and up swapped                    | caught: 1.1e3 (8.8e3)        | caught: 5.6e3 (3.0e4)                   |
+| (f) one layer's attention residual dropped | caught (layer 5): 36 (1.3e2) | caught (layer 14): 40 (58)              |
+
+`Q1_0`'s (c) is the thin one: prompt 2's prefill cosine reads 0.995300 against
+the row's 0.9955. No weight-scale bug ((d), (d1)) was planted.
+
+For every row but Qwen3-0.6B's, gemma-3's, the synthetic MoE's,
+Ternary-Bonsai-2-2B's (one planted bug, above) and the two `Int8` rows just
+described, the gap is unmeasured: the tolerances are set from legitimate runs
+only.
 
 Recorded 2026-12-08, when `gpu_seam_tolerance_qwen3` missed its `gpu-float-ub32`
 prompt 2 prefill row (KL 8.7249e-5 at position 155 over 8.5e-5) on the RX 7900
@@ -5603,6 +5808,146 @@ On the integrated GPU the gate of 2026-11-22 ran the same filter with
 `& not (test(moe) | test(ernie))` appended, and the ERNIE tolerance case on its
 own. `infr-vulkan`'s bench and probe binaries stay out on purpose: some of them
 have lost the device on the integrated GPU.
+
+**The other ignored GPU tests of `infr-llama`, once per release.** A gate run
+that selects tests by name misses some of them, and tests went stale unnoticed
+for days that way. Before a release, run `infr-llama`'s ignored tests that are
+neither tolerance gates nor `seam_op_parity` on one card; any machine can do it.
+Build first, then run each group as its own job, with `<group>` one of the
+filters below:
+
+```text
+gatr job --size large --what "build infr-llama tests" -- \
+  cargo nextest run -p infr-llama --release --locked --no-run
+
+INFR_TEST_REQUIRE_MODELS=1 INFR_DEV=Vulkan0 \
+  gatr job --size medium --gpu --what "infr-llama ignored, <name>" -- \
+  cargo nextest run -p infr-llama --release --locked --run-ignored only \
+  --test-threads 1 --no-fail-fast --success-output immediate -E '<group>'
+```
+
+`INFR_TEST_REQUIRE_MODELS=1` makes a missing required model fail its test with
+its name, where it would otherwise pass without running.
+
+```text
+files_and_parity   binary(hf_safetensors) | binary(quant_kv_parity)
+                   | binary(int8_min_sum_parity) | binary(mapped_release)
+synthetic          binary(/^synthetic_/)
+                   - test(/regenerate|write_oracle|generate_tolerance|bench/)
+lib                kind(lib) - test(/tokenizer_tests/)
+backend_stream_kv  (binary(cpu_backend) - test(/::cpu_|tokenizes_as/))
+                   & test(/^(dense_stream|kv)::/)
+backend_mtp        (binary(cpu_backend) - test(/::cpu_|tokenizes_as/))
+                   & test(/^mtp::/)
+backend_other      (binary(cpu_backend) - test(/::cpu_|tokenizes_as/))
+                   - test(/^(dense_stream|kv|mtp)::/)
+emulated           binary(gpu_emulated_reference) | binary(gpu_op_tap)
+                   | test(=a_context_short_of_the_deep_floor_keeps_its_prefill_tail_on_f32_attention)
+```
+
+Tests and time per group on 2026-12-28 at `2f95b4384`, on an Intel Xe1 iGPU
+(RPL-U, Mesa ANV 26.3.1) and an NVIDIA GeForce MX550 2 GB (driver 620.85.02).
+The times are short of a full run: models were missing, and 18 of
+`backend_other`'s tests, 3 of `files_and_parity`'s and 1 of
+`backend_stream_kv`'s failed at once for it.
+
+| Group               | Tests | Xe1     | MX550   |
+| ------------------- | ----- | ------- | ------- |
+| `files_and_parity`  | 9     | 3.8 s   | 9.8 s   |
+| `synthetic`         | 33    | 53.5 s  | 42.7 s  |
+| `lib`               | 52    | 155.8 s | 275.1 s |
+| `backend_stream_kv` | 13    | 245.0 s | 191.4 s |
+| `backend_mtp`       | 9     | 126.5 s | 22.9 s  |
+| `backend_other`     | 40    | 316.1 s | 186.8 s |
+| `emulated`          | 11    | 399.6 s | 395.7 s |
+
+Left out on purpose: the tolerance gates and `seam_op_parity`, the deep gates
+(`gpu_deep_tolerance_*`), the measuring tests and binaries, the
+`regenerate`/`write_oracle` generators, benches and most CPU-only tests. Some
+CPU-only tests still come in: `every_tensor_matches_the_converted_gguf`,
+`metadata_and_tokenizer_match_the_converted_gguf` and
+`cpu_logits_are_bit_identical_to_the_converted_gguf` in `files_and_parity`;
+`mtp_gguf_loads`, `qwen35_trunk_unaffected`, `h_tap_matches_lm_head`,
+`mtp_head_forward_finite` and `mtp_head_trunk_acceptance_rate` in `backend_mtp`;
+and the sizing report `activation_arena_estimate_report` in `lib`.
+
+Some of that run's failures are expected and are not missing models:
+
+- The six `gpu_op_tap` tests, on a card without a measured int8 order, and
+  `the_emulated_min_term_follows_the_gpu_kernels`, on a card whose decode runs
+  no int8 kernel (it takes `gemv.kq_warp` or `gemv.kq_fma`):
+  [`int8-tests-other-cards`](../backlog/int8-tests-other-cards.md).
+- `gpu_seam_matches_cpu_qwen3_q2k`, on both cards:
+  [`qwen3-q2k-near-tie-prompt`](../backlog/qwen3-q2k-near-tie-prompt.md).
+- `gpu_seam_matches_cpu_gemma4_e2b` and
+  `gpu_seam_streamed_e2b_stays_chunk_major`, on a 2 GB card:
+  [`per-layer-table-on-small-cards`](../backlog/per-layer-table-on-small-cards.md).
+- `mtp_spec_acceptance_stats` and `mtp_spec_matches_target_only_greedy`, on a 2
+  GB card: Qwen3.5-4B-MTP needs more device memory than it has. The second can
+  also fail on a larger card while MTP is parked:
+  [`mtp-unpark`](../backlog/mtp-unpark.md).
+
+**A pass can be a skip.** In that run these passed while printing that all or
+part of the test was skipped, so do not count them as coverage on that class of
+card. Search a log for `skip` and `NOT checked`.
+
+On an integrated card with unified memory:
+
+- Runs a decode chain of 1:
+  `decode::a_chain_cut_short_spends_only_the_draws_it_ran`, and `snapshot::`'s
+  `a_chained_generation_ended_by_an_end_token_resumes_at_the_boundary_vulkan`,
+  `lfm3_chain_stopped_early_resumes_past_the_window_vulkan`,
+  `lfm3_snapshot_behind_a_recycled_ring_is_not_resumed_vulkan`,
+  `qwen35_chain_stopped_early_is_not_reused_vulkan`,
+  `qwen35_failed_resume_is_not_reused_vulkan`,
+  `qwen35_identical_resend_resumes_from_the_boundary_vulkan` and
+  `qwen35_refused_snapshot_is_best_effort_vulkan`.
+- Nothing spills or is released on unified memory, or the budget cannot show it:
+  `gpu_seam_resident_upload_releases_mapped_pages`, `spill::`'s
+  `a_streamed_spill_is_priced_before_an_automatic_host_tier`,
+  `overflow_clamps_an_auto_sized_ctx`,
+  `overflow_spills_a_second_slot_past_the_reserve`,
+  `overflow_streams_weights_beside_a_wholly_spilled_cache` and
+  `spilled_kv_gives_the_logits_of_a_resident_one`, and `vram_fill_tests::`'s
+  `a_fitted_ctx_fills_to_its_length_without_a_guard_refusal` and
+  `a_spilled_ctx_fills_to_its_length_with_part_of_the_kv_on_host`.
+- No 16x16x16 f16 cooperative-matrix tile:
+  `the_emulated_flash_attention_of_a_gpu_run` and
+  `the_emulated_three_pass_attention_of_a_gpu_run`.
+- No int8 cooperative matrix: `kv::gpu_seam_int8_prefill_tracks_cpu`.
+- An optional model or dump not present:
+  `load_checks::weight_commit_over_floor_by_model`, `streamed_tiers::`'s
+  `a_paged_default_context_just_above_the_minimum_generates`,
+  `auto_ctx_prefills_full_chunks_on_a_large_model`,
+  `default_ctx_pages_a_model_past_the_limit_instead_of_refusing` and
+  `default_ctx_streams_a_dense_model_past_the_limit_instead_of_refusing`, and
+  `llama_dump::gpu_prefill_matches_llama_debug_dump` (`INFR_LLAMA_DUMP` and
+  `INFR_LLAMA_DUMP_MODEL` unset).
+
+On a 2 GB discrete card:
+
+- The model or the context is too large:
+  `load_checks::weight_commit_over_floor_by_model`,
+  `spill::spilled_kv_gives_the_logits_of_a_resident_one`,
+  `dense_stream::gpu_seam_dense_stream_holding_every_block_replays` and
+  `bitnet::gpu_seam_matches_cpu_bitnet`.
+- No 16x16x16 f16 cooperative-matrix tile:
+  `the_emulated_flash_attention_of_a_gpu_run` and
+  `the_emulated_three_pass_attention_of_a_gpu_run`.
+- No int8 cooperative matrix: `kv::gpu_seam_int8_prefill_tracks_cpu`.
+- An optional model or dump not present: the `streamed_tiers::` tests and the
+  `llama_dump::` test named above, and one leg of
+  `load_checks::weight_commit_over_floor_by_model`.
+
+On a card without the tile
+`a_context_short_of_the_deep_floor_keeps_its_prefill_tail_on_f32_attention` also
+says `NOT checked` of its control run.
+
+In the gate, `gpu_seam_tolerance_exl3_qwen3` passes while none of its prompts is
+emulated (`scripts/score-gate-log.py` counts them as "prompts not emulated"):
+the emulated CPU run builds the dense graph, not the trellis one the GPU ran
+(the `exl3-qwen3-*-graph-mismatch` known defects, one per configuration), so
+only the f32 reference's rows hold it.
 
 `INFR_FORCE_WAVE64=1` runs the wave64 path, `INFR_TUNE_ROWS=0` the generic
 tuning defaults, `INFR_TUNE=family.param=value` one tuning parameter forced,
@@ -6481,6 +6826,10 @@ vocabulary). A run on the RX 7900 XTX takes under a minute; an int8-free run of
 Qwen3-0.6B on the integrated GPU about 12 minutes, so a deep test there runs for
 most of an hour, inside `DEEP_GATE_TIMEOUT`.
 
+**On the Arc A750** (Vulkan0, Mesa ANV 26.3.3): the discrete gemm rows make
+`gpu_deep_tolerance_qwen3` pass at 8,192 tokens; the two-code row's arms,
+figures and limits are under "Two int8 codes per activation" below.
+
 Recorded 2026-12-01, when the deep case first ran: the exact times and the
 conditions they were taken under:
 
@@ -6855,6 +7204,54 @@ decode and the greedy check do not run at depth.
 **The past-16k shared-memory overrun.** 5b2206d3's `sc[GQA_G * 512]` was indexed
 past its end beyond 16k keys: silent wrong output on RADV, a lost device on
 NVIDIA. afafc120 caps the decode chunk at `SC_MAX`.
+
+### Qwen3-0.6B at 32k on RDNA3 against the 16k rows (2026-12-27)
+
+RX 7900 XTX (`Vulkan0`), RADV Mesa 26.3.3, release build of `e1a9bd342`,
+`qwen3-0.6b` Q4_K_M, `measure_gpu_tolerance` at `INFR_TOL_DEPTH` 16384 and 32768
+with `INFR_TOL_REFCACHE=on`, one run per cell. The bounds are the 16k
+`DEEP_TABLE` rows. No emulated score.
+
+**Int8 (`gpu`), d32768.** Prefill KL max and mean (bounds 4.0e-2, 2.4e-3):
+
+| Chunk height and setting            | KL max  | mean KL | Ranked above (bound 1) | Attention kernel           |
+| ----------------------------------- | ------- | ------- | ---------------------- | -------------------------- |
+| ub 4                                | 2.71e-2 | 2.82e-3 | 2                      | `attn_flash_own_fold_bm16` |
+| ub 5                                | 2.20e-2 | 2.67e-3 | 2                      | `attn_flash_own_fold_bm16` |
+| ub 6                                | 1.70e-2 | 2.47e-3 | 2                      | `attn_flash_own_fold_bm16` |
+| ub 7                                | 2.28e-2 | 2.86e-3 | 1                      | `attn_flash_own_fold_bm16` |
+| default                             | 6.76e-5 | 1.15e-5 | 0                      | `attn_flash_sg`            |
+| ub 5, `mmv_mrow.prefill_int8=false` | 9.04e-5 | 9.30e-6 | 0                      | `attn_flash_own_fold_bm16` |
+
+- Besides these, decode at ub 5 ranks 3 above, and at ub 6 its logit deviation
+  is 2.907e-2 (2.9e-2). Every other check at these heights is inside.
+- Float activations in the multi-row Linears (`mmv_mrow.prefill_int8=false`) put
+  ub 5 inside every bound, so the excess comes through the int8 multi-row GEMV.
+- At ub 5, other attention routes (the few-rows row off, the fold off, forced
+  `attn_partial_mrows`) read a prefill mean KL of 2.27e-3 to 2.60e-3: none
+  removes the excess, and the few-rows row (2.67e-3) is no longer better than
+  the route without it (2.60e-3).
+- Guesses, not checked: this is the cost of int8 activations and not a broken
+  kernel, and the default chunk height is inside because its large chunks take
+  the float warp GEMMs.
+
+**Float (`gpu-float`), the flash fold with and without `attn_flash.fresh_acc`.**
+D is the shipped default. A is `fresh_acc` with `radv-rdna3-flash-gqa-fold` and
+`radv-rdna3-flash-few-rows` disabled, B is `fresh_acc` with both on. Worst KL
+max / mean KL over ub 2 to 8, 16 and the default (bounds 2.0e-4, 1.4e-5):
+
+| Arm | 32k prefill       | 32k decode        | 16k prefill       | 16k decode        |
+| --- | ----------------- | ----------------- | ----------------- | ----------------- |
+| D   | 4.83e-4 / 1.61e-5 | 1.54e-4 / 2.24e-5 | 1.18e-4 / 5.64e-6 | 1.29e-4 / 6.97e-6 |
+| A   | 4.83e-4 / 1.61e-5 | 1.13e-4 / 1.84e-5 | 1.33e-4 / 5.21e-6 | 5.94e-5 / 5.10e-6 |
+| B   | 4.83e-4 / 1.68e-5 | 1.53e-4 / 1.74e-5 | 9.95e-5 / 4.90e-6 | 5.78e-5 / 4.64e-6 |
+
+- At 16k every cell of every arm is inside every bound.
+- At 32k all three arms are over, with or without the fold or `fresh_acc`. B is
+  worse than A only in prefill mean KL.
+- The 32k prefill KL max comes from ub 2, where the three arms all run
+  `attn_partial_bda` (also cosine 0.999604, logit deviation 4.54e-3).
+- The shipped default at ub 8 reads 2.10e-4 KL max.
 
 ## The command: `infr tune check`
 
@@ -8351,6 +8748,174 @@ integrated GPU, the first build's codes, scales and sums were bitwise the same
 as the shipped quantizer's, plain and outlier builds. What else that build
 changed on gemma-3's activations was not found.
 
+### How far one ulp moves the 33-token prompt
+
+Measured 2026-12-27 on the Ryzen 5 7600's integrated GPU (`Vulkan1`, RADV, Mesa
+26.3.1), gemma-3-1b `Q4_K_M`, the `gpu` configuration, prompt 1, to tell a
+kernel's effect on this prompt from its scatter, and to weigh `gemm.mmq_lo` for
+this card.
+
+**Method.** 24 copies of the file, each with every one of the 1152 f32 of
+`blk.0.attn_norm.weight` moved by -1, 0 or +1 ulp at random
+(`numpy.random.default_rng(seed).integers(-1, 2, 1152)` added to the bit
+patterns, seeds 2 to 25). Each copy is scored against its own f32 CPU reference
+(`measure_gpu_tolerance`, `INFR_TOL_REFCACHE=off`), so a KL is the run's own
+error, not the perturbation's effect. "Outside" means past the Int8 row: mean KL
+over 2.7e-2 or worst KL over 0.52.
+
+**What to choose from.** Two codes can be switched on per weight format and per
+card (`gemm.mmq_lo@<format>` in a tuning row), not per model: a row for this
+card slows every model that has the format. gemma-3's int8 Linears are Q5_0,
+Q8_0, Q6_K and Q4_K; Qwen3's are Q4_K and Q6_K. pp512 in t/s, both runs of each
+arm:
+
+| Two codes on     | Outside, of 24 | Outside in prefill, decode | Worst mean KL, prefill, decode | Worst KL, prefill, decode | gemma-3-1b pp512      | Qwen3-1.7B pp512      | Qwen3-8B pp512      |
+| ---------------- | -------------- | -------------------------- | ------------------------------ | ------------------------- | --------------------- | --------------------- | ------------------- |
+| none (default)   | 10             | 10, 10                     | 1.13e-1, 8.0e-2                | 1.19, 0.48                | 478.45, 478.57        | 227.96, 230.56        | 47.83, 47.76        |
+| Q5_0, Q8_0       | 22             | 9, 22                      | 7.6e-2, 2.02e-1                | 0.67, 1.47                | 354.13, 354.04 (−26%) | 230.23, 230.72        | 47.76, 47.78        |
+| Q5_0, Q8_0, Q6_K | 16             | 1, 16                      | 5.5e-2, 1.55e-1                | 0.51, 0.71                | 324.09, 323.73 (−32%) | 206.37, 206.27 (−10%) | 42.67, 42.52 (−11%) |
+| every format     | 0              | 0, 0                       | 1.4e-4, 2.5e-2                 | 2.9e-3, 0.24              | 299.98, 299.66 (−37%) | 139.74, 139.42 (−39%) | 27.07, 27.07 (−43%) |
+
+- **Only every format at once holds the row**, and it costs over a third of the
+  prefill speed on every model here. The two partial arms cost speed and leave
+  the row more often than the default does, through their decode.
+- **Decode speed does not change with the parameter:** gemma-3-1b tg128 is 28.86
+  and 28.92 t/s with one code, 28.88 and 28.88 with two on every format. The
+  decode GEMVs (`native_mmv_mrow_*`) keep one code in every arm. tg128
+  (`-p 0 -n 128 -r 5`) was not run on the partial arms.
+- **Commands:** `infr bench <model> -p 512 -n 0 -r 3` (`-r 1` for Qwen3-8B), the
+  arms in the order of the table and then in reverse, under `gatr perf`, started
+  at a 1-minute load under 1, at `54af6ceae`.
+- **Decision (owner, 2026-12-27): the cards keep one code, and these cells are
+  documented as unstable.** gemma-3-1b `Q4_K_M` in the `gpu` configurations can
+  leave the Int8 row by chance: prompts 1 and 2 on the Raphael, prompt 1's
+  decode on the RX 7900 XTX. The row is not widened, no tuning row is added, and
+  the cells get no known-defect entry, so a gate run can be red there. Such a
+  red is compared with the scatter below before it is taken for a regression.
+
+**The scatter itself.** The runs were made because the prefill on the unchanged
+file went from mean 2.67e-2, worst 0.217 to 7.37e-2, 0.617 at `54af6ceae`, which
+makes the norm scale's mean `precise` and so moves outputs in their last bits.
+
+| Run                            | Phase   | Mean KL: min, median, max | Over 2.7e-2 | Worst KL: min, median, max | Over 0.52 |
+| ------------------------------ | ------- | ------------------------- | ----------- | -------------------------- | --------- |
+| one code, before (`499496c66`) | prefill | 6.2e-3, 1.70e-2, 1.11e-1  | 8 of 24     | 2.3e-2, 0.18, 1.18         | 4         |
+| one code, `54af6ceae`          | prefill | 4.8e-3, 1.67e-2, 1.13e-1  | 10 of 24    | 1.6e-2, 0.22, 1.19         | 3         |
+| one code, before               | decode  | 4.0e-3, 1.52e-2, 7.5e-2   | 9 of 24     | 1.7e-2, 0.11, 0.56         | 1         |
+| one code, `54af6ceae`          | decode  | 4.4e-3, 1.24e-2, 8.0e-2   | 10 of 24    | 2.8e-2, 0.11, 0.48         | 0         |
+| emulated one code on the CPU   | prefill | 4.9e-3, 1.29e-2, 8.6e-2   | 7 of 24     | 1.6e-2, 0.21, 0.73         | 3         |
+| emulated one code on the CPU   | decode  | 3.1e-3, 1.19e-2, 9.0e-2   | 7 of 24     | 9.8e-3, 0.10, 0.515        | 0         |
+| the CPU's own int8 path        | prefill | 1.18e-2, 1.25e-1, 1.43e-1 | 23 of 24    | 4.5e-2, 1.27, 1.55         | 23        |
+| the CPU's own int8 path        | decode  | 6.4e-3, 5.6e-2, 7.5e-2    | 23 of 24    | 4.5e-2, 0.33, 0.51         | 0         |
+
+- **It is sensitivity, not an effect of that commit.** Paired by seed, prefill p
+  = 0.60 and decode p = 0.81 (Wilcoxon signed rank on the log of the mean KL,
+  two-sided; the test and its limits were fixed before the runs). On either
+  build 8 to 10 of 24 files that differ by an ulp in one norm leave the row; the
+  unchanged file is one draw, and any change to a last bit draws again.
+- **Read the counts, not the medians.** The values fall into two groups, near
+  1e-2 and near 7e-2, and the row's bound lies between them, so a median can
+  jump from one group to the other.
+- **With one code, nothing here points at a kernel.** The emulated reference
+  computes one code exactly as the format defines it, and scatters over the same
+  range. On the same 24 files the card leaves the row on 10 in either phase, the
+  emulation on 7 (paired p = 0.51 in both).
+- **What this does not show:** pairs this few find a large shift, not a small
+  one, and this is one prompt of one model on one driver.
+- **A single run of this prompt says nothing about a kernel** unless the change
+  is far larger than this spread, as two codes on every format are.
+- **What is left with two codes on every format** is the decode GEMVs' own
+  rounding: with `mmv_mw.decode_int8=false` as well, the unchanged file's decode
+  mean is 2.3e-5. Its worst seed is 8% inside the row.
+- **With two codes on Q5_0 and Q8_0 only, the card's prefill is further out than
+  its own emulation**, which computes two codes as well (same 24 files, the
+  table below): the card's mean KL is the higher one on 21 files, by 3.3 times
+  in the geometric mean. That is more than the scatter. The cause is not known:
+  a kernel, or something the emulation leaves out. No shipped setting runs this
+  mix.
+- **That arm's decode is far out in the emulation too** (19 of 24), so most of
+  it comes from the mix of codes itself and not from a kernel.
+
+| Q5_0, Q8_0 on two codes | Phase   | Mean KL: min, median, max | Over 2.7e-2 | Worst KL: min, median, max | Over 0.52 | Paired p |
+| ----------------------- | ------- | ------------------------- | ----------- | -------------------------- | --------- | -------- |
+| the card                | prefill | 3.1e-3, 2.00e-2, 7.6e-2   | 9 of 24     | 2.2e-2, 0.21, 0.67         | 4         | 0.0004   |
+| emulated on the CPU     | prefill | 1.5e-3, 4.0e-3, 3.0e-2    | 1 of 24     | 5.4e-3, 0.046, 0.28        | 0         |          |
+| the card                | decode  | 6.1e-3, 1.04e-1, 2.02e-1  | 22 of 24    | 3.5e-2, 0.57, 1.47         | 14        | 0.074    |
+| emulated on the CPU     | decode  | 2.3e-3, 5.5e-2, 2.05e-1   | 19 of 24    | 1.6e-2, 0.34, 1.05         | 6         |          |
+
+#### The same scatter under AMD's Windows driver, prompt 2 included
+
+Measured 2026-12-27 on the same integrated GPU model under AMD's Windows driver
+26.12.1 (Raphael, `Vulkan1`), gemma-3-1b `Q4_K_M`, because the release gate on
+the production code of `dbc3dd9a1` left the Int8 row there on prompt 1 and on
+prompt 2. The same method, on 17 files: the original and 16 perturbed ones
+(Python's `random.Random(seed)`, seeds 2 to 17, so not the files above), each
+run on an older build (`70cb7b8ec`) and a newer one (`e1a9bd342`). "Outside"
+here is past any bound of the Int8 row, cosine and logit deviation included.
+Configuration `gpu`:
+
+| Prompt | Run                     | Phase   | Mean KL: min, median, max | Over 2.7e-2 | Worst KL: min, median, max | Over 0.52 | Outside  |
+| ------ | ----------------------- | ------- | ------------------------- | ----------- | -------------------------- | --------- | -------- |
+| 1      | `70cb7b8ec`             | prefill | 5.66e-3, 1.57e-2, 1.00e-1 | 7           | 1.40e-2, 1.43e-1, 9.96e-1  | 4         | 7 of 17  |
+| 1      | `e1a9bd342`             | prefill | 5.18e-3, 3.71e-2, 8.60e-2 | 9           | 1.59e-2, 2.31e-1, 7.11e-1  | 3         | 9 of 17  |
+| 1      | the CPU's own int8 path | prefill | 7.40e-2, 1.20e-1, 1.36e-1 | 17          | 5.46e-1, 1.28, 1.44        | 17        | 17 of 17 |
+| 1      | `70cb7b8ec`             | decode  | 4.54e-3, 1.38e-2, 7.43e-2 | 6           | 2.78e-2, 1.17e-1, 4.71e-1  | 0         | 6 of 17  |
+| 1      | `e1a9bd342`             | decode  | 4.42e-3, 3.69e-2, 8.24e-2 | 9           | 2.18e-2, 2.45e-1, 5.48e-1  | 3         | 9 of 17  |
+| 1      | the CPU's own int8 path | decode  | 4.81e-2, 5.47e-2, 1.23e-1 | 17          | 2.53e-1, 3.74e-1, 1.41     | 2         | 17 of 17 |
+| 2      | `70cb7b8ec`             | prefill | 4.89e-3, 1.34e-2, 7.91e-2 | 5           | 4.78e-2, 1.81e-1, 7.42e-1  | 5         | 7 of 17  |
+| 2      | `e1a9bd342`             | prefill | 5.60e-3, 1.58e-2, 7.57e-2 | 5           | 1.01e-1, 2.21e-1, 6.81e-1  | 5         | 7 of 17  |
+| 2      | the CPU's own int8 path | prefill | 9.94e-3, 1.78e-2, 7.74e-2 | 3           | 1.23e-1, 3.58e-1, 9.31e-1  | 7         | 8 of 17  |
+| 2      | `70cb7b8ec`             | decode  | 6.39e-4, 5.45e-3, 2.09e-2 | 0           | 4.56e-3, 1.48e-1, 5.66e-1  | 1         | 4 of 17  |
+| 2      | `e1a9bd342`             | decode  | 7.35e-4, 9.08e-3, 1.95e-2 | 0           | 6.08e-3, 2.34e-1, 4.84e-1  | 0         | 4 of 17  |
+| 2      | the CPU's own int8 path | decode  | 1.21e-3, 1.67e-3, 2.05e-2 | 0           | 1.09e-2, 2.39e-2, 3.78e-1  | 0         | 1 of 17  |
+
+- **No difference between the builds shows on either prompt.** Paired by file,
+  the newer build's mean KL is 1.15 times the older one's in prompt 1's prefill
+  (p = 0.72) and 1.26 times in its decode (p = 0.51), 1.02 (p = 0.94) and 0.95
+  (p = 0.91) on prompt 2 (geometric means; two-sided test of random swaps within
+  the pairs). The unchanged file is inside the row on the older build and
+  outside on the newer one, on both prompts: one draw each.
+- **Prompt 1 leaves the row on every file on the CPU's own int8 path**, further
+  out than the card's typical file. On prompt 2 that path is no worse than the
+  card.
+- **`gpu-float-ub32`, prompt 2, prefill worst KL (position 115 in the gate run):
+  the limit of 1.0666e-4 lies inside the scatter of both builds.** Over it are 3
+  of 17 files on the older build (largest 1.54e-4) and 4 of 17 on the newer one
+  (largest 1.65e-4), p = 0.76, so the gate's 1.2064e-4 there is no regression to
+  bisect.
+- **What this does not show:** a small worsening, which 17 pairs would miss.
+
+#### The same scatter on the RX 7900 XTX
+
+Measured 2026-12-27 on the RX 7900 XTX (`Vulkan0`, RADV, Mesa 26.3.3), because
+the release gate at `dbc3dd9a1` left the Int8 row there on prompt 1's decode
+(`gpu` and `gpu-ub32`, mean KL 2.8604e-2 over 2.7e-2). The method and the 24
+files of "How far one ulp moves the 33-token prompt" (seeds 2 to 25),
+configuration `gpu`, prompt 1, on an older build (`609079840`) and a newer one
+(`dbc3dd9a1`):
+
+| Run                     | Phase   | Mean KL: min, median, max | Over 2.7e-2 | Worst KL: min, median, max | Over 0.52 | Outside  |
+| ----------------------- | ------- | ------------------------- | ----------- | -------------------------- | --------- | -------- |
+| `609079840`             | prefill | 1.82e-4, 2.85e-4, 4.36e-4 | 0           | 3.50e-3, 5.69e-3, 9.33e-3  | 0         | 0 of 24  |
+| `dbc3dd9a1`             | prefill | 1.71e-5, 2.08e-4, 3.63e-4 | 0           | 1.80e-4, 4.18e-3, 7.54e-3  | 0         | 0 of 24  |
+| `609079840`             | decode  | 1.49e-3, 5.95e-3, 6.00e-2 | 2           | 9.03e-3, 4.97e-2, 4.27e-1  | 0         | 2 of 24  |
+| `dbc3dd9a1`             | decode  | 2.14e-3, 4.69e-3, 2.83e-2 | 1           | 8.59e-3, 3.34e-2, 2.31e-1  | 0         | 1 of 24  |
+| the CPU's own int8 path | prefill | 1.18e-2, 1.25e-1, 1.43e-1 | 23          | 4.45e-2, 1.27, 1.55        | 23        | 23 of 24 |
+| the CPU's own int8 path | decode  | 6.38e-3, 5.63e-2, 7.49e-2 | 23          | 4.45e-2, 3.30e-1, 5.14e-1  | 0         | 23 of 24 |
+
+- **No worsening shows in the decode.** Paired by file, p = 0.86 (Wilcoxon
+  signed rank on the log of the mean KL, two-sided), and it is the higher one on
+  10 of 24 files. The unchanged file, not counted in the table, goes from 2.7e-3
+  to 2.86e-2; both builds leave the row on other files.
+- **The prefill moved, towards the reference:** the newer build is lower on 17
+  of 24 files (p = 0.004), and both are far inside the row.
+- **By the rule fixed before the runs this is "undecided", not "sensitivity"**,
+  which asked for p of 0.05 or more and files on both sides of the row in both
+  phases. The prefill meets neither. The decode, the phase that failed the gate,
+  meets both.
+- **What this does not show:** a small worsening, which 24 pairs would miss, and
+  anything about prompt 2.
+
 ### f16 subnormal activation scales
 
 `quant_q8` stores each block's scale `amax / 127` as f16, so a block whose
@@ -8400,25 +8965,109 @@ Built from the simulation above, as the Vulkan tuning parameter
 turns it on for every format; the class row `intel-xe-lp-anv-integrated-mmq-lo`
 turns it on for integrated Intel Xe1 under Mesa ANV, where one code was measured
 outside the bounds for gemma-3, while `intel-xe-lp-anv-integrated-mmq-lo-q2-off`
-disables `@q2_0` and `@pq2_0` there). `quant_q8`'s `-DLO` build rounds a block's
-scale `amax/127` up to a value f16 holds (`dact`; a subnormal one up to its own
-grid; past f16's largest finite value it keeps the plain build's rounding, so
-65504 below 65520 and inf from there), rounds the first code against it, adds a
-second int8 code per element for the remainder on a fixed step of
-`dact / QUANT_Q8_LO_DIV` (never stored, so no f16 subnormal coarsens it), and
-writes as `slo`, in f32, what `sact`'s own f16 rounding and the second code
-leave of the block's sum, in units of that step, so a format whose weights carry
-a min (Q4_K, Q5_K, Q4_1, Q5_1) gets its min term to f32 rounding too. (The first
-build stored `slo` as f16; its integer part reaches several thousand, where f16
-steps by up to 4, so the min term was off by up to about `2·dact/254·|min|` per
-block.) The non-coopmat tier's `NcGemm::Mmq` arm (`nc_prefill_gemm`) then runs a
-`-DACT_LO` build of its GEMM, which stages the second code beside the first and
-dots both against each staged weight tile: the Q4_K, Q5_K, Q6_K, Q4_1, Q5_1,
-Q5_0 and Q8_0 `mmq` tiles, and the dp4a K-quant GEMM (Q4_K, Q5_K, Q6_K) where
-its shared memory (`dp4a_kq_lo_shared_bytes`) fits the device. The other
-formats, all without a block-sum term, run their plain GEMM once per code and
-add the second output scaled by `1/QUANT_Q8_LO_DIV`. Cooperative-matrix devices,
-the CPU, the decode GEMVs and the routed experts' GEMMs are untouched.
+disables `@q2_0` and `@pq2_0` there). The discrete class row
+`intel-xe1-discrete-gemm-mmq-lo` turns it on for the 16 other formats on
+discrete Intel Xe1 under Mesa ANV, leaving `@q2_0` and `@pq2_0` off because both
+pass their gates on one code there and two codes cost speed.
+
+On the Arc A750 (Vulkan0, Mesa ANV 26.3.3), the row costs speed; its reason is
+accuracy: the deep Qwen3 test. At 8,192 tokens `gpu_deep_tolerance_qwen3` fails
+on Int8 prefill `logit_dev_max` with the previous defaults in both builds:
+216.1% of the 2.9000e-02 limit on `33035fed` (release `gpu_tolerance` binary of
+`0e2bf516`, a commit on the contributor's fork, not in this repo, based on
+`33035fed`), 145.6% on `2da866610` (release `gpu_tolerance` binary of
+`16590e76d`, a commit on the contributor's fork, not in this repo, based on
+`2da866610`); `54af6cea` lies between them, the likely reason, not isolated;
+#191 and #194. With one code
+(`INFR_TUNE=gemm.dp4a_kq=false,gemm.mmq_wide=128x64,gemm.mmq_lo=false`) the
+figure is 3.2076e-02 = 110.6% on `2da866610` (the `16590e76d` binary); the other
+limits pass and all 89 tokens above the 1.000-nat margin agree. The rows pass at
+4.2% on `33035fed` (the `0e2bf516` binary; 1.2315e-03) and 6.3% on `2da866610`
+(the `16590e76d` binary; 1.8177e-03; closest figure 79.7%, Float prefill
+`logit_dev_max` 1.9923e-03 <= 2.5000e-03). This is one model at one depth,
+against a limit measured at 16,384 tokens. One code misses it by 10.6% on one
+build, and this figure moved by a third between two builds with the previous
+defaults, so one code may pass on another. Two codes stayed at 4.2% and 6.3%.
+The row costs 29% to 43% of prefill speed at d0 and 4% to 22% at depth.
+
+Gemma-3's 33-token prompt is the scatter above ("How far one ulp moves the
+33-token prompt"): `gpu_seam_tolerance_gemma3` with the previous defaults
+(`INFR_TUNE=gemm.dp4a_kq=true,gemm.mmq_wide=off,gemm.mmq_lo=false`; #194's
+`attn_decode.short_pipeline=hd128` row stays on) failed on `33035fed` (the
+`0e2bf516` binary; Int8 prompt 1 prefill KL max 6.9442e-1, mean 7.6321e-2;
+decode mean 5.8608e-2) and passes on `2da866610` (the `16590e76d` binary;
+prefill KL max 3.0103e-1, mean 1.6048e-2; decode mean 2.2470e-02 = 83.2% of
+limit); `54af6cea` lies between them, the likely reason, not isolated. On
+`2da866610` (the `16590e76d` binary), all three arms pass: the rows (default
+tuning, which selects the row) at 43.0% closest (`FloatNoCoopmat` decode
+`logit_dev_max` 5.1606e-03 <= 1.2000e-02); the previous defaults and the
+one-code arm
+(`INFR_TUNE=gemm.dp4a_kq=false,gemm.mmq_wide=128x64,gemm.mmq_lo=false`) at 83.2%
+(`Int8` decode `kl_mean` 2.2470e-02 <= 2.7000e-02). On prompt 1 the prefill mean
+is about 1,800 times smaller with two codes (8.9262e-06 against 1.6048e-02; rows
+prefill KL max 1.7802e-04, decode mean 5.0483e-03 = 18.7%). The 33-token prompt
+reaches neither the dp4a K-quant tile (past `gemm.dp4a_kq_min_rows` = 64 rows)
+nor the wide tile (`gemm.mmq_wide_min_m` = 65), so both one-code arms run the
+same 64x64 one-code tile: prompt 1 compares one code with two and nothing else.
+The deep Qwen3 test is the one that separates all three arms.
+
+Both `gpu_seam_tolerance_bonsai2_pq2_0` and `gpu_seam_tolerance_bonsai2`
+(`Q2_0`) pass on the A750 on one code (the `16590e76d` binary): PQ2_0 closest
+KvQ8 decode `logit_dev_max` 1.7921e-03 <= 3.1000e-03 = 57.8% of limit; Q2_0
+1.7921e-03 <= 2.7000e-03 = 66.4%, and the control with the previous defaults
+gives the same 66.4%; the row leaves both formats on one code because both pass
+there and two codes cost speed, as on integrated Xe1. `mmq_lo` leaves `Q2_0` on
+one code, and the wide tile does take its prefill. Bonsai 2 `Q2_0` passes with
+and without the rows, all printed figures equal (the wide one-code tile gives
+the same result as the 64x64 one here). On `33035fed` (the `0e2bf516` binary)
+`Q2_0` failed its `gpu` prompt 2 Int8 decode row (`kl_max` 1.1091e-02 over
+5.9e-3, mean 4.0159e-4 over 3.4e-4, top-k cosine 0.996275 under 0.9964) and on
+`2da866610` (the `16590e76d` binary) it passes (`kl_max` 6.3018e-4, mean
+9.9916e-5, cosine 0.999356); `54af6cea` lies between them, not isolated
+(`backlog/mx550-bonsai2-decode-bound.md` has the same figures).
+
+The later gates on the same `16590e76d` binary pass with the rows:
+`gpu_seam_tolerance_qwen35`, closest `Int8` decode `logit_dev_max` 1.6701e-02 <=
+2.7000e-02 = 61.9% (`gpu-ub32` prompt 2; four `UNEXPECTED` shadow lines for
+mixed prefill); `gpu_seam_tolerance_lfm3_q4`, closest `Int8` prefill
+`logit_dev_max` 3.0629e-02 <= 6.5000e-02 = 47.1% (four `UNEXPECTED` shadow lines
+for mixed prefill); and `gpu_deep_tolerance_qwen35` at 8,192 tokens, closest
+`Int8` decode `logit_dev_max` 1.0027e-02 <= 2.4000e-02 = 41.8%. On this card
+those shadow lines are only logged. `gpu_deep_tolerance_gemma3` at 8,192 tokens
+fails in all three arms, least with the rows (Int8 prompt 0, 8,257 tokens):
+
+| Arm               | Prefill KL max | Prefill KL mean | Decode KL max | Decode KL mean |
+| ----------------- | -------------- | --------------- | ------------- | -------------- |
+| the rows          | 1.6779e-05     | 8.3612e-07      | 2.4625e-01    | 8.3483e-03     |
+| previous defaults | 4.1428e-02     | 2.1416e-03      | 4.0204e-01    | 1.3941e-02     |
+| one code          | 2.9393e-02     | 1.8260e-03      | 6.7084e-01    | 2.3018e-02     |
+
+The decode limits are 2.0000e-01 max and 6.6000e-03 mean; nearly all of the
+decode miss is at position 8275, and the one-code arm also misses
+`logit_dev_max` there (1.0062e-01 over 9.3000e-02). The deep row's limits were
+set at 16,384 tokens. This card has not run it there.
+`gpu_seam_tolerance_bonsai2_ptq1_0` and `gpu_seam_tolerance_bonsai_q1_0` fail
+with and without the rows on a Float-only row (the A750 runs Int8); the
+maintainer landed Int8 rows for both in `b000d2eaf`, after this run.
+`quant_q8`'s `-DLO` build rounds a block's scale `amax/127` up to a value f16
+holds (`dact`; a subnormal one up to its own grid; past f16's largest finite
+value it keeps the plain build's rounding, so 65504 below 65520 and inf from
+there), rounds the first code against it, adds a second int8 code per element
+for the remainder on a fixed step of `dact / QUANT_Q8_LO_DIV` (never stored, so
+no f16 subnormal coarsens it), and writes as `slo`, in f32, what `sact`'s own
+f16 rounding and the second code leave of the block's sum, in units of that
+step, so a format whose weights carry a min (Q4_K, Q5_K, Q4_1, Q5_1) gets its
+min term to f32 rounding too. (The first build stored `slo` as f16; its integer
+part reaches several thousand, where f16 steps by up to 4, so the min term was
+off by up to about `2·dact/254·|min|` per block.) The non-coopmat tier's
+`NcGemm::Mmq` arm (`nc_prefill_gemm`) then runs a `-DACT_LO` build of its GEMM,
+which stages the second code beside the first and dots both against each staged
+weight tile: the Q4_K, Q5_K, Q6_K, Q4_1, Q5_1, Q5_0 and Q8_0 `mmq` tiles, and
+the dp4a K-quant GEMM (Q4_K, Q5_K, Q6_K) where its shared memory
+(`dp4a_kq_lo_shared_bytes`) fits the device. The other formats, all without a
+block-sum term, run their plain GEMM once per code and add the second output
+scaled by `1/QUANT_Q8_LO_DIV`. Cooperative-matrix devices, the CPU, the decode
+GEMVs and the routed experts' GEMMs are untouched.
 
 **Op level** (`two_code_gemms_match_the_exact_dot`, `kq_gemm_tests.rs`): on rows
 of four kinds (gemma-3-like outliers over five decades; all-positive rows with
@@ -8548,7 +9197,9 @@ The cost is the second int8 dot in the prefill GEMMs; decode does not change,
 since its GEMVs keep one code. Against turning the int8 dot off, which is what
 the Intel class row did before it was swapped for this parameter, two codes keep
 most of the prefill speed. That is why the parameter is per device: on where one
-code fails the bounds, off where it passes.
+code fails the bounds, off where it passes. The same cost under RADV, and what
+switching it on for some formats only does, is in "How far one ulp moves the
+33-token prompt" above.
 
 That table is the build with `slo` in f16. Storing it in f32 was measured
 against it on pp512 (same command, two codes on, six rounds alternating the two
@@ -8708,6 +9359,29 @@ the order: the same lanes, the same chunks paired the same way. A case's RMS is
 judged against `bound::RMS_MULTIPLE` times its floor's, which leaves room for
 the order a compiler picks inside a step.
 
+## K-quant GEMV per-kernel cases
+
+The GEMVs over Q4_K and Q6_K weights have their own family, `kq_gemv`
+(`src/kernel_precision/kq_gemv.rs`), driving the recorder:
+`native_gemv_kq_fma*`, `native_gemv_kq_warp*` and the experimental
+`exp_native_gemv_kq_warp*`, with their multi-row twins and residual builds.
+There is no Q5_K build. Each output is held to a bound taken on the leaves the
+shader adds, so a Q4_K minimum or a Q6_K rebias that cancels in the decoded
+weight still counts (the int8 builds' leaves are their exact integer dots over
+groups of four codes), and the RMS to the shader's own f32 arithmetic on the
+host, which every enumerated order of a subgroup add has to fit. Planted tests
+drop a superblock and clear a Q4_K minimum in each kernel family, and
+`INFR_DEV=Vulkan0 cargo nextest run -p infr-vulkan --lib --run-ignored all -E 'test(kq_gemv::)' --test-threads 1 --no-capture`
+runs them.
+
+Recorded 2026-12-27, when the cases were first run, on an Intel Xe1 (RPL-U, Mesa
+ANV 26.3.1) and an NVIDIA MX550 (620.85.02) with that filter: every case passes
+on both, the worst output at 0.0135 of its bound and the worst RMS at 1.000 of
+its floor, and each planted fault fails. On both, the adjacent tree matches the
+device bit for bit on the one-row shape `measure_reduction_orders` takes. The
+nearest another order comes to `RMS_MULTIPLE` is lanes in turn on the int8 Q4_K
+build, at 1.977 times the floor (one row, `k` 768, on the MX550).
+
 ## Data-type offset report (plan 23 S6)
 
 Independent of any GPU or driver, `infr_llama::tolerance::offsets` measures the
@@ -8806,7 +9480,9 @@ INFR_UPDATE_OFFSETS=1 INFR_TOL_REFCACHE=on gatr job -- \
   KV cache, each against the CPU reference with the same cache. It skips the
   `q8_0` line where the run kept an f16 cache, and a deep prompt the host has no
   memory for. For a routed-expert model `Op::MoeRoute` is also missing on Metal,
-  which refuses it by name today. What the gate needs is plan 39's S2.
+  which refuses it by name today. What the gate needs is plan 39's S2. One Mac's
+  `q8_0` figures are in
+  [Metal](../backends/metal.md#quantized-kv-caches-infr_kv_type_k--infr_kv_type_v).
 
   ```bash
   INFR_TOL_MODELS=qwen3-0.6b cargo nextest run -p infr-llama --release \
