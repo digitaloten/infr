@@ -46,6 +46,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`infr bench --rep-pause-ms`** busy-waits before each rep with no GPU work
   (Vulkan, off by default). The result line and `--json` show it where it was
   set.
+- **One-row int8 decode GEMV for Q4_K and Q6_K weights (`mmv_mrow.m1_decode`;
+  default `false`, on for discrete Intel Arc Xe1 (DG2) cards under Mesa ANV)**:
+  decode takes a build of `native_mmv_mrow.comp` compiled for one row
+  (`native_mmv_mrow_*_m1`) instead of the four-row one. On an Arc A750, the only
+  card tested, the output is the same, and Qwen3-0.6B, Qwen3-1.7B and gemma-3-1b
+  `Q4_K_M` decode 1.01 to 1.07 times as fast. Weights in other formats keep
+  their kernels and their speed.
 
 ### Changed
 
@@ -77,6 +84,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   prompts run at 0.56 to 0.63 of the previous speed at short context and about
   0.95 at 16k, Q8_0 at 0.94 to 1.01, and Q4_K_M prompts of 32 or 64 tokens at
   about 0.83.
+- **Vulkan: compute barriers name storage accesses only.** On a Vulkan 1.3
+  device the barrier between dependent dispatches uses `synchronization2` and
+  orders storage reads and writes, where it named every kind of shader read
+  before. Mesa ANV answered the wider barrier with a second stalling flush of
+  the constant and texture caches. Devices below Vulkan 1.3 keep the old
+  barrier. On an Arc A750 (Mesa ANV 26.3.3), decode is 1.6% to 6.4% faster in
+  the nine cells measured, and prefill is level.
+- **Vulkan: decode covers the indirect-dispatch read once per set of arguments**
+  instead of on every layer's attention pass.
 
 ### Fixed
 
