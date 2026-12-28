@@ -110,8 +110,8 @@ pub fn lookup(key: &str) -> Result<(&'static Param, Qual), String> {
 
 /// The value a device can actually USE for `p` when the resolved value is `v`, if different, with
 /// the reason: a 16-wide `device.sg_pref` or `attn_mrows.subgroup` on a device that cannot pin 16
-/// runs at 32 (the rule the backend has always applied, now part of resolution so the report and
-/// its hash show the width in use).
+/// runs at 32, and `attn_decode.g4_rowsplit` on a device that cannot pin 32 (or runs the wave64
+/// path) resolves to `false` (the shader requires 4 pinned 32-lane subgroups in 128 invocations).
 pub fn in_use(p: &Param, f: &DeviceFacts, v: &Value) -> Option<(Value, String)> {
     let is_16_pin = (p.family == "device" && p.name == "sg_pref")
         || (p.family == "attn_mrows" && p.name == "subgroup");
@@ -131,6 +131,21 @@ pub fn in_use(p: &Param, f: &DeviceFacts, v: &Value) -> Option<(Value, String)> 
                 )
             };
             return Some((Value::Uint(32), why));
+        }
+    }
+    if p.family == "attn_decode" && p.name == "g4_rowsplit" && *v == Value::Bool(true) {
+        let wave64 = f.wave64;
+        if wave64 || f.subgroup_min > 32 || 32 > f.subgroup_max {
+            let why = if wave64 {
+                "g4_rowsplit requested, but this device runs the wave64 path, which cannot pin 32"
+                    .to_string()
+            } else {
+                format!(
+                    "g4_rowsplit requested, but this device's subgroup range [{}, {}] cannot pin 32",
+                    f.subgroup_min, f.subgroup_max
+                )
+            };
+            return Some((Value::Bool(false), why));
         }
     }
     None
