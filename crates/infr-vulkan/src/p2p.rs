@@ -279,6 +279,7 @@ impl VulkanBackend {
                 own_addr: None,
                 act_bytes: 0,
                 non_coherent: None,
+                pace: crate::pacing::PaceCell::default(),
             },
             fd,
             mem_size: req.size,
@@ -460,6 +461,7 @@ impl VulkanBackend {
             own_addr: None,
             act_bytes: 0,
             non_coherent: None,
+            pace: crate::pacing::PaceCell::default(),
         }))
     }
 }

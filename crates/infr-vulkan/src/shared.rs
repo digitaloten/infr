@@ -182,6 +182,8 @@ pub struct VulkanShared {
     /// Record-once decode recordings made since this backend was built
     /// ([`VulkanBackend::decode_recordings`]).
     pub(crate) decode_recordings: AtomicU64,
+    /// Chains declined for want of a pace ([`VulkanBackend::chains_unpaced`]).
+    pub(crate) chains_unpaced: AtomicU64,
     /// What each dispatch computed in, once a caller asks for it
     /// ([`VulkanBackend::record_precision`]).
     pub(crate) precision: precision::PrecisionLog,

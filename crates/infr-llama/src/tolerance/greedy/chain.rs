@@ -28,6 +28,10 @@ pub(super) fn chain_bound(n: usize) -> String {
     }
 }
 
+/// The most steps a generation may take alone because its backend declined a chain: the one that
+/// measures a new cache's pace. No generation judged here is long enough to need another.
+const DECLINED_MAX: u64 = 1;
+
 /// What a production generation's chained count says of its path.
 #[derive(Debug, PartialEq)]
 pub(super) enum ChainVerdict {
@@ -88,15 +92,27 @@ pub(super) fn chain_verdict(
     }
     let mut failures = Vec::new();
     let step = chain.min(allowed);
-    let implied = chained_of(asked, step, kept);
+    let declined = t.chain_declined;
+    if declined > DECLINED_MAX {
+        failures.push(format!(
+            "the backend declined {declined} chains of the production generation, where a new \
+             cache needs {DECLINED_MAX}"
+        ));
+    }
+    let implied = chained_of(
+        asked.saturating_sub(declined as usize),
+        step,
+        kept.saturating_sub(declined as usize),
+    );
     if chained != implied {
         failures.push(format!(
             "the production generation took {chained} of its {sampled} tokens from chained \
-             submits, where a chain of {step} over {asked} steps implies {implied} of {kept} \
-             (spec.decode_chain = {chain}; the run's backend allowed {})",
+             submits, where a chain of {step} over {asked} steps, {declined} of them declined, \
+             implies {implied} of {kept} (spec.decode_chain = {chain}; the run's backend allowed {})",
             chain_bound(allowed)
         ));
     }
+    // After a declined chain the hand-off is the other way round, one replay and then chains.
     if kept == asked && (implied == 0 || implied == kept) {
         failures.push(format!(
             "a chain of {step} over {asked} steps leaves {implied} chained and {} single steps, so \
@@ -169,6 +185,7 @@ mod tests {
         GreedyTail {
             ids: vec![0; n],
             chained,
+            chain_declined: 0,
             chain_allowed: allowed,
             submit_cap: cap,
             recordings: 1,
@@ -264,6 +281,34 @@ mod tests {
         let t = tail(9, 9, Some(usize::MAX), 0);
         assert_eq!(
             chain_verdict(&t, true, GREEDY_STEPS, CHAIN, 9),
+            ChainVerdict::Ok
+        );
+    }
+
+    #[test]
+    fn a_declined_first_chain_is_counted_out_exactly() {
+        let judge = |declined, chained, kept| {
+            let mut t = tail(kept, chained, Some(usize::MAX), 0);
+            t.chain_declined = declined;
+            chain_verdict(&t, true, GREEDY_STEPS, CHAIN, kept)
+        };
+        // One step alone, then four chains of 8.
+        assert_eq!(judge(1, 32, GREEDY_STEPS), ChainVerdict::Ok);
+        // A generation that stops itself at 9: one alone and one chain.
+        assert_eq!(judge(1, 8, 9), ChainVerdict::Ok);
+        assert!(failures(judge(1, 9, 9))[0].contains("implies 8 of 9"));
+        assert!(failures(judge(0, 8, 9))[0].contains("implies 9 of 9"));
+        // A backend that keeps declining is no chained run.
+        assert!(failures(judge(9, 24, GREEDY_STEPS))[0].contains("declined 9 chains"));
+    }
+
+    #[test]
+    fn a_chain_cut_short_is_judged_at_the_length_it_ran() {
+        // One step alone, ten chains of 3 and one of 2.
+        let mut t = tail(GREEDY_STEPS, 32, Some(3), 0);
+        t.chain_declined = 1;
+        assert_eq!(
+            chain_verdict(&t, true, GREEDY_STEPS, CHAIN, GREEDY_STEPS),
             ChainVerdict::Ok
         );
     }

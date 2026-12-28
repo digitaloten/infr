@@ -83,7 +83,7 @@ impl RecordedCmd {
     /// recording only exists on a splitting device whose decode already EXCEEDS the cap, so this
     /// returns 1 there — `replay_n` never packs copies of a split decode.
     pub fn max_chain(&self) -> usize {
-        let cap = self.shared.chain_cap();
+        let cap = self.shared.decode_submit_cap();
         if cap == 0 || self.dispatches == 0 {
             return usize::MAX;
         }
