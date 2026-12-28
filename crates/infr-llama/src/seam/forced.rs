@@ -750,13 +750,15 @@ pub struct GreedyTail {
     pub ids: Vec<u32>,
     /// How many of them came back from chained submits ([`GenStats::n_chained`]).
     pub chained: usize,
+    /// How many it took alone because the pace of its cache allowed no chain
+    /// (`VulkanBackend::chains_unpaced`).
+    pub chain_declined: u64,
     /// The longest chain the generation's backend allowed ([`GenStats::decode_chain_allowed`]):
     /// what decides whether this generation could chain, which a fresh backend for the same
     /// device cannot say, since the bound tightens as the backend measures its forwards.
     pub chain_allowed: Option<usize>,
-    /// The generation's backend's submit splitter cap after the generation (`0`: forwards are not
-    /// split; a backend seeded to split prefill only can report a cap here and still not split
-    /// decode), reported beside a chain that backend bounded.
+    /// The generation's backend's submit cap for decode after the generation (`0`: decode is not
+    /// split), reported beside a chain that backend bounded.
     pub submit_cap: usize,
     /// The record-once decode recordings the generation made: one where the whole decode replayed
     /// a single recording, none where the backend does not replay the model.
@@ -812,8 +814,12 @@ pub(super) fn resumed_at_boundary(
 /// per-token step on the same session and return its logits. That row is how a caller sees what
 /// the generation left in the KV cache, which the chain itself never reads back.
 ///
-/// One thing differs from [`generate_dense_vulkan`]: the session is opened with room for that
-/// extra step, a context one row longer than the one-shot call asks for.
+/// Two things differ from [`generate_dense_vulkan`]. The session is opened with room for that
+/// extra step, a context one row longer than the one-shot call asks for. And where the backend
+/// declined a chain because its cache had no pace yet, which it does once for a new cache, the
+/// generation runs again on the same caches, emptied, and that second run is the one returned: the
+/// first took a step alone at its start, so one a step longer than its chains ended on a chain, not
+/// on the hand-off to a single replay.
 #[cfg(not(target_os = "macos"))]
 pub fn greedy_tail_vulkan(
     g: &Gguf,
@@ -828,29 +834,43 @@ pub fn greedy_tail_vulkan(
     let vk = infr_vulkan::VulkanBackend::new_with(ec.clone())
         .map_err(|e| anyhow!("vulkan init: {e}"))?;
     settle_vram(&vk);
-    vk.record_precision();
     // One scope over the generation and the step after it, which reuses its session.
     let _scope = enter_model_scope(&vk, cfg);
     let want_ctx = prompt.len() + n + 2;
     let mut state = None;
-    let (ids, stats) = generate_dense_vulkan_session(
-        &vk,
-        g,
-        cfg,
-        ec,
-        token_embd,
-        ple,
-        prompt,
-        n,
-        |_| {},
-        &mut state,
-        want_ctx,
-        None,
-        None,
-    )?;
-    let recordings = vk.decode_recordings();
+    let generate = |state: &mut _| {
+        let counts = (vk.decode_recordings(), vk.chains_unpaced());
+        generate_dense_vulkan_session(
+            &vk,
+            g,
+            cfg,
+            ec,
+            token_embd,
+            ple,
+            prompt,
+            n,
+            |_| {},
+            state,
+            want_ctx,
+            None,
+            None,
+        )
+        .map(|run| (run, counts))
+    };
+    vk.record_precision();
+    let (mut run, mut counts) = generate(&mut state)?;
+    // A chain declined for want of a pace: the caches have one now.
+    if vk.chains_unpaced() > counts.1 {
+        if let Some(slot) = state.as_mut() {
+            slot.reset();
+        }
+        (run, counts) = generate(&mut state)?;
+    }
+    let ((ids, stats), (recorded, unpaced)) = (run, counts);
+    let recordings = vk.decode_recordings() - recorded;
     let decode_refusal = vk.decode_refusal();
-    let submit_cap = vk.submit_cap_now();
+    let submit_cap = vk.decode_submit_cap_now();
+    let chain_declined = vk.chains_unpaced() - unpaced;
     let paged_layers = vk.paged_moe_layers().len();
     let seq: Vec<u32> = prompt.iter().chain(&ids).copied().collect();
     let mut row = Vec::new();
@@ -900,6 +920,7 @@ pub fn greedy_tail_vulkan(
     Ok(GreedyTail {
         ids,
         chained: stats.n_chained,
+        chain_declined,
         chain_allowed: stats.decode_chain_allowed,
         submit_cap,
         recordings,
