@@ -12,6 +12,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   harmony's `Start`, `End`, `Channel`, `Message`, `Constrain`, `Return` and
   `Call` (decoded as U+FDD5 to U+FDDB where a vocabulary has harmony's markers,
   and removed from every other reply as U+FDD0 to U+FDD4 are).
+- **`infr_llama::seam::GreedyTail` gained `pub chain_declined: u64`**, the steps
+  a generation ran alone because no chain fitted yet.
 - **`infr_vulkan::RecordedCmd::replay` and `replay_n` return the replay's host
   time** (`Result<Duration>`), from its submit to the end of its wait, instead
   of `Result<()>`.
@@ -213,6 +215,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A slow prompt no longer slows the reply after it on discrete GPUs.** A
+  prefill that kept the GPU busy for over a second made every later decode step
+  run in several submits and ended chained decode for the rest of the process.
+  Decode is now split only when its own steps are that slow, and a chain holds
+  only as many steps as fit in half a second at the speed last measured on that
+  conversation's KV cache. Integrated GPUs, slow discrete ones and a configured
+  `INFR_SUBMIT_DISPATCHES` work as before.
 - **`infr compare` starts both tools from an idle card at depth** on a Vulkan
   device. `llama-bench` restores its state before each rep with no shader work,
   so on a card that clocks down its reps started cold while infr's followed each
@@ -226,10 +235,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   before the load. On drivers whose pre-load budget is lower than post-load room
   (such as Mesa ANV on i915), sessions whose whole KV cache fits in VRAM no
   longer stay stuck at a 128-row chunk or warn about a spill that does not
-  happen. Because a taller chunk can arm the GPU submission splitter, which also
-  turns off chained decode, replies deep in a long context can be slower: about
-  2% on one model measured on one Intel Arc A750, and not measured on other
-  cards.
+  happen.
 - **`infr tune show` marks `memory.placement=system` a no-op on a single-heap
   integrated GPU**, as on a discrete one, and gives the reason. It printed plain
   `system` there, although the device uses `device_local`.

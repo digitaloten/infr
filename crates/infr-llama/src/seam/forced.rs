@@ -607,13 +607,15 @@ pub struct GreedyTail {
     pub ids: Vec<u32>,
     /// How many of them came back from chained submits ([`GenStats::n_chained`]).
     pub chained: usize,
+    /// How many it took alone because the pace of its cache allowed no chain
+    /// (`VulkanBackend::chains_unpaced`).
+    pub chain_declined: u64,
     /// The longest chain the generation's backend allowed ([`GenStats::decode_chain_allowed`]):
     /// what decides whether this generation could chain, which a fresh backend for the same
     /// device cannot say, since the bound tightens as the backend measures its forwards.
     pub chain_allowed: Option<usize>,
-    /// The generation's backend's submit splitter cap after the generation (`0`: forwards are not
-    /// split; a backend seeded to split prefill only can report a cap here and still not split
-    /// decode), reported beside a chain that backend bounded.
+    /// The generation's backend's submit cap for decode after the generation (`0`: decode is not
+    /// split), reported beside a chain that backend bounded.
     pub submit_cap: usize,
     /// The record-once decode recordings the generation made: one where the whole decode replayed
     /// a single recording, none where the backend does not replay the model.
@@ -668,8 +670,11 @@ pub(super) fn resumed_at_boundary(
 /// per-token step on the same session and return its logits. That row is how a caller sees what
 /// the generation left in the KV cache, which the chain itself never reads back.
 ///
-/// One thing differs from [`generate_dense_vulkan`]: the session is opened with room for that
-/// extra step, a context one row longer than the one-shot call asks for.
+/// Two things differ from [`generate_dense_vulkan`]. The session is opened with room for that
+/// extra step, a context one row longer than the one-shot call asks for. And where `ec` chains,
+/// its caches have decoded two tokens before, so that a backend that bounds a chain by the pace of
+/// its cache has one: on a new cache it runs the first step alone, and a generation one step longer
+/// than its chains would then end on a chain, not on the hand-off to a single replay.
 pub fn greedy_tail_vulkan(
     g: &Gguf,
     cfg: &Config,
@@ -682,11 +687,32 @@ pub fn greedy_tail_vulkan(
     let vk = infr_vulkan::VulkanBackend::new_with(ec.clone())
         .map_err(|e| anyhow!("vulkan init: {e}"))?;
     settle_vram(&vk);
-    vk.record_precision();
     // One scope over the generation and the step after it, which reuses its session.
     let _scope = enter_model_scope(&vk, cfg);
     let want_ctx = prompt.len() + n + 2;
     let mut state = None;
+    if ec.spec.decode_chain > 1 {
+        generate_dense_vulkan_session(
+            &vk,
+            g,
+            cfg,
+            ec,
+            token_embd,
+            ple,
+            &prompt[..prompt.len().min(1)],
+            2,
+            |_| {},
+            &mut state,
+            want_ctx,
+            None,
+            None,
+        )?;
+        if let Some(slot) = state.as_mut() {
+            slot.reset();
+        }
+    }
+    let (recorded, unpaced) = (vk.decode_recordings(), vk.chains_unpaced());
+    vk.record_precision();
     let (ids, stats) = generate_dense_vulkan_session(
         &vk,
         g,
@@ -702,9 +728,10 @@ pub fn greedy_tail_vulkan(
         None,
         None,
     )?;
-    let recordings = vk.decode_recordings();
+    let recordings = vk.decode_recordings() - recorded;
     let decode_refusal = vk.decode_refusal();
-    let submit_cap = vk.submit_cap_now();
+    let submit_cap = vk.decode_submit_cap_now();
+    let chain_declined = vk.chains_unpaced() - unpaced;
     let paged_layers = vk.paged_moe_layers().len();
     let seq: Vec<u32> = prompt.iter().chain(&ids).copied().collect();
     let mut row = Vec::new();
@@ -754,6 +781,7 @@ pub fn greedy_tail_vulkan(
     Ok(GreedyTail {
         ids,
         chained: stats.n_chained,
+        chain_declined,
         chain_allowed: stats.decode_chain_allowed,
         submit_cap,
         recordings,

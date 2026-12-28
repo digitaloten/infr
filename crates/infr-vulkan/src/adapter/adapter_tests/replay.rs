@@ -598,6 +598,42 @@ fn decode_over_a_short_cache(
     body(&be_, &g, &bindings, &at);
 }
 
+/// Give the inputs and the KV cache of [`decode_over_a_short_cache`]'s decode data of their own, so
+/// that every position decodes another output, and return the tensor that output lands in.
+fn fill_short_decode(be_: &VulkanBackend, g: &Graph, b: &Bindings) -> TensorId {
+    let data =
+        |n: usize| -> Vec<f32> { (0..n).map(|i| ((i * 7) % 13) as f32 * 0.1 - 0.6).collect() };
+    let mut dst = None;
+    for op in &g.ops {
+        match op {
+            Op::QkNormRope { x, weight, .. } => {
+                for (id, n) in [(*x, 256), (*weight, 128)] {
+                    let buf = b.get(id).expect("a bound input");
+                    be_.upload(buf, bytemuck::cast_slice(&data(n))).unwrap();
+                }
+            }
+            Op::Attention {
+                k_cache,
+                v_cache,
+                dst: d,
+                ..
+            } => {
+                dst = Some(*d);
+                for id in [*k_cache, *v_cache] {
+                    let half: Vec<u8> = data(SHORT_ROWS * 128)
+                        .iter()
+                        .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                        .collect();
+                    be_.upload(b.get(id).expect("a bound cache"), &half)
+                        .unwrap();
+                }
+            }
+            _ => {}
+        }
+    }
+    dst.expect("an attention op")
+}
+
 /// A decode recorded whole is recorded again in several segments once decode's own cap has fallen
 /// below it, only once, and decodes the same bits.
 #[test]
@@ -613,37 +649,7 @@ fn a_decode_recorded_whole_is_cut_again_when_decode_arms() {
             |_| (),
             |be_, g, b, at| {
                 separate = be_.shared.separate_decode_cap;
-                let data = |n: usize| -> Vec<f32> {
-                    (0..n).map(|i| ((i * 7) % 13) as f32 * 0.1 - 0.6).collect()
-                };
-                let mut dst = None;
-                for op in &g.ops {
-                    match op {
-                        Op::QkNormRope { x, weight, .. } => {
-                            for (id, n) in [(*x, 256), (*weight, 128)] {
-                                let buf = b.get(id).expect("a bound input");
-                                be_.upload(buf, bytemuck::cast_slice(&data(n))).unwrap();
-                            }
-                        }
-                        Op::Attention {
-                            k_cache,
-                            v_cache,
-                            dst: d,
-                            ..
-                        } => {
-                            dst = Some(*d);
-                            for id in [*k_cache, *v_cache] {
-                                let half: Vec<u8> = data(SHORT_ROWS * 128)
-                                    .iter()
-                                    .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
-                                    .collect();
-                                be_.upload(b.get(id).expect("a bound cache"), &half)
-                                    .unwrap();
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                let dst = fill_short_decode(be_, g, b);
                 let plan = be_.compile(g).unwrap();
                 let segments = || {
                     let vk_plan = plan.as_any().downcast_ref::<VkDecodePlan>().unwrap();
@@ -655,10 +661,8 @@ fn a_decode_recorded_whole_is_cut_again_when_decode_arms() {
                     at(pos);
                     be_.execute(plan.as_ref(), b).unwrap();
                     let mut out = vec![0u8; 256 * 4];
-                    let dst = b
-                        .get(dst.expect("an attention op"))
-                        .expect("a bound output");
-                    be_.download(dst, &mut out).unwrap();
+                    be_.download(b.get(dst).expect("a bound output"), &mut out)
+                        .unwrap();
                     outs.push(out);
                     let (all, largest) = segments();
                     if pos == 0 {
@@ -687,6 +691,173 @@ fn a_decode_recorded_whole_is_cut_again_when_decode_arms() {
     assert_eq!(whole.len(), SHORT_ROWS);
     assert_ne!(whole[0], whole[1], "the positions decode different outputs");
     assert_eq!(decode(1).0, whole, "the split decode gives other bits");
+}
+
+/// A chain runs only at its own cache's pace: none on a new cache, then as many steps as the last
+/// one's time allows, also after a slow prefill, and what another cache measured does not count.
+#[test]
+#[ignore = "requires a Vulkan-capable GPU"]
+fn a_chain_is_bounded_by_the_pace_of_its_own_cache() {
+    use crate::pacing::Pace;
+    decode_over_a_short_cache(
+        AttnMask::Causal,
+        |_| (),
+        |be_, g, b, at| {
+            if !be_.shared.separate_decode_cap {
+                infr_testkit::note_skip(&"decode has no cap of its own here");
+                return;
+            }
+            let (k, v) = g
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    Op::Attention {
+                        k_cache, v_cache, ..
+                    } => Some((*k_cache, *v_cache)),
+                    _ => None,
+                })
+                .expect("an attention op");
+            let cell = |b: &Bindings, id| {
+                let buf = b.get(id).expect("a bound cache");
+                buf.as_any()
+                    .downcast_ref::<crate::VkBuffer>()
+                    .expect("this backend's buffer")
+                    .pace
+                    .get()
+            };
+            let set = |ms: u64| {
+                let buf = b.get(k).expect("a bound cache");
+                let step_ns = ms * 1_000_000;
+                let buf = buf.as_any().downcast_ref::<crate::VkBuffer>().unwrap();
+                buf.pace.set(Pace { step_ns, depth: 1 });
+            };
+            // The ids a chain of `n` from position 0 gives, after `ms` a step was measured.
+            let chain = |ms: Option<u64>, n: usize| {
+                let plan = be_.compile(g).unwrap();
+                at(0);
+                if let Some(ms) = ms {
+                    set(ms);
+                }
+                let ids = be_.execute_chain(plan.as_ref(), b, n).unwrap();
+                (ids.map(|ids| ids.len()), plan)
+            };
+            // A slow prefill first: it arms its own cap and leaves the chain alone.
+            be_.observe_forward(
+                3 * infr_core::SUBMIT_DANGER_NS,
+                750,
+                crate::pacing::Phase::Prefill,
+            );
+            let (first, plan) = chain(None, 3);
+            assert_eq!(first, None, "a new cache has no pace");
+            assert_eq!(cell(b, k), None, "a declined chain ran a step");
+            // The declined chain's step alone, then a chain at the pace it measured.
+            be_.execute(plan.as_ref(), b).unwrap();
+            assert_eq!(cell(b, k).expect("a pace").depth, 1);
+            let ids = be_.execute_chain(plan.as_ref(), b, 2).unwrap();
+            assert_eq!(ids.map(|ids| ids.len()), Some(2));
+            assert_eq!(cell(b, k).expect("a pace").depth, 3);
+            // A second reply on the cache chains at once; a slow step cuts it, or ends it.
+            assert_eq!(chain(Some(1), 3).0, Some(3));
+            assert_eq!(
+                chain(Some(200), 3).0,
+                Some(2),
+                "two steps of 200 ms fit in half a second"
+            );
+            assert_eq!(chain(Some(300), 3).0, None);
+            assert_eq!(be_.max_decode_chain(), usize::MAX, "a pace is no cap");
+            // Another session's cache on the same backend: no pace of its own, and it moves only its.
+            set(7);
+            let mine = cell(b, k);
+            let zeros = |id| {
+                let bytes = b.get(id).expect("a bound cache").len_bytes();
+                let buf = be_.alloc(bytes, BufferUsage::KvCache).unwrap();
+                be_.upload(buf.as_ref(), &vec![0; bytes]).unwrap();
+                buf
+            };
+            let (kb, vb) = (zeros(k), zeros(v));
+            let mut other = Bindings::new();
+            for id in (0..g.tensors.len()).map(|i| TensorId(i as u32)) {
+                if let Some(buf) = b.get(id) {
+                    other.bind(id, buf);
+                }
+            }
+            other.bind(k, kb.as_ref()).bind(v, vb.as_ref());
+            let plan = be_.compile(g).unwrap();
+            at(0);
+            assert!(
+                be_.execute_chain(plan.as_ref(), &other, 2)
+                    .unwrap()
+                    .is_none()
+            );
+            be_.execute(plan.as_ref(), &other).unwrap();
+            assert!(cell(&other, k).is_some());
+            assert_eq!(
+                cell(b, k),
+                mine,
+                "another cache's step moved this one's pace"
+            );
+        },
+    );
+}
+
+/// A single replay after a chain decodes the position the chain left off at, with the bits it has
+/// after as many single replays.
+#[test]
+#[ignore = "requires a Vulkan-capable GPU"]
+fn a_chain_hands_over_to_a_single_replay() {
+    // The output of the last position, reached by single replays or by a chain and one of them.
+    let last = |chained: bool, positions: usize| {
+        let mut out = None;
+        decode_over_a_short_cache(
+            AttnMask::Causal,
+            |_| (),
+            |be_, g, b, at| {
+                if be_.max_decode_chain() < 2 {
+                    infr_testkit::note_skip(&"this device chains no decode");
+                    return;
+                }
+                let dst = fill_short_decode(be_, g, b);
+                let plan = be_.compile(g).unwrap();
+                at(0);
+                let single = || be_.execute(plan.as_ref(), b).unwrap();
+                if chained {
+                    for op in &g.ops {
+                        if let Op::Attention { k_cache, .. } = op {
+                            let cache = b.get(*k_cache).expect("a bound cache");
+                            let cache = crate::buffer::as_vk_buf(cache).unwrap();
+                            cache.pace.set(crate::pacing::Pace {
+                                step_ns: 1_000_000,
+                                depth: 1,
+                            });
+                        }
+                    }
+                    let ids = be_.execute_chain(plan.as_ref(), b, positions - 1).unwrap();
+                    assert_eq!(ids.map(|ids| ids.len()), Some(positions - 1));
+                } else {
+                    (1..positions).for_each(|_| single());
+                }
+                single();
+                let mut bytes = vec![0u8; 256 * 4];
+                be_.download(b.get(dst).expect("a bound output"), &mut bytes)
+                    .unwrap();
+                out = Some(bytes);
+            },
+        );
+        out
+    };
+    let Some(want) = last(false, SHORT_ROWS) else {
+        return;
+    };
+    assert_ne!(
+        last(false, SHORT_ROWS - 1).as_ref(),
+        Some(&want),
+        "the last two positions decode the same output, so a position off by one would pass"
+    );
+    assert_eq!(
+        last(true, SHORT_ROWS),
+        Some(want),
+        "the replay after the chain gives other bits"
+    );
 }
 
 /// The refusal `run` must give, naming `why`.
