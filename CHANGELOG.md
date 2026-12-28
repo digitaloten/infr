@@ -126,6 +126,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   reaches the client. History goes to the template as llama.cpp puts it, and a
   forced `tool_choice` and `response_format` constrain the call or the `final`
   message, without reasoning first.
+- **`attn_decode.g4_rowsplit` Vulkan tuning parameter** (off by default on every
+  device) selecting two-phase row-split 4-head decode split-K attention builds
+  (`attn_decode_g4_rowsplit` and `attn_decode_g4_rowsplit_dynac`, 128 threads
+  arranged as four pinned 32-lane subgroups, one query head per subgroup) at
+  head dim 128 without a sliding window when `attn_split.decode_gqa_heads`
+  selects 4 heads per workgroup. Resolves back to `false` where subgroup size 32
+  cannot be pinned or the wave64 path is active.
 - **`infr bench --rep-pause-ms`** busy-waits before each rep with no GPU work
   (Vulkan, off by default). The result line and `--json` show it where it was
   set.

@@ -429,15 +429,17 @@ fn attn_decode_gqa_heads_takes_only_built_shapes() {
         );
         for dynac in [false, true] {
             if [128, 256, 512].contains(&hd) {
-                let (name, _) = attn_decode_kernel(hd, window > 0, dynac, taken, false)
+                let (name, _) = attn_decode_kernel(hd, window > 0, dynac, taken, false, false)
                     .expect("a build for every narrowed count");
                 assert_eq!(name.contains(&format!("_g{taken}")), taken > 1, "{name}");
             }
         }
     }
     for short in [false, true] {
-        assert!(attn_decode_kernel(128, true, false, 2, short).is_none());
-        assert!(attn_decode_kernel(256, false, true, 4, short).is_none());
+        for rowsplit in [false, true] {
+            assert!(attn_decode_kernel(128, true, false, 2, short, rowsplit).is_none());
+            assert!(attn_decode_kernel(256, false, true, 4, short, rowsplit).is_none());
+        }
     }
 }
 
@@ -450,8 +452,8 @@ fn the_short_pipeline_changes_only_the_builds_that_have_a_twin() {
         for swa in [false, true] {
             for dynac in [false, true] {
                 for gqa in [1, 2, 4] {
-                    let full = attn_decode_kernel(hd, swa, dynac, gqa, false);
-                    let short = attn_decode_kernel(hd, swa, dynac, gqa, true);
+                    let full = attn_decode_kernel(hd, swa, dynac, gqa, false, false);
+                    let short = attn_decode_kernel(hd, swa, dynac, gqa, true, false);
                     let shape = format!("hd {hd}, swa {swa}, dynac {dynac}, gqa {gqa}");
                     let Some((full, full_spv)) = full else {
                         assert!(short.is_none(), "{shape}: a twin of no build");
@@ -470,6 +472,46 @@ fn the_short_pipeline_changes_only_the_builds_that_have_a_twin() {
         }
     }
     assert_eq!(twins, 6);
+}
+
+/// `attn_decode.g4_rowsplit` takes `attn_decode_g4_rowsplit{,_dynac}` for `(128, false, _, 4)`
+/// alone (whatever `short_pipeline` is set to), and leaves every other shape — including head dim
+/// 256, head dim 512, sliding-window layers, and 1/2-head groups — on its existing build.
+#[test]
+fn g4_rowsplit_changes_only_the_four_head_hd128_builds() {
+    let mut changed = 0;
+    for hd in [128usize, 256, 512] {
+        for swa in [false, true] {
+            for dynac in [false, true] {
+                for gqa in [1, 2, 4] {
+                    for short in [false, true] {
+                        let off = attn_decode_kernel(hd, swa, dynac, gqa, short, false);
+                        let on = attn_decode_kernel(hd, swa, dynac, gqa, short, true);
+                        let shape =
+                            format!("hd {hd}, swa {swa}, dynac {dynac}, gqa {gqa}, short {short}");
+                        let Some((off_name, off_spv)) = off else {
+                            assert!(on.is_none(), "{shape}: rowsplit matched an unbuilt shape");
+                            continue;
+                        };
+                        let (on_name, on_spv) = on.expect("a build for every served shape");
+                        if hd == 128 && !swa && gqa == 4 {
+                            let want = if dynac {
+                                "attn_decode_g4_rowsplit_dynac"
+                            } else {
+                                "attn_decode_g4_rowsplit"
+                            };
+                            assert_eq!(on_name, want, "{shape}");
+                            assert_ne!(on_spv, off_spv, "{shape}: the define changed nothing");
+                            changed += 1;
+                        } else {
+                            assert_eq!((on_name, on_spv), (off_name, off_spv), "{shape}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(changed, 4);
 }
 
 /// The built-in ladder groups a layer by how far its K and V together have outgrown the
@@ -1015,22 +1057,32 @@ fn attn_decode_reduction_is_not_clustered() {
     for hd in [128usize, 256, 512] {
         for swa in [false, true] {
             for dynac in [false, true] {
-                family.push(attn_decode_kernel(hd, swa, dynac, 1, false).expect("family member"));
+                family.push(
+                    attn_decode_kernel(hd, swa, dynac, 1, false, false).expect("family member"),
+                );
             }
         }
     }
     for gqa in [2, 4] {
         for dynac in [false, true] {
-            family.push(attn_decode_kernel(128, false, dynac, gqa, false).expect("GQA member"));
+            family.push(
+                attn_decode_kernel(128, false, dynac, gqa, false, false).expect("GQA member"),
+            );
         }
     }
     for dynac in [false, true] {
-        family.push(attn_decode_kernel(128, false, dynac, 2, true).expect("short GQA member"));
+        family.push(
+            attn_decode_kernel(128, false, dynac, 4, false, true).expect("rowsplit GQA member"),
+        );
+        family
+            .push(attn_decode_kernel(128, false, dynac, 2, true, false).expect("short GQA member"));
         for swa in [false, true] {
-            family.push(attn_decode_kernel(256, swa, dynac, 1, true).expect("short hd-256 member"));
+            family.push(
+                attn_decode_kernel(256, swa, dynac, 1, true, false).expect("short hd-256 member"),
+            );
         }
     }
-    assert_eq!(family.len(), 22, "the attn_decode family lost a member");
+    assert_eq!(family.len(), 24, "the attn_decode family lost a member");
     // The kernels being matched, so the invariant is pinned to a real reference rather
     // than to a remembered fact about them.
     family.push(("attn_partial_bda", attn_partial_bda_spv()));
