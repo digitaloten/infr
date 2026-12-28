@@ -162,7 +162,8 @@ analysis is [`../vulkan-decode.md`](../vulkan-decode.md).
   Qwen3-0.6B, and `Q4_K_M` `pp32` and `pp64` on Qwen3-0.6B and Qwen3-1.7B.** D
   is the rows (no `INFR_TUNE`); A is the previous defaults
   `INFR_TUNE=gemm.dp4a_kq=true,gemm.mmq_wide=off,gemm.mmq_lo=false`. The `Q4_0`
-  cells here are the two-pass arm's; Q4_0's fused build is timed in a later run.
+  and `IQ4_XS` cells here are the two-pass arms'; their fused builds are timed
+  in later runs.
   - infr: release build at `6d0264b2d`, a commit on the contributor's fork, not
     in this repo (sha256
     `cc48b1c5b3472686d013f8174e9512a3459731196668c2ce78a8c9bebe98563e`), f16 KV,
