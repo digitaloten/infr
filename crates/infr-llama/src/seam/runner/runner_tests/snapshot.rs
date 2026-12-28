@@ -1,9 +1,10 @@
 //! The recurrent state's snapshot at the prefill boundary, around chains that stop early.
+use super::decode::ChainProbe;
 use super::harness::{
     Hooked, LFM3_RING_CTX, Q35_FIRST, Q35_VOCAB, Q35Run, VkHooks, lfm3_gguf, qwen35_gguf,
     with_vulkan_run,
 };
-use super::{Config, EngineConfig};
+use super::{Config, EngineConfig, SeamKv};
 use infr_core::backend::Backend as _;
 use infr_testkit::gguf::{Fill, Meta, SyntheticModel, TempGguf};
 
@@ -65,6 +66,15 @@ fn q35_boundary_reference(
     logits
 }
 
+/// An empty slot whose cache has decoded before. On a new cache the first step runs alone, which
+/// measures the pace a chain is cut to, so a reply stopped at its first token would never chain.
+fn paced_slot(vk: &infr_vulkan::VulkanBackend, run: &Q35Run<'_>) -> Option<SeamKv> {
+    let mut slot = None;
+    run(vk, &[5, 9], 2, &mut slot, None, None);
+    slot.as_mut().expect("slot initialized").reset();
+    slot
+}
+
 /// A chained decode runs every step of its chain on the device, so a stop partway through
 /// leaves qwen35's recurrent state past the tokens `cached` records. A next prompt that
 /// extends `cached` must not reuse that state, and must not pay for it with a prefill from
@@ -79,7 +89,7 @@ fn qwen35_chain_stopped_early_is_not_reused_vulkan() {
         let reference = q35_boundary_reference(vk, run, &first, &second);
 
         // Stop after the first kept token of a chain several steps long.
-        let mut slot = None;
+        let mut slot = paced_slot(vk, run);
         let req = crate::sampling::RequestCtx::new(Default::default());
         run(vk, &first, 6, &mut slot, Some(&req), None);
         let kv = slot.as_ref().expect("slot initialized");
@@ -103,6 +113,34 @@ fn qwen35_chain_stopped_early_is_not_reused_vulkan() {
         assert_eq!(
             after, reference,
             "the next turn reused a recurrent state the chain had advanced past the stop"
+        );
+    });
+}
+
+/// A chain the backend cut short leaves the slot's state past `cached` by the steps that ran, not
+/// by those asked for: more would make the next turn refuse a state it could reuse.
+#[test]
+#[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+fn a_chain_cut_short_marks_only_the_steps_it_ran_vulkan() {
+    const RAN: usize = 3;
+    with_q35_vulkan(|vk, run| {
+        let mut slot = paced_slot(vk, run);
+        let req = crate::sampling::RequestCtx::new(Default::default());
+        // The request ends at the first token of a chain of 8, cut to `RAN`.
+        run(
+            &ChainProbe::new(vk, 8, RAN),
+            &Q35_FIRST,
+            9,
+            &mut slot,
+            Some(&req),
+            None,
+        );
+        let kv = slot.as_ref().expect("slot initialized");
+        assert_eq!(kv.cached, Q35_FIRST, "only the prompt was fed");
+        assert_eq!(
+            kv.written_end,
+            Q35_FIRST.len() - 1 + RAN,
+            "the decode started at the prompt's last token and ran {RAN} steps"
         );
     });
 }
@@ -222,6 +260,35 @@ fn a_chained_generation_ended_by_an_end_token_resumes_at_the_boundary_vulkan() {
         t.resumed_at_boundary,
         "the step after the stop did not resume from the prefill boundary, so this test \
          checks nothing"
+    );
+}
+
+/// The greedy check's generation, one step longer than its chains, ends on a single replay after
+/// the last of them: no chain is declined at its start, which would move that step to the front.
+#[test]
+#[ignore = "requires a Vulkan GPU: run with --include-ignored on a GPU box"]
+fn a_greedy_tail_ends_on_a_single_step_after_its_chains_vulkan() {
+    let Some(vk) = infr_testkit::gpu_or_skip_noted(infr_vulkan::VulkanBackend::new()) else {
+        return;
+    };
+    let chain = infr_core::backend::Backend::max_decode_chain(&vk);
+    drop(vk);
+    let asked = EngineConfig::default().spec.decode_chain;
+    if chain < asked {
+        infr_testkit::note_skip(&format!(
+            "a decode chain of {chain}, under the {asked} asked"
+        ));
+        return;
+    }
+    // An end token outside the vocabulary: the generation runs its whole length.
+    let (_file, model) = q35_seam_model(Q35_VOCAB as u32);
+    let t = model
+        .greedy_tail_vulkan(|_| {}, &Q35_FIRST, 2 * asked + 1)
+        .expect("the generation");
+    assert_eq!(
+        (t.chained, t.chain_declined, t.recordings),
+        (2 * asked, 0, 1),
+        "chained tokens, declined chains, recordings"
     );
 }
 
@@ -468,7 +535,7 @@ fn lfm3_chain_stopped_early_resumes_past_the_window_vulkan() {
         let second = [&first[..], &[7, 2]].concat();
         let reference = q35_boundary_reference(vk, run, &first, &second);
 
-        let mut slot = None;
+        let mut slot = paced_slot(vk, run);
         let req = crate::sampling::RequestCtx::new(Default::default());
         run(vk, &first, 6, &mut slot, Some(&req), None);
         let kv = slot.as_ref().expect("slot initialized");

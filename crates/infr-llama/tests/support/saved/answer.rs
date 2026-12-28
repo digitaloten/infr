@@ -29,6 +29,7 @@ pub(super) enum Answer {
     Tail {
         ids: Vec<u32>,
         chained: usize,
+        chain_declined: u64,
         chain_allowed: Option<usize>,
         submit_cap: usize,
         recordings: u64,
@@ -105,6 +106,7 @@ pub(super) fn split_tail(tail: &GreedyTail) -> (Answer, Vec<u8>) {
     let GreedyTail {
         ids,
         chained,
+        chain_declined,
         chain_allowed,
         submit_cap,
         recordings,
@@ -118,6 +120,7 @@ pub(super) fn split_tail(tail: &GreedyTail) -> (Answer, Vec<u8>) {
     let answer = Answer::Tail {
         ids,
         chained,
+        chain_declined,
         chain_allowed,
         submit_cap,
         recordings,
@@ -167,6 +170,7 @@ pub(super) fn join_tail(answer: Answer, numbers: &[u8]) -> Result<GreedyTail> {
     let Answer::Tail {
         ids,
         chained,
+        chain_declined,
         chain_allowed,
         submit_cap,
         recordings,
@@ -184,6 +188,7 @@ pub(super) fn join_tail(answer: Answer, numbers: &[u8]) -> Result<GreedyTail> {
     Ok(GreedyTail {
         ids,
         chained,
+        chain_declined,
         chain_allowed,
         submit_cap,
         recordings,

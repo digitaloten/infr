@@ -120,6 +120,9 @@ struct DecodeReplay {
     recorded: RecordedCmd,
     /// `VulkanBackend::decode_submit_cap` when it was cut into segments.
     cut_at: usize,
+    /// The KV cache whose [`crate::pacing::PaceCell`] this decode's pace is kept with: the first
+    /// one an attention reads.
+    paced_cache: Option<TensorId>,
     /// Every tensor the recording took from `bindings`, with the buffer it was bound to then. The
     /// recorded descriptors still point at those buffers, so a replay with any of them rebound is
     /// not replayed: the recording is dropped and rebuilt against the new bindings.

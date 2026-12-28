@@ -293,8 +293,14 @@ measured with it.
 asked for `GREEDY_STEPS` greedy tokens. That count is one more than a whole
 number of chained submits at the shipped `spec.decode_chain`, so on a device
 that chains the call ends with a single replayed step after its last chain: the
-hand-off from a chain to one replay inside a call. It is a constant of its own;
-the forced runs keep `N_DECODE`, which the rows were measured at.
+hand-off from a chain to one replay inside a call. A discrete device bounds a
+chain by the pace of its KV cache and runs the first step on a new cache alone
+(`docs/internals/dispatch.md`, "The chain's time bound"), which would put that
+single step at the front and end the call on a chain. So where the backend
+declined a chain, `greedy_tail_vulkan` empties the session and generates again
+on the same caches, which have a pace by then; that second run is the one
+compared, and a chain declined in it fails the check. The count is a constant of
+its own; the forced runs keep `N_DECODE`, which the rows were measured at.
 
 - **chained**: `SeamModel::greedy_tail_vulkan` on the configuration as it is,
   which calls the function `generate_dense_vulkan` is
@@ -334,7 +340,11 @@ left behind, which the chain itself never hands back.
   (`GenStats::n_chained`) and never reached a chain
   (`GenStats::decode_chain_allowed` unset); the chained one reports exactly the
   count its length and the chain imply, and a full-length one must hold both
-  chained tokens and a token that is not, or the hand-off was not exercised. The
+  chained tokens and a token that is not, or the hand-off was not exercised. No
+  chain of it may be declined (`GreedyTail::chain_declined`): the step a
+  declined chain leaves alone would pass for the one after the last chain. So a
+  discrete card whose step takes over 250 ms fails here, and so does one whose
+  pace moves so far during the generation that its chains differ in length. The
   chain is the shorter of `spec.decode_chain` and the bound the generation's own
   backend reported where the runner clamped it (`GreedyTail::chain_allowed`),
   not a fresh backend's: the Vulkan submit splitter tightens its cap as it
@@ -384,12 +394,13 @@ left behind, which the chain itself never hands back.
 - **Fine bugs, through the tokens.** The token rule sees far less than the logit
   rows (the table below); the forced runs are what catch those.
 - **A chain, on a device whose submit splitter arms.** Once the backend measures
-  a forward that tightens its splitter (on a device that has never split, a
-  forward past the splitter's danger threshold; on a slow-class device seeded to
-  split prefill only, any tightening at all), that backend allows a chain of 1
-  for the rest of its life, so the greedy check compares no chained decode in
-  that run. On a device where it always arms during the generation, such as the
-  NVIDIA MX550 on the gate's float configurations
+  a forward that tightens the cap its decode is under (on a discrete device that
+  has never split, a decode step past the splitter's danger threshold, whatever
+  a prefill took; on a slow-class device seeded to split prefill only, any
+  tightening at all), that backend allows a chain of 1 for the rest of its life,
+  so the greedy check compares no chained decode in that run. On a device where
+  it always arms during the generation, such as the NVIDIA MX550 on the gate's
+  float configurations
   ([`mx550-float-forward`](../backlog/mx550-float-forward.md) in the backlog),
   chaining is never exercised; the verdict names that run among what it did not
   exercise. (Recorded 2026-11-30, when the check began taking the chain bound

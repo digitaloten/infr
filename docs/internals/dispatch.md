@@ -158,6 +158,23 @@ itself past `SUBMIT_DANGER_NS` lowers it. When decode arms, a recording made
 whole is recorded again in segments; after that only where the cap has fallen
 and its largest segment exceeds it (`must_recut`).
 
+**The chain's time bound.** A chain is one submit of several steps, so on a
+device with decode's own cap it holds as many as fit in half of
+`SUBMIT_DANGER_NS` at the pace of the last replay (`chain_steps`): 8 up to 62 ms
+a step, 3 at 130 ms, none at 300 ms. The pace is no ratchet: one slow step
+shortens the next chain only. It is kept with the KV cache's buffer object
+(`VkBuffer::pace`), since slots that share a backend differ in depth and in
+where their caches lie, and it is trusted up to twice the depth it was measured
+at, a depth under 1,024 counting as 1,024. Where no pace speaks for the depth
+the chain is declined and one step runs alone, which is the new pace: once for a
+new cache, and again after such a jump. A step has a fixed part and one that
+grows with the depth, so at twice the depth it takes at most twice as long, and
+the longest planned chain about 1 s, half of the watchdog's time. On an Arc A750
+a step at 32,768 took 1.8 times (Qwen3-0.6B) and 1.6 times (Qwen3-1.7B) one at
+16,384. A device with one cap for both has no such bound: its chains end when
+the cap arms, and a slow-class card, whose seed spares decode, chains without a
+bound until then.
+
 ## Budgets
 
 The `submit.budget_ms` tuning parameter (250 ms on reset-prone devices, 500 ms
@@ -176,8 +193,8 @@ hard-coded 2 s, measured only on RADV (2.06 s) and AMD Windows TDR.
   - Replay (`record_decode_replay`): no work bound and no timestamps. With a cap
     of decode's own, timed on the host and recorded again when a segment exceeds
     the cap; elsewhere the cap is frozen at record time, with no feedback.
-  - Chained (`execute_chain`): `max_chain` reads the live cap, the tighter of
-    the two where decode has its own.
+  - Chained (`execute_chain`): one step once decode's cap has armed; with a cap
+    of decode's own, otherwise cut to the pace of the KV cache (above).
 - **MTP verify:** tagged.
 - **Multi-GPU:** each rank's own splitter.
 - **TP copies, uploads, fills, KV copies:** no bound, judged low risk.
@@ -198,7 +215,6 @@ The known gaps in this coverage are in the backlog:
 [`chained-decode-unbounded`](../backlog/chained-decode-unbounded.md),
 [`work-bound-gaps`](../backlog/work-bound-gaps.md) (untagged dispatches and the
 never-raised prior on a cap-0 device),
-[`submit-cap-ratchet`](../backlog/submit-cap-ratchet.md),
 [`watchdog-ceiling-no-margin`](../backlog/watchdog-ceiling-no-margin.md),
 [`dispatch-base-twin-test`](../backlog/dispatch-base-twin-test.md) and
 [`bounded-gpu-waits-unverified`](../backlog/bounded-gpu-waits-unverified.md).
