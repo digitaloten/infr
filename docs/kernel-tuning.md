@@ -2778,8 +2778,9 @@ and `"1@0;2@1"` on integrated Intel Xe1 under Mesa ANV
 (`nvidia-mx550-decode-gqa-ladder`), taking `1` while the layer fits cache and
 `2` past it, without `auto`'s `4@4` step, which loses on those two devices.
 
-`attn_split.combine_fast` (`false` or `true`, default `false`) gives the
-replayed split-K decode another second pass, `attn_combine_live_fast` and
+`attn_split.combine_fast` (`false` or `true`, default `false`; the row
+`intel-xe1-discrete-decode-combine-fast` turns it on for discrete Xe1 cards under
+Mesa ANV) gives the replayed split-K decode another second pass, `attn_combine_live_fast` and
 `attn_combine_live_fast_q8` (the `-DCOMBINE_FAST` builds of
 `attn_combine.comp`). The workgroup is one 32-lane subgroup, so a `subgroupMax`
 takes the place of two shared arrays and a barrier (a third of the shared memory
@@ -2789,7 +2790,36 @@ dims, and the partials are laid out by the most chunks a token can count
 bit-identical on the Arc A750 under ANV (Mesa 26.3.3); another driver may fuse a
 multiply-add in one build and not in the other, so the test
 (`attn_combine_live_builds_match_their_emulation`) holds both to a computed
-bound instead. Static decode and prefill keep their combine. No row turns it on.
+bound instead. Static decode and prefill keep their combine.
+
+On an Arc A750 (Mesa 26.3.3, release build of `700221e2`, a commit on the
+contributor's fork, not in this repo, with the same combine builds, before the one-row GEMV and the
+storage-only barriers), 2026-12-27,
+`Q4_K_M` files, decode in t/s with the parameter off and on, beside llama.cpp
+`5090ef2`:
+
+| Model         | Shape         | off    | on     | llama.cpp | on/off | on/llama.cpp |
+| ------------- | ------------- | ------ | ------ | --------- | ------ | ------------ |
+| Qwen3-0.6B    | `tg64`        | 242.74 | 244.06 | 174.12    | 1.005  | 1.40         |
+| Qwen3-0.6B    | `tg64@d4096`  | 157.31 | 166.36 | 128.46    | 1.058  | 1.30         |
+| Qwen3-0.6B    | `tg64@d16384` | 79.74  | 81.86  | 71.27     | 1.027  | 1.15         |
+| Qwen3-0.6B    | `tg64@d32768` | 44.83  | 46.47  | 43.96     | 1.037  | 1.06         |
+| Qwen3-1.7B    | `tg64`        | 132.31 | 133.59 | 145.08    | 1.010  | 0.92         |
+| Qwen3-1.7B    | `tg64@d4096`  | 103.71 | 107.09 | 112.34    | 1.033  | 0.95         |
+| Qwen3-1.7B    | `tg64@d16384` | 62.33  | 63.51  | 66.52     | 1.019  | 0.95         |
+| Qwen3-1.7B    | `tg64@d32768` | 39.14  | 40.28  | 43.44     | 1.029  | 0.93         |
+| gemma-3-1b-it | `tg64`        | 155.50 | 156.07 | 116.76    | 1.004  | 1.34         |
+| gemma-3-1b-it | `tg64@d4096`  | 130.87 | 136.48 | 114.15    | 1.043  | 1.20         |
+| gemma-3-1b-it | `tg64@d16384` | 111.88 | 116.00 | 107.54    | 1.037  | 1.08         |
+| gemma-3-1b-it | `tg64@d32768` | 105.56 | 110.08 | 96.90     | 1.043  | 1.14         |
+| Qwen3-8B      | `tg64@d4096`  | 37.06  | 37.55  | 41.09     | 1.013  | 0.91         |
+
+Each figure is the mean of two runs, in the order off, on, llama.cpp, llama.cpp,
+on, off after one discarded run of each. A run has six repetitions (four from
+depth 16384), the first of them dropped for both tools; the two runs of an arm
+agree within 3%. On Qwen3-0.6B at depth 32768 llama.cpp has slow repetitions
+(39.1 and 40.7 beside 45.7 to 46.2), so 1.06 there is not a win to rely on. Not
+measured: other cards. [ACC]
 
 `attn_split.rows_x` (`false` or `true`, default `false`) switches static small-m
 (`rows > 1`) split-K attention pass 1 (`attn_partial.comp`) to the row-major

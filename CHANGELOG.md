@@ -53,9 +53,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   card tested, the output is the same, and Qwen3-0.6B, Qwen3-1.7B and gemma-3-1b
   `Q4_K_M` decode 1.01 to 1.07 times as fast. Weights in other formats keep
   their kernels and their speed.
-- **Vulkan tuning parameter `attn_split.combine_fast`** (default `false`): a
-  shorter second pass for decode attention, bit-identical on the Arc A750 under
-  ANV (Mesa 26.3.3). No device has it on yet.
+- **Shorter second pass for decode attention (`attn_split.combine_fast`; default
+  `false`, on for discrete Intel Arc Xe1 (DG2) cards under Mesa ANV)**: on an Arc
+  A750, the only card tested, the output is the same, and Qwen3-0.6B, Qwen3-1.7B,
+  Qwen3-8B and gemma-3-1b `Q4_K_M` decode up to 1.06 times as fast, most of it at
+  depth 4096 and beyond.
 
 ### Changed
 
