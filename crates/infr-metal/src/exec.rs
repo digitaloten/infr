@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 mod arithmetic;
 mod attention;
+mod attention_gqa;
 mod attention_mla;
 mod data_movement;
 mod embed_kernels;

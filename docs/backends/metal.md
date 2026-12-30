@@ -122,6 +122,30 @@ All scalar variants share `AttnParams` and an online-softmax core; routing is by
 launch shape because the scalar kernels are latency-bound on their serial
 O(kv_len) chain:
 
+- **`attnflash2_gqa_f16kv` (hd 64/128/256) + `attnflash2_gqa_reduce_f32`** —
+  GQA-packed, split-KV, register-resident-`O` cooperative flash attention for
+  small-batch causal `f16` launches (`window == 0`, `rows in 2..=16`,
+  `pos + rows >= 4096`, `FlashKernel::Coop` read-fit gate). Packs all
+  `gqa = n_head / n_kv` query heads sharing a KV head into an 8-row tile so each
+  KV row is loaded once per tile, gives each simdgroup an independent 32-key KV
+  slice with `O` in registers (zero `threadgroup_barrier` inside the KV loop),
+  and splits active KV blocks across `n_splits` threadgroups (up to
+  `ATTN_GQA_MAX_SPLITS = 32`, targeting 144 threadgroups at `hd <= 128` and 72
+  at `hd == 256`, tuned on M3 Pro; `CSPLIT = 1` for `hd 64`, `CSPLIT = 2` for
+  `hd 128/256`). When `n_splits == 1`, writes `dst` directly without launching
+  `attnflash2_gqa_reduce_f32`; without the reduce pipeline, runs unsplit. When
+  the GQA pipeline does not fit, routing falls back to the standard cooperative
+  / vector / split chain below. Sliding-window layers (`window > 0`) stay on the
+  existing chain to avoid scalar edge-block cost. For `rows == 4`, `nh >= 16`,
+  `hd == 128`, and `kv_len >= 64`, `attnflash2_c128_f16kv_hd128` handles
+  launches below 4,096 keys, sliding windows, or when the GQA pipeline is
+  unavailable (other head/row counts fall through to `attnflash2_f16kv`). On
+  Apple M3 Pro (isolated warm archives, `A-B-B-A`, `r=3`), small-batch prefill
+  gains range up to `1.885×` on `Llama-3.2-1B-Q8_0` (`pp4@d32768`:
+  `115.97 -> 218.64 t/s`), `1.784×` on `Qwen3-1.7B-Q4_K_M` (`pp4@d32768`:
+  `57.07 -> 101.82 t/s`), `1.387×` on `gemma-3-1b-it-Q4_K_M` (`pp16@d16384`:
+  `834.83 -> 1158.30 t/s`), and `2.047×` on `Qwen3.5-0.8B-Q4_K_M` (`pp8@d32768`:
+  `287.13 -> 587.89 t/s`); `pp512@d16384/d32768` stays flat (`0.997×–1.003×`).
 - **`attnflash2_f16kv` (hd 64/128/256)** — the llama.cpp `kernel_flash_attn_ext`
   structure for wide launches: NSG=4 simdgroups cooperate on ONE (8-query tile,
   head) threadgroup over C=64 KV positions per iteration, each phase split along
@@ -613,7 +637,7 @@ What a run on a real Mac adds to CI, whose runner has a paravirtual GPU and does
 not give its Metal tests their model files (the Qwen3-0.6B it fetches is read
 only by CPU steps):
 
-- **SHORT kernels.** An Apple M3 Pro reports 137 cap-checked kernels, none
+- **SHORT kernels.** An Apple M3 Pro reports 235 cap-checked kernels, none
   SHORT, so the tests launch all 20 that are SHORT on the runner. The parity
   tests in `attention.rs`, `attention_kv.rs` and `decode_tape.rs` launch 19;
   `attnvec_q8kv_hd64` runs only in the real-model tests. `decode_tape.rs` and
