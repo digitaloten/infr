@@ -1,4 +1,4 @@
-# Discrete Xe1 cards other than the A750 are untimed for the four discrete rows
+# Discrete Xe1 cards other than the A750 are untimed for the five discrete rows
 
 2026-12-27.
 
@@ -48,3 +48,11 @@ above:
   against default tuning.
 
 Untimed for that row on the A750 itself: files other than `Q4_K_M`.
+
+The prefill row `intel-xe1-discrete-attn-flash-cm8` (`attn_flash.cm8`) matches
+the same cards and has the same gap. On another card, besides the gates above:
+
+- The kernel must stay within its bound and run only where it is asked for:
+  `INFR_DEV=Vulkan0 cargo test -p infr-vulkan --lib --release --locked -- --ignored --nocapture --test-threads 1 attn_flash_cm8`.
+- Speed: the prefill cells above with `INFR_TUNE=attn_flash.cm8=false` against
+  default tuning.

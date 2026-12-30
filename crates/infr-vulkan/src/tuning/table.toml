@@ -924,3 +924,18 @@ driver = "Mesa 26.2.4 ANV (INTEL_OPEN_SOURCE_MESA)"
 date = "2026-12-29"
 command = "infr bench on main (3b96386, #208 comment 8203183503) on Arc A770 under Mesa 26.2.4 ANV, default mmq_lo=true, -r 3, ubatch 1024, kv f16: mmq_wide_min_m=65 (wide_128x64_lo) vs mmq_wide_min_m=1025 (native_gemm_mmq_*_lo) across pp96..pp512"
 evidence = "Arc A770 Mesa 26.2.4 ANV (#208, 3b96386): with mmq_lo=true, native_gemm_mmq_*_lo beats wide_128x64_lo from pp96 through pp320 (+10% to +36% on gemma-4-E4B-it and Qwen3-1.7B, +18% to +26% on gemma-3-1b-it at pp160-pp320; holds at @d4096 with +13.0% to +25.6%), while keeping the pp512 win on gemma-4-E4B-it (1099.8 vs 985.1) and Qwen3-1.7B (2941.1 vs 2743.6) (docs/kernel-tuning/gemm.md)"
+
+# Prefill attention on DG2's own 8x8x16 matrix tile, which attn_nc_fa cannot use.
+[[row]]
+id = "intel-xe1-discrete-attn-flash-cm8"
+match = { vendor = "intel", arch = "IntelXe1", driver = "INTEL_OPEN_SOURCE_MESA", integrated = false }
+verified = "contributor"
+params = { "attn_flash.cm8" = true }
+
+[row.source]
+by = "contributor"
+device = "Intel(R) Arc(tm) A750 Graphics (DG2, PCI 0x56a1, Xe1 discrete, no 16x16x16 cooperative matrix)"
+driver = "Mesa 26.3.3 ANV (INTEL_OPEN_SOURCE_MESA)"
+date = "2026-12-27"
+command = "2026-12-26/27, release build of b1531e206cbb7ea75250f3ed7b617161df99e0ea, a commit on the contributor's fork, not in this repo (branch measured/flash-cm8 there): INFR_DEV=Vulkan0 INFR_TUNE=gemm.dp4a_kq=false,gemm.mmq_wide=128x64,gemm.mmq_lo=true[,attn_flash.cm8=true] infr bench <model>-Q4_K_M.gguf --dev Vulkan0 -p P -n 0 -d D -r R --json, beside llama-bench -m <model>-Q4_K_M.gguf -dev Vulkan0 -ngl 999 -fa auto -p P -n 0 -d D -r R -o json; two rounds, the first repetition of every run dropped for both tools; unsloth files, f16 KV; under gatr perf"
+evidence = "off -> on, t/s (llama.cpp), Q4_K_M, before this change moved to its present base: Qwen3-0.6B pp512@d0 5588.4 -> 5666.4 (7383.1), Qwen3-0.6B pp2048@d0 5427.0 -> 6013.0 (6000.4), Qwen3-0.6B pp512@d16384 813.6 -> 1023.2 (927.6), Qwen3-0.6B pp512@d32768 376.6 -> 555.9 (491.2), Qwen3-1.7B pp512@d0 2479.8 -> 2524.1 (3621.4), Qwen3-1.7B pp2048@d0 2432.4 -> 2573.0 (3278.3), Qwen3-1.7B pp512@d16384 676.5 -> 840.6 (805.6), gemma-3-1b-it pp512@d0 4113.8 -> 4208.5 (4730.9), gemma-3-1b-it pp2048@d0 5097.1 -> 5306.3 (4571.3), gemma-3-1b-it pp512@d16384 2251.6 -> 3056.7 (2795.4). llama.cpp's two rounds at pp512@d0 are 10% apart on Qwen3-0.6B and 3.5% on gemma-3-1b-it. At depth llama-bench restores its cache before every repetition and infr did not pause here (#199), so don't read a lead at depth from these cells. Among the discrete Xe1 cards only the Arc A750 was measured; a figure from an A770, A580 or A380 is welcome."

@@ -14,7 +14,8 @@ use super::*;
 ///    proven kernel set.
 /// 2. [`COOPMAT_TILE_8`] (8x8x16, Intel Arc/ANV XMX) — only when `allow_8x8x16` (a tuning
 ///    parameter whose `_cm8` builds take this shape, [`select_f16_coopmat_shape`]; Alchemist
-///    coopmat is a llama.cpp-documented regression, so each stays default-OFF).
+///    coopmat is a llama.cpp-documented regression, so each is off unless a tuning row measured on
+///    such a card turns it on).
 /// 3. `None` — no shape any kernel here is built for; the non-coopmat tiers take over.
 ///
 /// Pure function of the enumerated list + the opt-in flag (no env reads) so the selection is
@@ -199,8 +200,9 @@ pub enum CoopmatTrust {
     Enumerated,
     /// The 16x16x16 tier is refused; only [`COOPMAT_TILE_8`] may be selected, and that shape
     /// already requires a tuning parameter, `gemm.cm8` (whose own documentation carries this
-    /// hardware's regression warning) or `attn_flash.cm8`, both default-off. Intel pre-Xe2 discrete
-    /// (Arc A770 and friends).
+    /// hardware's regression warning) or `attn_flash.cm8`. Both default to off; a tuning
+    /// row turns `attn_flash.cm8` on for discrete Xe1 under Mesa ANV. Intel pre-Xe2 discrete (Arc
+    /// A770 and friends).
     Tile8Only(&'static str),
     /// Refuse cooperative matrix outright: this driver reports the unit on hardware that does not
     /// have it.
@@ -222,10 +224,11 @@ pub enum CoopmatTrust {
 ///   "AMD's proprietary and AMDVLK drivers report cooperative matrix on every GPU".
 /// * **Intel pre-Xe2 regresses on cooperative matrix** (upstream allows Xe2, plus an INTEGRATED Xe1
 ///   on the Windows proprietary driver). infr refuses only the 16x16x16 tier there rather than all
-///   coopmat: the 8x8x16 tile Alchemist actually enumerates is already behind a default-off opt-in
-///   that says so, and keeping it reachable is what leaves the `_cm8` A/B path alive on the
-///   hardware it was written for. The hole this closes is an Arc part that enumerates 16x16x16 and
-///   would otherwise sail into the full kernel set.
+///   coopmat: the 8x8x16 tile Alchemist actually enumerates is used only by kernels with a tuning
+///   parameter of their own (`gemm.cm8`, `attn_flash.cm8`), so each is turned on by measurement,
+///   and keeping it reachable leaves the `_cm8` A/B path alive on the hardware it was written for.
+///   The hole this closes is an Arc part that enumerates 16x16x16 and would otherwise sail into the
+///   full kernel set.
 ///
 /// Anything else — NVIDIA, RADV, MoltenVK, a vendor with no rule — is believed. That default is the
 /// point: a deny-list must not become the thing new hardware has to be added to.

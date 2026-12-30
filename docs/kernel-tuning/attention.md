@@ -110,7 +110,8 @@ parity test).
 
 ### `attn_flash.cm8`
 
-- **Type / default:** `bool`, default `false` on every device.
+- **Type / default:** `bool`, default `false`; `true` on a discrete Intel Xe1
+  under Mesa ANV (row `intel-xe1-discrete-attn-flash-cm8`).
 
 Runs the prefill attention of head dims 128 and 256 on 8x8x16 f16 cooperative
 matrices (`attn_flash_cm8`), written for the XMX of Intel's DG2 cards, which has

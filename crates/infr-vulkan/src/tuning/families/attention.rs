@@ -276,7 +276,8 @@ pub(super) const PARAMS: &[Param] = &[
               8, a verified accumulator layout and the attn_nc_fa tier (attn_nc_fa.enabled=false \
               leaves it unreached); off or refused, attn_nc_fa runs. attn_nc_fa.gqa_heads sets its \
               heads a workgroup",
-        rule: "false on every device (rows can turn it on where it is measured faster)",
+        rule: "false (its speed was measured on one card only; a row turns it on for discrete Xe1 \
+               under Mesa ANV, that card's class)",
         default: |_, _| Value::Bool(false),
         get: |t, _| Value::Bool(t.flash_cm8),
         set: |t, _, v| t.flash_cm8 = v.flag(),
