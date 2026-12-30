@@ -21,8 +21,23 @@ pub(super) fn softmax_tier(cap: usize) -> SoftmaxTier {
     }
 }
 
+/// Row ceiling that keeps `Op::RmsNorm` on the 8-simdgroup-per-row
+/// `rmsnorm_vec4_f32` / `rmsnorm_wide_f32` kernels for wide rows.
+pub(super) const RMSNORM_WIDE_MAX_ROWS: usize = 32;
+
+/// Minimum row width required to extend the wide/vec4 `Op::RmsNorm` kernels
+/// beyond decode batches. Narrower norms (including per-layer, indexer, and
+/// engram shapes that flatten layers or heads into `rows`) stay on the
+/// single-simdgroup kernel above 4 rows because wider groups stop paying off
+/// when each simdgroup has little work.
+pub(super) const RMSNORM_WIDE_MIN_DIM: usize = 1152;
+
 pub(super) fn prefer_rmsnorm_vec4(rows: usize, dim: usize) -> bool {
-    rows <= 4 && dim >= 2048 && dim.is_multiple_of(4)
+    rows <= RMSNORM_WIDE_MAX_ROWS && dim >= 2048 && dim.is_multiple_of(4)
+}
+
+pub(super) fn prefer_rmsnorm_wide(rows: usize, dim: usize) -> bool {
+    rows <= 4 || (rows <= RMSNORM_WIDE_MAX_ROWS && dim >= RMSNORM_WIDE_MIN_DIM)
 }
 
 /// The bound f16 KV cache a fused rope kernel writes directly instead of its scratch `dst`,
@@ -144,9 +159,9 @@ impl MetalBackend {
         let bx = self.ensure_device(r, x)?;
         let bw = self.weight_buf(weight, CacheUse::NonLinear, g, bindings)?;
         let bd = self.dev_dst(r, dst, rows * dim)?;
-        // Decode (few rows): the WIDE kernel — 8 simdgroups per row; the 32-lane form
-        // is latency-bound on dim/32 serial loads (~20 us/launch at dim 1152). Prefill
-        // keeps one simdgroup per row (the rows themselves fill the GPU).
+        // Up to `RMSNORM_WIDE_MAX_ROWS`: the WIDE/vec4 kernels — 8 simdgroups per row;
+        // the 32-lane form is latency-bound on dim/32 serial loads and underfills the GPU
+        // at small batch sizes. Larger prefills keep one simdgroup per row.
         // Fetch each wide candidate PSO once and reuse it for the dispatch (the cap read
         // and the launch shared two lookups before). `.ok().filter(cap)` reproduces the
         // old `get(..).map(cap>=256).unwrap_or(false)` — a get error or a sub-cap pipeline
@@ -155,7 +170,7 @@ impl MetalBackend {
             .then(|| self.pipelines.get("rmsnorm_vec4_f32").ok())
             .flatten()
             .filter(|pl| pl.max_total_threads_per_threadgroup() >= 256);
-        let wide_pso = (rows <= 4)
+        let wide_pso = prefer_rmsnorm_wide(rows, dim)
             .then(|| self.pipelines.get("rmsnorm_wide_f32").ok())
             .flatten()
             .filter(|pl| pl.max_total_threads_per_threadgroup() >= 256);
