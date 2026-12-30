@@ -764,6 +764,56 @@ fn attention_prefill_flash_masked_nonfinite_v() {
             dead: vec![128, 383],
             seed: 614,
         },
+        // GQA-packed split-KV causal flash (hd 64/128 split, hd 256 unsplit): past-causal keys in
+        // the tail of the final 32-key block must never contaminate live rows or move outputs.
+        MaskedVCase {
+            what: "attnflash2_gqa_f16kv_hd64 causal split",
+            kernel: "attnflash2_gqa_f16kv_hd64",
+            not_kernel: "attnflash2_f16kv_hd64",
+            rows: 4,
+            kv_len: 4100,
+            nh: 32,
+            nkv: 8,
+            hd: 64,
+            pos: 4096,
+            mask: AttnMask::Causal,
+            dt: DType::F16,
+            cache_rows: 4112,
+            dead: (4100..4104).collect(),
+            seed: 615,
+        },
+        MaskedVCase {
+            what: "attnflash2_gqa_f16kv_hd128 causal split",
+            kernel: "attnflash2_gqa_f16kv_hd128",
+            not_kernel: "attnflash2_c128_f16kv_hd128",
+            rows: 4,
+            kv_len: 4100,
+            nh: 16,
+            nkv: 8,
+            hd: 128,
+            pos: 4096,
+            mask: AttnMask::Causal,
+            dt: DType::F16,
+            cache_rows: 4112,
+            dead: (4100..4104).collect(),
+            seed: 616,
+        },
+        MaskedVCase {
+            what: "attnflash2_gqa_f16kv_hd256 causal unsplit",
+            kernel: "attnflash2_gqa_f16kv_hd256",
+            not_kernel: "attnflash2_reduce_f32",
+            rows: 16,
+            kv_len: 4097,
+            nh: 64,
+            nkv: 16,
+            hd: 256,
+            pos: 4081,
+            mask: AttnMask::Causal,
+            dt: DType::F16,
+            cache_rows: 4112,
+            dead: (4097..4104).collect(),
+            seed: 617,
+        },
     ];
     for c in &cases {
         assert!(!c.dead.is_empty(), "{}: nothing planted", c.what);
@@ -795,11 +845,19 @@ fn attention_prefill_flash_masked_nonfinite_v() {
             }
             // The reference never reads the dead keys, so it is the same output the kernel owes.
             let want = c.run_on(&CpuBackend::new(), plant);
+            // GQA uses a tighter tolerance chosen to catch a single wrong key; the older
+            // cooperative builds keep the existing bound because their worst error was not
+            // re-measured here.
+            let tol = if c.kernel.starts_with("attnflash2_gqa_") {
+                5e-5
+            } else {
+                5e-3
+            };
             for (i, (w, m)) in want.iter().zip(&got).enumerate() {
                 let err = (w - m).abs() / w.abs().max(1.0);
                 assert!(
-                    err <= 5e-3,
-                    "{}: planted {plant}, elem {i}: cpu={w} metal={m} rel_err={err} > 5e-3",
+                    err <= tol,
+                    "{}: planted {plant}, elem {i}: cpu={w} metal={m} rel_err={err} > {tol}",
                     c.what
                 );
             }
@@ -1923,4 +1981,568 @@ fn attention_hd_above_512_is_refused() {
             "{what}: expected Error::Unsupported, got {err:?}"
         );
     }
+}
+
+/// GQA-packed split-KV cooperative flash attention (`attnflash2_gqa_f16kv_hd*` +
+/// `attnflash2_reduce_f32`): checks MHA/GQA ratios (1, 2, 3, 4, 6, 7, 16), all three instantiated
+/// head sizes (64, 128, 256), odd/even row counts, aligned and unaligned KV lengths, and both
+/// unsplit (asserting reduction does not run) and split-KV dispatches.
+#[test]
+#[ignore = "requires a Metal GPU"]
+fn attention_gqa_split_matches_reference() {
+    let be = MetalBackend::new().expect("metal backend");
+    let cpu = CpuBackend::new();
+    let cases = [
+        // (label, rows, kv_len, nh, nkv, hd, expect_kern, expect_reduce, seed)
+        (
+            "llama pp2 odd",
+            2usize,
+            4099usize,
+            32usize,
+            8usize,
+            64usize,
+            "attnflash2_gqa_f16kv_hd64",
+            true,
+            801u64,
+        ),
+        (
+            "hd64 unsplit",
+            16,
+            4096,
+            72,
+            12,
+            64,
+            "attnflash2_gqa_f16kv_hd64",
+            false,
+            802,
+        ),
+        (
+            "hd128 unsplit",
+            16,
+            4096,
+            72,
+            12,
+            128,
+            "attnflash2_gqa_f16kv_hd128",
+            false,
+            803,
+        ),
+        (
+            "hd256 unsplit",
+            16,
+            4096,
+            64,
+            16,
+            256,
+            "attnflash2_gqa_f16kv_hd256",
+            false,
+            804,
+        ),
+        (
+            "llama pp3 split",
+            3,
+            4101,
+            32,
+            8,
+            64,
+            "attnflash2_gqa_f16kv_hd64",
+            true,
+            805,
+        ),
+        (
+            "llama pp4 split",
+            4,
+            5120,
+            32,
+            8,
+            64,
+            "attnflash2_gqa_f16kv_hd64",
+            true,
+            807,
+        ),
+        (
+            "llama pp8 split",
+            8,
+            4101,
+            32,
+            8,
+            64,
+            "attnflash2_gqa_f16kv_hd64",
+            true,
+            810,
+        ),
+        (
+            "llama pp16 split",
+            16,
+            4096,
+            32,
+            8,
+            64,
+            "attnflash2_gqa_f16kv_hd64",
+            true,
+            813,
+        ),
+        (
+            "qwen pp2 split",
+            2,
+            4101,
+            16,
+            8,
+            128,
+            "attnflash2_gqa_f16kv_hd128",
+            true,
+            816,
+        ),
+        (
+            "qwen pp4 split",
+            4,
+            5120,
+            16,
+            8,
+            128,
+            "attnflash2_gqa_f16kv_hd128",
+            true,
+            819,
+        ),
+        (
+            "qwen pp8 split",
+            8,
+            4099,
+            16,
+            8,
+            128,
+            "attnflash2_gqa_f16kv_hd128",
+            true,
+            822,
+        ),
+        (
+            "qwen pp16 split",
+            16,
+            4096,
+            16,
+            8,
+            128,
+            "attnflash2_gqa_f16kv_hd128",
+            true,
+            825,
+        ),
+        (
+            "gemma pp2 split",
+            2,
+            4099,
+            4,
+            1,
+            256,
+            "attnflash2_gqa_f16kv_hd256",
+            true,
+            828,
+        ),
+        (
+            "gemma pp4 split",
+            4,
+            5122,
+            4,
+            1,
+            256,
+            "attnflash2_gqa_f16kv_hd256",
+            true,
+            831,
+        ),
+        (
+            "gemma pp8 split",
+            8,
+            4097,
+            4,
+            1,
+            256,
+            "attnflash2_gqa_f16kv_hd256",
+            true,
+            834,
+        ),
+        (
+            "gemma pp16 split",
+            16,
+            4096,
+            4,
+            1,
+            256,
+            "attnflash2_gqa_f16kv_hd256",
+            true,
+            837,
+        ),
+        (
+            "gqa3 tile straddle",
+            4,
+            4099,
+            9,
+            3,
+            64,
+            "attnflash2_gqa_f16kv_hd64",
+            true,
+            840,
+        ),
+        (
+            "gqa7 tile straddle",
+            4,
+            4101,
+            14,
+            2,
+            64,
+            "attnflash2_gqa_f16kv_hd64",
+            true,
+            841,
+        ),
+        (
+            "gqa16 multi tile row",
+            4,
+            4097,
+            32,
+            2,
+            64,
+            "attnflash2_gqa_f16kv_hd64",
+            true,
+            842,
+        ),
+        (
+            "mha gqa1 hd128",
+            4,
+            4096,
+            8,
+            8,
+            128,
+            "attnflash2_gqa_f16kv_hd128",
+            true,
+            843,
+        ),
+    ];
+    for (what, rows, kv_len, nh, nkv, hd, expect_kern, expect_reduce, seed) in cases {
+        let pos = kv_len - rows;
+        let cap_rows = kv_len.next_multiple_of(16);
+        let mut g = Graph::new();
+        let q = g.input(TensorDesc::new(vec![rows, nh, hd], DType::F32));
+        let kc = g.input(TensorDesc::new(vec![cap_rows, nkv, hd], DType::F16));
+        let vc = g.input(TensorDesc::new(vec![cap_rows, nkv, hd], DType::F16));
+        let dst = g.output(TensorDesc::new(vec![rows, nh, hd], DType::F32));
+        g.push(Op::Attention {
+            q,
+            k_cache: kc,
+            v_cache: vc,
+            dst,
+            rows: rows as u32,
+            kv_len: kv_len as u32,
+            n_head: nh as u32,
+            n_kv: nkv as u32,
+            head_dim: hd as u32,
+            scale: 1.0 / (hd as f32).sqrt(),
+            mask: AttnMask::Causal,
+            pos: pos as u32,
+            sinks: None,
+            key_bias: None,
+            comp: None,
+        });
+        let bound = vec![
+            (q, f32_bytes(&rand_f32(rows * nh * hd, seed))),
+            (kc, f16_bytes(&rand_f32(cap_rows * nkv * hd, seed + 1))),
+            (vc, f16_bytes(&rand_f32(cap_rows * nkv * hd, seed + 2))),
+        ];
+        let out_n = rows * nh * hd;
+        let want = run(&cpu, &g, &bound, dst, out_n);
+        be.observe_dispatches(true);
+        let got = run(&be, &g, &bound, dst, out_n);
+        be.assert_kernel_dispatched(expect_kern);
+        let dispatched = be.dispatched_kernel_names();
+        if expect_reduce {
+            be.assert_kernel_dispatched("attnflash2_reduce_f32");
+        } else {
+            assert!(
+                !dispatched.contains(&"attnflash2_reduce_f32"),
+                "{what}: unsplit launch unexpectedly dispatched attnflash2_reduce_f32"
+            );
+        }
+        be.observe_dispatches(false);
+        // Tight enough to catch a single wrong key while leaving margin for f32 accumulation.
+        assert_close(&want, &got, 5e-5, what);
+    }
+}
+
+/// Live NaNs in `Q` or in a live `K` row must propagate to the affected output rows (never dropped
+/// as empty simdgroups or splits) on both split-KV and unsplit `attnflash2_gqa_f16kv_hd*` paths.
+#[test]
+#[ignore = "requires a Metal GPU"]
+fn attention_gqa_split_propagates_live_nans() {
+    let be = MetalBackend::new().expect("metal backend");
+    for (what, rows, kv_len, nh, nkv, hd, expect_kern, expect_reduce, seed) in [
+        (
+            "split hd64",
+            4usize,
+            4100usize,
+            32usize,
+            8usize,
+            64usize,
+            "attnflash2_gqa_f16kv_hd64",
+            true,
+            861u64,
+        ),
+        (
+            "unsplit hd256",
+            16,
+            4096,
+            64,
+            16,
+            256,
+            "attnflash2_gqa_f16kv_hd256",
+            false,
+            864,
+        ),
+    ] {
+        let pos = kv_len - rows;
+        let cap_rows = kv_len.next_multiple_of(16);
+        let gqa = nh / nkv;
+        let mut g = Graph::new();
+        let q = g.input(TensorDesc::new(vec![rows, nh, hd], DType::F32));
+        let kc = g.input(TensorDesc::new(vec![cap_rows, nkv, hd], DType::F16));
+        let vc = g.input(TensorDesc::new(vec![cap_rows, nkv, hd], DType::F16));
+        let dst = g.output(TensorDesc::new(vec![rows, nh, hd], DType::F32));
+        g.push(Op::Attention {
+            q,
+            k_cache: kc,
+            v_cache: vc,
+            dst,
+            rows: rows as u32,
+            kv_len: kv_len as u32,
+            n_head: nh as u32,
+            n_kv: nkv as u32,
+            head_dim: hd as u32,
+            scale: 1.0 / (hd as f32).sqrt(),
+            mask: AttnMask::Causal,
+            pos: pos as u32,
+            sinks: None,
+            key_bias: None,
+            comp: None,
+        });
+        let q_clean = rand_f32(rows * nh * hd, seed);
+        let k_clean = rand_f32(cap_rows * nkv * hd, seed + 1);
+        let v_clean = rand_f32(cap_rows * nkv * hd, seed + 2);
+
+        // 1. NaN in Q[row=1, h=0, d=3]: only (row=1, h=0) must be NaN.
+        let mut q_nan = q_clean.clone();
+        q_nan[nh * hd + 3] = f32::NAN;
+        be.observe_dispatches(true);
+        let got_q = run(
+            &be,
+            &g,
+            &[
+                (q, f32_bytes(&q_nan)),
+                (kc, f16_bytes(&k_clean)),
+                (vc, f16_bytes(&v_clean)),
+            ],
+            dst,
+            rows * nh * hd,
+        );
+        be.assert_kernel_dispatched(expect_kern);
+        if expect_reduce {
+            be.assert_kernel_dispatched("attnflash2_reduce_f32");
+        } else {
+            assert!(
+                !be.dispatched_kernel_names()
+                    .contains(&"attnflash2_reduce_f32")
+            );
+        }
+        be.observe_dispatches(false);
+        for ti in 0..rows {
+            for h in 0..nh {
+                let slice = &got_q[(ti * nh + h) * hd..(ti * nh + h + 1) * hd];
+                if ti == 1 && h == 0 {
+                    assert!(
+                        slice.iter().all(|v| v.is_nan()),
+                        "{what}: Q NaN dropped in (row=1, h=0)"
+                    );
+                } else {
+                    assert!(
+                        slice.iter().all(|v| v.is_finite()),
+                        "{what}: Q NaN leaked into (row={ti}, h={h})"
+                    );
+                }
+            }
+        }
+
+        // 2. NaN in live K[j=10, kvh=0, d=5]: all rows/heads sharing kvh=0 must be NaN; others finite.
+        let mut k_nan = k_clean.clone();
+        k_nan[(10 * nkv) * hd + 5] = f32::NAN;
+        be.observe_dispatches(true);
+        let got_k = run(
+            &be,
+            &g,
+            &[
+                (q, f32_bytes(&q_clean)),
+                (kc, f16_bytes(&k_nan)),
+                (vc, f16_bytes(&v_clean)),
+            ],
+            dst,
+            rows * nh * hd,
+        );
+        be.assert_kernel_dispatched(expect_kern);
+        if expect_reduce {
+            be.assert_kernel_dispatched("attnflash2_reduce_f32");
+        } else {
+            assert!(
+                !be.dispatched_kernel_names()
+                    .contains(&"attnflash2_reduce_f32")
+            );
+        }
+        be.observe_dispatches(false);
+        for ti in 0..rows {
+            for h in 0..nh {
+                let slice = &got_k[(ti * nh + h) * hd..(ti * nh + h + 1) * hd];
+                if h / gqa == 0 {
+                    assert!(
+                        slice.iter().all(|v| v.is_nan()),
+                        "{what}: live K NaN dropped in (row={ti}, h={h})"
+                    );
+                } else {
+                    assert!(
+                        slice.iter().all(|v| v.is_finite()),
+                        "{what}: live K NaN leaked into (row={ti}, h={h})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// On a causal diagonal inside a single GQA tile, a non-finite `V` at a key live only for the
+/// newest row must turn only that row non-finite; earlier rows that mask the key must stay finite
+/// and match the CPU reference.
+#[test]
+#[ignore = "requires a Metal GPU"]
+fn attention_gqa_split_causal_diagonal_isolates_nonfinite_v() {
+    let be = MetalBackend::new().expect("metal backend");
+    let cpu = CpuBackend::new();
+    let (rows, kv_len, nh, nkv, hd, pos) = (4usize, 4098usize, 8usize, 4usize, 128usize, 4094usize);
+    let cap_rows = kv_len.next_multiple_of(16);
+    let gqa = nh / nkv;
+    let mut g = Graph::new();
+    let q = g.input(TensorDesc::new(vec![rows, nh, hd], DType::F32));
+    let kc = g.input(TensorDesc::new(vec![cap_rows, nkv, hd], DType::F16));
+    let vc = g.input(TensorDesc::new(vec![cap_rows, nkv, hd], DType::F16));
+    let dst = g.output(TensorDesc::new(vec![rows, nh, hd], DType::F32));
+    g.push(Op::Attention {
+        q,
+        k_cache: kc,
+        v_cache: vc,
+        dst,
+        rows: rows as u32,
+        kv_len: kv_len as u32,
+        n_head: nh as u32,
+        n_kv: nkv as u32,
+        head_dim: hd as u32,
+        scale: 1.0 / (hd as f32).sqrt(),
+        mask: AttnMask::Causal,
+        pos: pos as u32,
+        sinks: None,
+        key_bias: None,
+        comp: None,
+    });
+    let q_b = f32_bytes(&rand_f32(rows * nh * hd, 871));
+    let k_b = f16_bytes(&rand_f32(cap_rows * nkv * hd, 872));
+    let v_base = rand_f32(cap_rows * nkv * hd, 873);
+    for plant in [f32::INFINITY, f32::NAN] {
+        let mut v_poison = v_base.clone();
+        // Poison key 4097 for kvh=0: live only for row 3 (absr=4097), masked for rows 0..3.
+        for d in 0..hd {
+            v_poison[(4097 * nkv) * hd + d] = plant;
+        }
+        let want = run(
+            &cpu,
+            &g,
+            &[
+                (q, q_b.clone()),
+                (kc, k_b.clone()),
+                (vc, f16_bytes(&v_base)),
+            ],
+            dst,
+            rows * nh * hd,
+        );
+        be.observe_dispatches(true);
+        let got = run(
+            &be,
+            &g,
+            &[
+                (q, q_b.clone()),
+                (kc, k_b.clone()),
+                (vc, f16_bytes(&v_poison)),
+            ],
+            dst,
+            rows * nh * hd,
+        );
+        be.assert_kernel_dispatched("attnflash2_gqa_f16kv_hd128");
+        be.observe_dispatches(false);
+        for ti in 0..rows {
+            for h in 0..nh {
+                let off = (ti * nh + h) * hd;
+                let slice = &got[off..off + hd];
+                if ti == 3 && h / gqa == 0 {
+                    assert!(
+                        slice.iter().all(|v| !v.is_finite()),
+                        "planted {plant}: expected non-finite output for live (row=3, h={h})"
+                    );
+                } else {
+                    assert!(
+                        slice.iter().all(|v| v.is_finite()),
+                        "planted {plant}: non-finite V leaked into masked (row={ti}, h={h})"
+                    );
+                    // Tight enough to catch a single wrong key while leaving margin for f32 math.
+                    assert_close(&want[off..off + hd], slice, 5e-5, "causal diag isolated");
+                }
+            }
+        }
+    }
+}
+
+/// Exact-sized buffer that fails the 8-row `FlashKernel::Coop` read-fit gate must decline
+/// `attnflash2_gqa_f16kv_hd*` (checked by kernel prefix so the test also passes on CI runners
+/// where `attnvec_f16kv_hd64` is SHORT and falls back to `attnsplit_f16kv`).
+#[test]
+#[ignore = "requires a Metal GPU"]
+fn attention_gqa_split_refuses_short_cache_cap() {
+    let be = MetalBackend::new().expect("metal backend");
+    let cpu = CpuBackend::new();
+    let (rows, kv_len, nh, nkv, hd, pos) = (3usize, 4097usize, 32usize, 8usize, 64usize, 4094usize);
+    let mut g = Graph::new();
+    let q = g.input(TensorDesc::new(vec![rows, nh, hd], DType::F32));
+    let kc = g.input(TensorDesc::new(vec![kv_len, nkv, hd], DType::F16));
+    let vc = g.input(TensorDesc::new(vec![kv_len, nkv, hd], DType::F16));
+    let dst = g.output(TensorDesc::new(vec![rows, nh, hd], DType::F32));
+    g.push(Op::Attention {
+        q,
+        k_cache: kc,
+        v_cache: vc,
+        dst,
+        rows: rows as u32,
+        kv_len: kv_len as u32,
+        n_head: nh as u32,
+        n_kv: nkv as u32,
+        head_dim: hd as u32,
+        scale: 1.0 / (hd as f32).sqrt(),
+        mask: AttnMask::Causal,
+        pos: pos as u32,
+        sinks: None,
+        key_bias: None,
+        comp: None,
+    });
+    let bound = vec![
+        (q, f32_bytes(&rand_f32(rows * nh * hd, 881))),
+        (kc, f16_bytes(&rand_f32(kv_len * nkv * hd, 882))),
+        (vc, f16_bytes(&rand_f32(kv_len * nkv * hd, 883))),
+    ];
+    let want = run(&cpu, &g, &bound, dst, rows * nh * hd);
+    be.observe_dispatches(true);
+    let got = run(&be, &g, &bound, dst, rows * nh * hd);
+    let dispatched = be.dispatched_kernel_names();
+    be.observe_dispatches(false);
+    assert!(
+        !dispatched.iter().any(|k| k.starts_with("attnflash2_gqa_")),
+        "short cache cap unexpectedly dispatched GQA flash: {dispatched:?}"
+    );
+    assert_close(&want, &got, 1e-4, "gqa short cap fallback");
 }
