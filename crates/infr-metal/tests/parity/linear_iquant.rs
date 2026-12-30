@@ -112,19 +112,25 @@ fn linear_iq2xxs_matches_dequant_reference() {
 #[test]
 #[ignore = "requires a Metal GPU"]
 fn linear_iq2xxs_gemm_matches_dequant_reference() {
-    // f16 routes: cmm (m=4, out_f%64==0) and hmm (m=18). half_ops mirrors the kernel's f16 tile
-    // rounding into the reference, so this checks the decode + tiling, not f16 precision.
-    for (m, in_f, out_f) in [(4usize, 512usize, 128usize), (18, 512, 128)] {
-        check_quant_linear_parity_impl(
-            DType::Iq2Xxs,
-            synth_iq2xxs(out_f * in_f, 211),
-            m,
-            in_f,
-            out_f,
-            2.5e-3,
-            true,
-        );
-    }
+    // m=4 routes to pure-f32 SMM (exact f32 ref); m=18 routes to f16-operand hmm (half_ops=true).
+    check_quant_linear_parity_impl(
+        DType::Iq2Xxs,
+        synth_iq2xxs(128 * 512, 211),
+        4,
+        512,
+        128,
+        5e-3,
+        false,
+    );
+    check_quant_linear_parity_impl(
+        DType::Iq2Xxs,
+        synth_iq2xxs(128 * 512, 211),
+        18,
+        512,
+        128,
+        2.5e-3,
+        true,
+    );
 }
 
 #[test]
@@ -160,17 +166,25 @@ fn linear_iq3xxs_matches_dequant_reference() {
 #[test]
 #[ignore = "requires a Metal GPU"]
 fn linear_iq3xxs_gemm_matches_dequant_reference() {
-    for (m, in_f, out_f) in [(4usize, 512usize, 128usize), (18, 512, 128)] {
-        check_quant_linear_parity_impl(
-            DType::Iq3Xxs,
-            synth_iq3xxs(out_f * in_f, 311),
-            m,
-            in_f,
-            out_f,
-            2.5e-3,
-            true,
-        );
-    }
+    // m=4 routes to pure-f32 SMM (exact f32 ref); m=18 routes to f16-operand hmm (half_ops=true).
+    check_quant_linear_parity_impl(
+        DType::Iq3Xxs,
+        synth_iq3xxs(128 * 512, 311),
+        4,
+        512,
+        128,
+        5e-3,
+        false,
+    );
+    check_quant_linear_parity_impl(
+        DType::Iq3Xxs,
+        synth_iq3xxs(128 * 512, 311),
+        18,
+        512,
+        128,
+        2.5e-3,
+        true,
+    );
 }
 
 #[test]
@@ -200,18 +214,25 @@ fn iq_parity_suite(dtype: DType, bpb: usize, d: f32, seed: u32) {
             5e-3,
         );
     }
-    // f16 routes: cmm (m=4), hmm (m=18), half_ops mirrors the kernel's f16 tile rounding.
-    for (m, in_f, out_f) in [(4usize, 512usize, 128usize), (18, 512, 128)] {
-        check_quant_linear_parity_impl(
-            dtype,
-            synth_iq_block(out_f * in_f, seed + 1, bpb, d),
-            m,
-            in_f,
-            out_f,
-            2.5e-3,
-            true,
-        );
-    }
+    // m=4 routes to pure-f32 SMM (exact f32 ref); m=18 routes to f16-operand hmm (half_ops=true).
+    check_quant_linear_parity_impl(
+        dtype,
+        synth_iq_block(128 * 512, seed + 1, bpb, d),
+        4,
+        512,
+        128,
+        5e-3,
+        false,
+    );
+    check_quant_linear_parity_impl(
+        dtype,
+        synth_iq_block(128 * 512, seed + 1, bpb, d),
+        18,
+        512,
+        128,
+        2.5e-3,
+        true,
+    );
     // w_off (fused-QKV slices) through the GEMV.
     check_linear_woff(
         dtype,
@@ -250,17 +271,16 @@ fn iq1_parity_suite(dtype: DType, seed: u32, synth: impl Fn(usize, u32) -> Vec<u
     for (m, in_f, out_f) in [(1usize, 256usize, 96usize), (2, 256, 96)] {
         check_quant_linear_parity_tol(dtype, synth(out_f * in_f, seed), m, in_f, out_f, 5e-3);
     }
-    for (m, in_f, out_f) in [(4usize, 512usize, 128usize), (18, 512, 128)] {
-        check_quant_linear_parity_impl(
-            dtype,
-            synth(out_f * in_f, seed + 1),
-            m,
-            in_f,
-            out_f,
-            2.5e-3,
-            true,
-        );
-    }
+    check_quant_linear_parity_impl(dtype, synth(128 * 512, seed + 1), 4, 512, 128, 5e-3, false);
+    check_quant_linear_parity_impl(
+        dtype,
+        synth(128 * 512, seed + 1),
+        18,
+        512,
+        128,
+        2.5e-3,
+        true,
+    );
     check_linear_woff(
         dtype,
         synth(256 * 256, seed + 2),

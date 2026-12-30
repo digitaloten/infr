@@ -1,8 +1,8 @@
 use super::attention_mla::{MLA_MAX_KEY_LEN, MLA_MAX_KV_LORA_RANK};
 use super::kv_write::check_kv_write;
 use super::linear::{
-    MRV_BAND, counter_linear_label, float_mrv_kern, prefer_iq4nl_rt, prefer_q5k_rt, quant_mrv_kern,
-    qui_linear_kerns,
+    MRV_BAND, SMM_MAX_M, SMM_MIN_M, counter_linear_label, float_mrv_kern, prefer_iq4nl_rt,
+    prefer_q5k_rt, prefer_quant_smm, quant_mrv_kern, qui_linear_kerns,
 };
 use super::norm_rope::{SoftmaxTier, prefer_rmsnorm_vec4, softmax_tier};
 use super::recurrent::{
@@ -467,6 +467,8 @@ fn qui_linear_kerns_are_format_matched() {
         assert_eq!(k.rt, format!("{base}_rt").as_str());
         let expected_cmm_ks = format!("{base}_cmm_ks");
         assert_eq!(k.cmm_ks, expected_cmm_ks.as_str());
+        assert_eq!(k.smm_rt1, format!("{base}_smm_rt1").as_str());
+        assert_eq!(k.smm_rt2, format!("{base}_smm_rt2").as_str());
     }
     // Q2_K/Q3_K are now NATIVE (their `linear_q2k`/`linear_q3k` decode kernels exist), so the
     // registry resolves them like every other native K-quant.
@@ -521,6 +523,18 @@ fn q5k_row_tile_policy_is_limited_to_four_rows() {
     assert!(prefer_q5k_rt("linear_q5k", 4, true));
     assert!(!prefer_q5k_rt("linear_q5k", 4, false));
     assert!(!prefer_q5k_rt("linear_q4k", 4, true));
+}
+
+#[test]
+fn quant_smm_policy_targets_4_to_16_rows_with_64_aligned_k() {
+    for m in [0usize, 1, 2, 3, SMM_MAX_M + 1, 32] {
+        assert!(!prefer_quant_smm(m, 256, true), "m={m}");
+    }
+    for m in [SMM_MIN_M, 5, 8, 9, 12, SMM_MAX_M] {
+        assert!(prefer_quant_smm(m, 256, true), "m={m}");
+        assert!(!prefer_quant_smm(m, 256, false), "m={m} disabled");
+        assert!(!prefer_quant_smm(m, 224, true), "m={m} unaligned k");
+    }
 }
 
 #[test]

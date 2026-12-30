@@ -11,6 +11,16 @@ pub(super) fn prefer_q5k_rt(kern: &str, m: usize, enabled: bool) -> bool {
     enabled && kern == "linear_q5k" && m == 4
 }
 
+pub(super) const SMM_MIN_M: usize = 4;
+pub(super) const SMM_RT1_MAX_M: usize = 8;
+pub(super) const SMM_MAX_M: usize = 16;
+
+/// Whether a quantized `Linear` takes the register-tiled `simdgroup_float8x8` small-M kernels.
+/// Starts at 4 rows because 4-row-per-simdgroup `_mrv` (`Q8_0`) still beats it at `m = 3`.
+pub(super) fn prefer_quant_smm(m: usize, in_f: usize, enabled: bool) -> bool {
+    enabled && (SMM_MIN_M..=SMM_MAX_M).contains(&m) && in_f.is_multiple_of(64)
+}
+
 /// Token-parallel multi-row GEMV (`*_mrv`) kernel and rows-per-simdgroup for a quantized base.
 pub(super) fn quant_mrv_kern(base: &str) -> Option<(&'static str, usize)> {
     Some(match base {
@@ -53,6 +63,8 @@ pub(super) struct QuiLinearKerns {
     pub(super) cmm: &'static str,
     pub(super) cmm_ks: &'static str,
     pub(super) rt: &'static str,
+    pub(super) smm_rt1: &'static str,
+    pub(super) smm_rt2: &'static str,
 }
 
 pub(super) fn qui_linear_kerns(base: &str) -> Option<QuiLinearKerns> {
@@ -63,6 +75,8 @@ pub(super) fn qui_linear_kerns(base: &str) -> Option<QuiLinearKerns> {
                 cmm: concat!($b, "_cmm"),
                 cmm_ks: concat!($b, "_cmm_ks"),
                 rt: concat!($b, "_rt"),
+                smm_rt1: concat!($b, "_smm_rt1"),
+                smm_rt2: concat!($b, "_smm_rt2"),
             }
         };
     }
@@ -299,6 +313,7 @@ impl MetalBackend {
         } = cx;
         let LinearArgs {
             m,
+            in_f,
             out_f,
             w_off,
             weight,
@@ -379,6 +394,9 @@ impl MetalBackend {
             qw,
             off,
         };
+        if prefer_quant_smm(m, in_f, self.metal().smm) && self.linear_smm(r, &q, &kerns)? {
+            return Ok(());
+        }
         // Multi-row GEMV for m = 2..=8 shapes (speculative verify, short suffix prefills): one
         // simdgroup per (row group, token), scheduled so that the tokens' weight reads coalesce in
         // the caches, where the cooperative tile is latency-bound on its serial k-loop at these
@@ -441,6 +459,66 @@ impl MetalBackend {
         }
         self.encode_tg_w(r, &pso, &[src, srow.as_ref()], 1 << 1, &p, m * 32, 32);
         Ok(srow)
+    }
+
+    /// The register-tiled `simdgroup_float8x8` small-M kernel (`m = 4..=16`).
+    /// Returns `Ok(false)` when the pipeline allows fewer than 128 threads, letting the caller
+    /// fall through to `mrv` / `cmm` / `rt`.
+    fn linear_smm(
+        &self,
+        r: &mut Resident,
+        q: &QuantLinear<'_>,
+        kerns: &QuiLinearKerns,
+    ) -> Result<bool> {
+        let QuantLinear {
+            args,
+            ref qw,
+            off:
+                QuiOffsets {
+                    codes_off,
+                    scm_off,
+                    dd_off,
+                },
+        } = *q;
+        let LinearArgs {
+            ref bx,
+            ref p,
+            m,
+            out_f,
+            dst,
+            ..
+        } = *args;
+        let sk = if m <= SMM_RT1_MAX_M {
+            kerns.smm_rt1
+        } else {
+            kerns.smm_rt2
+        };
+        let pso = self.pipelines.get(sk)?;
+        if pso.max_total_threads_per_threadgroup() < 128 {
+            return Ok(false);
+        }
+        let bd = self.dev_dst(r, dst, m * out_f)?;
+        if let Some(label) = counter_linear_label(self.counter_set.is_some(), sk) {
+            r.cur_op = label;
+        }
+        let tgs = out_f.div_ceil(16);
+        self.encode_tg_off(
+            r,
+            &pso,
+            &[
+                (bx.as_ref(), 0),
+                (&qw.codes, codes_off),
+                (&qw.scm, scm_off),
+                (&qw.dd, dd_off),
+                (bd.as_ref(), 0),
+            ],
+            1 << 4,
+            p,
+            tgs * 128,
+            128,
+        );
+        r.loc[dst.0 as usize] = Loc::Device;
+        Ok(true)
     }
 
     /// The multi-row GEMV `kn`: one simdgroup per (row group of `rpg` rows, token).
