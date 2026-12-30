@@ -1320,6 +1320,56 @@ fn attention_prefill_flash_masked_nonfinite_v() {
             dead: std::iter::once(69).chain(326..336).collect(),
             seed: 615,
         },
+        // GQA-packed split-KV causal flash (hd 64/128 split, hd 256 unsplit): past-causal keys in
+        // the tail of the final 32-key block must never contaminate live rows or move outputs.
+        MaskedVCase {
+            what: "attnflash2_gqa_f16kv_hd64 causal split",
+            kernel: "attnflash2_gqa_f16kv_hd64",
+            not_kernel: "attnflash2_f16kv_hd64",
+            rows: 4,
+            kv_len: 4100,
+            nh: 32,
+            nkv: 8,
+            hd: 64,
+            pos: 4096,
+            mask: AttnMask::Causal,
+            dt: DType::F16,
+            cache_rows: 4112,
+            dead: (4100..4104).collect(),
+            seed: 616,
+        },
+        MaskedVCase {
+            what: "attnflash2_gqa_f16kv_hd128 causal split",
+            kernel: "attnflash2_gqa_f16kv_hd128",
+            not_kernel: "attnflash2_c128_f16kv_hd128",
+            rows: 4,
+            kv_len: 4100,
+            nh: 16,
+            nkv: 8,
+            hd: 128,
+            pos: 4096,
+            mask: AttnMask::Causal,
+            dt: DType::F16,
+            cache_rows: 4112,
+            dead: (4100..4104).collect(),
+            seed: 617,
+        },
+        MaskedVCase {
+            what: "attnflash2_gqa_f16kv_hd256 causal unsplit",
+            kernel: "attnflash2_gqa_f16kv_hd256",
+            not_kernel: "attnflash2_gqa_reduce_f32",
+            rows: 16,
+            kv_len: 4097,
+            nh: 64,
+            nkv: 16,
+            hd: 256,
+            pos: 4081,
+            mask: AttnMask::Causal,
+            dt: DType::F16,
+            cache_rows: 4112,
+            dead: (4097..4104).collect(),
+            seed: 618,
+        },
     ];
     for c in &cases {
         assert!(!c.dead.is_empty(), "{}: nothing planted", c.what);
@@ -1351,11 +1401,19 @@ fn attention_prefill_flash_masked_nonfinite_v() {
             }
             // The reference never reads the dead keys, so it is the same output the kernel owes.
             let want = c.run_on(&CpuBackend::new(), plant);
+            // GQA uses a tighter tolerance chosen to catch a single wrong key; the older
+            // cooperative builds keep the existing bound because their worst error was not
+            // re-measured here.
+            let tol = if c.kernel.starts_with("attnflash2_gqa_") {
+                5e-5
+            } else {
+                5e-3
+            };
             for (i, (w, m)) in want.iter().zip(&got).enumerate() {
                 let err = (w - m).abs() / w.abs().max(1.0);
                 assert!(
-                    err <= 5e-3,
-                    "{}: planted {plant}, elem {i}: cpu={w} metal={m} rel_err={err} > 5e-3",
+                    err <= tol,
+                    "{}: planted {plant}, elem {i}: cpu={w} metal={m} rel_err={err} > {tol}",
                     c.what
                 );
             }
@@ -2863,7 +2921,8 @@ fn attention_hd_above_512_is_refused() {
 fn attention_flash2_deep_tail_and_large_v_parity() {
     let be = MetalBackend::new().expect("metal backend");
     let cpu = CpuBackend::new();
-    let (rows, nh, nkv) = (8usize, 32usize, 1usize);
+    // rows > 16 keeps kv_len = 32768 on attnflash2_f16kv_hd* rather than attnflash2_gqa_f16kv_hd*.
+    let (rows, nh, nkv) = (17usize, 8usize, 1usize);
     let run_case = |hd: usize, kernel: &str, kv_len: usize, dom_k: f32, v0: f32, v_tail: f32| {
         let mut g = Graph::new();
         let q = g.input(TensorDesc::new(vec![rows, nh, hd], DType::F32));
@@ -2934,5 +2993,87 @@ fn attention_flash2_deep_tail_and_large_v_parity() {
             .fold(0.0f32, f32::max);
         eprintln!("attention_flash2_large_v hd={hd} max_rel={max_rel:.6e}");
         assert!(max_rel <= 1e-4, "large_v hd={hd}: {max_rel:.6e} > 1e-4");
+    }
+}
+
+/// On a GQA `hd=64` shape (`rows=8, nh=32, nkv=8, pos=4096`), a wrapped sliding-window ring
+/// (`window=512, cap_rows=1024`) must route to cooperative flash (`attnflash2_f16kv_hd64`) and
+/// never to GQA split-KV, while a plain causal cache (`window=0, cap_rows=0`) must route to
+/// `attnflash2_gqa_f16kv_hd64` + `attnflash2_gqa_reduce_f32` and not `attnflash2_f16kv_hd64`.
+#[test]
+#[ignore = "requires a Metal GPU"]
+fn attention_gqa_split_plain_cache_vs_wrapped_ring_dispatch() {
+    let be = MetalBackend::new().expect("metal backend");
+    let cpu = CpuBackend::new();
+    for (kern, need) in [
+        ("attnflash2_f16kv_hd64", 128),
+        ("attnflash2_gqa_f16kv_hd64", 128),
+        ("attnflash2_gqa_reduce_f32", 32),
+    ] {
+        if let Err(why) = be.kernel_fits(kern, need) {
+            infr_testkit::not_exercised(
+                "attention_gqa_split_plain_cache_vs_wrapped_ring_dispatch",
+                &why,
+            );
+            return;
+        }
+    }
+    let (rows, nh, nkv, hd, pos) = (8usize, 32usize, 8usize, 64usize, 4096usize);
+    let kv_len = pos + rows;
+    let q = f32_bytes(&rand_f32(rows * nh * hd, 991));
+
+    for (what, mask, cap_rows, must_run, must_not_run) in [
+        (
+            "wrapped SWA ring",
+            AttnMask::SlidingWindow(512),
+            1024usize,
+            &["attnflash2_f16kv_hd64"][..],
+            "attnflash2_gqa_f16kv_hd64",
+        ),
+        (
+            "plain causal cache",
+            AttnMask::Causal,
+            kv_len.next_multiple_of(16),
+            &["attnflash2_gqa_f16kv_hd64", "attnflash2_gqa_reduce_f32"][..],
+            "attnflash2_f16kv_hd64",
+        ),
+    ] {
+        let k = f16_bytes(&rand_f32(cap_rows * nkv * hd, 992));
+        let v = f16_bytes(&rand_f32(cap_rows * nkv * hd, 993));
+        let mut g = Graph::new();
+        let qt = g.input(TensorDesc::new(vec![rows, nh, hd], DType::F32));
+        let kc = g.input(TensorDesc::new(vec![cap_rows, nkv, hd], DType::F16));
+        let vc = g.input(TensorDesc::new(vec![cap_rows, nkv, hd], DType::F16));
+        let dst = g.output(TensorDesc::new(vec![rows, nh, hd], DType::F32));
+        g.push(Op::Attention {
+            q: qt,
+            k_cache: kc,
+            v_cache: vc,
+            dst,
+            rows: rows as u32,
+            kv_len: kv_len as u32,
+            n_head: nh as u32,
+            n_kv: nkv as u32,
+            head_dim: hd as u32,
+            scale: 1.0 / (hd as f32).sqrt(),
+            mask,
+            pos: pos as u32,
+            sinks: None,
+            key_bias: None,
+            comp: None,
+        });
+        let bound = vec![(qt, q.clone()), (kc, k), (vc, v)];
+        let want = run(&cpu, &g, &bound, dst, rows * nh * hd);
+        be.observe_dispatches(true);
+        let got = run(&be, &g, &bound, dst, rows * nh * hd);
+        for &kern in must_run {
+            be.assert_kernel_dispatched(kern);
+        }
+        assert!(
+            !be.dispatched_kernel_names().contains(&must_not_run),
+            "{what}: unexpectedly dispatched {must_not_run}"
+        );
+        be.observe_dispatches(false);
+        assert_close(&want, &got, 5e-3, what);
     }
 }
