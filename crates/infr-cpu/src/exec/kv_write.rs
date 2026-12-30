@@ -136,6 +136,18 @@ impl CpuBackend {
         };
         for &(sr, dr, nr) in segs.iter().filter(|&&(_, _, nr)| nr > 0) {
             let s = &s[sr * rs..sr * rs + nr * rs];
+            // Probe: each value moved by up to INFR_PROBE_NUDGE of itself; INFR_PROBE_SALT draws anew.
+            let amount: f32 = std::env::var("INFR_PROBE_NUDGE").map_or(0.0, |v| v.parse().unwrap());
+            let salt: u32 = std::env::var("INFR_PROBE_SALT").map_or(0, |v| v.parse().unwrap());
+            let nudge = |(i, &x): (usize, &f32)| {
+                let h = (i as u32)
+                    .wrapping_add(salt.wrapping_mul(0x85EB_CA6B))
+                    .wrapping_mul(2_654_435_761)
+                    ^ x.to_bits().wrapping_mul(0x9E37_79B1);
+                x * (1.0 + amount * ((h >> 8) as f32 / 8_388_608.0 - 1.0))
+            };
+            let nudged: Vec<f32> = s.iter().enumerate().map(nudge).collect();
+            let s = nudged.as_slice();
             let base = dr * rs;
             let n = nr * rs;
             match g.desc(cache).dtype {

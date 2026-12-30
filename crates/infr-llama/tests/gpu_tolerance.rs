@@ -30,6 +30,9 @@ mod oracle;
 #[path = "support/metal.rs"]
 mod metal;
 
+#[path = "support/nudge.rs"]
+mod nudge;
+
 /// A device run saved and scored later, and its tests.
 #[path = "support/saved.rs"]
 mod saved;
