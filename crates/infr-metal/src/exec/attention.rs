@@ -48,26 +48,26 @@ impl AttnBidirParams {
 
 /// What the steps of the `Op::Attention` arm share: the shape as this execution reads it (the
 /// live position already applied) and the buffers every path binds.
-struct AttnCall<'a> {
-    rows: usize,
+pub(super) struct AttnCall<'a> {
+    pub(super) rows: usize,
     kv_len: usize,
-    nh: usize,
-    nkv: usize,
-    hd: usize,
-    scale: f32,
+    pub(super) nh: usize,
+    pub(super) nkv: usize,
+    pub(super) hd: usize,
+    pub(super) scale: f32,
     window: u32,
-    pos: u32,
+    pub(super) pos: u32,
     cap_rows: u32,
     /// `(mask_type, mask_param)` for bidirectional masks routed to `ATTNSPLIT_CANVAS_KERNEL`;
     /// `None` for causal / causal sliding-window masks.
     bidir_mask: Option<(u32, u32)>,
     k_cache: TensorId,
     v_cache: TensorId,
-    dst: TensorId,
+    pub(super) dst: TensorId,
     kbuf: &'a crate::MetalBuffer,
     vbuf: &'a crate::MetalBuffer,
-    bq: Arc<MtlBuffer>,
-    bd: Arc<MtlBuffer>,
+    pub(super) bq: Arc<MtlBuffer>,
+    pub(super) bd: Arc<MtlBuffer>,
 }
 
 impl AttnCall<'_> {
@@ -996,7 +996,9 @@ impl MetalBackend {
             nh,
             nkv,
             hd,
+            window,
             pos,
+            cap_rows,
             dst,
             ref bq,
             ref bd,
@@ -1011,6 +1013,12 @@ impl MetalBackend {
         // (fully unrolled QK/PV loops) and needs a 128-thread threadgroup
         // (pipeline-cap gated like the split kernels); other head sizes keep the
         // single-simdgroup flash.
+        let gqa_flash2_kern = match hd {
+            64 => Some("attnflash2_gqa_f16kv_hd64"),
+            128 => Some("attnflash2_gqa_f16kv_hd128"),
+            256 => Some("attnflash2_gqa_f16kv_hd256"),
+            _ => None,
+        };
         let standard_flash2_kern = match hd {
             64 => Some("attnflash2_f16kv_hd64"),
             128 => Some("attnflash2_f16kv_hd128"),
@@ -1051,9 +1059,10 @@ impl MetalBackend {
         // wrapped ring cache (`cap_rows < kv_len.max(pos + rows)`), report `cap_rows` so
         // `flash_kv_reads_fit` declines flash and routes to the ring-aware split/vec/plain
         // kernels.
-        let cap_rows = a.cap_rows as usize;
-        let kv_cap_rows = if cap_rows > 0 && cap_rows < kv_len.max(pos as usize + rows) {
-            cap_rows
+        let cap_rows_usize = cap_rows as usize;
+        let kv_cap_rows = if cap_rows_usize > 0 && cap_rows_usize < kv_len.max(pos as usize + rows)
+        {
+            cap_rows_usize
         } else {
             (k_raw.length().min(v_raw.length()) / (nkv * hd * 2) as u64) as usize
         };
@@ -1061,9 +1070,11 @@ impl MetalBackend {
             f16,
             rows,
             n_head: nh,
+            n_kv: nkv,
             kv_len,
             head_dim: hd,
             pos: pos as usize,
+            window: window as usize,
             kv_cap_rows,
         };
         let split_kern = match (f16, hd > 256) {
@@ -1075,6 +1086,8 @@ impl MetalBackend {
         let choice = policy::select_attention(&shape, |pipe| -> Result<bool> {
             use policy::AttnPipe as P;
             Ok(match pipe {
+                P::Flash2Gqa => gqa_flash2_kern.is_some_and(|kn| pipe_ok(kn, 128)),
+                P::Flash2Reduce => pipe_ok("attnflash2_gqa_reduce_f32", 32),
                 P::Flash2C128 => pipe_ok("attnflash2_c128_f16kv_hd128", 128),
                 P::Flash2 => standard_flash2_kern.is_some_and(|kn| pipe_ok(kn, 128)),
                 P::Vec => vec_kern.is_some_and(|kn| pipe_ok(kn, vec_nsg as u64 * 32)),
@@ -1090,12 +1103,17 @@ impl MetalBackend {
             })
         })?;
         use policy::AttnKernel as K;
+        if let K::Flash2Gqa { n_splits } = choice {
+            let kern = gqa_flash2_kern.expect("Flash2Gqa is chosen only for a named pipeline");
+            return self.attention_gqa_split(r, a, kern, n_splits, k_raw, v_raw);
+        }
         let flash = matches!(choice, K::Flash2C128 | K::Flash2 | K::Flash);
         let flash2 = matches!(choice, K::Flash2C128 | K::Flash2);
         let vec = choice == K::Vec;
         let split32 = choice == K::Split32;
         let split = choice == K::Split;
         let kern = match (choice, f16) {
+            (K::Flash2Gqa { .. }, _) => unreachable!("handled above"),
             (K::Flash2C128, _) => "attnflash2_c128_f16kv_hd128",
             // The selection only names these where the head size has an instantiation.
             (K::Flash2, _) => {

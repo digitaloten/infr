@@ -1068,6 +1068,56 @@ fn attention_prefill_flash_masked_nonfinite_v() {
             dead: std::iter::once(69).chain(326..336).collect(),
             seed: 615,
         },
+        // GQA-packed split-KV causal flash (hd 64/128 split, hd 256 unsplit): past-causal keys in
+        // the tail of the final 32-key block must never contaminate live rows or move outputs.
+        MaskedVCase {
+            what: "attnflash2_gqa_f16kv_hd64 causal split",
+            kernel: "attnflash2_gqa_f16kv_hd64",
+            not_kernel: "attnflash2_f16kv_hd64",
+            rows: 4,
+            kv_len: 4100,
+            nh: 32,
+            nkv: 8,
+            hd: 64,
+            pos: 4096,
+            mask: AttnMask::Causal,
+            dt: DType::F16,
+            cache_rows: 4112,
+            dead: (4100..4104).collect(),
+            seed: 616,
+        },
+        MaskedVCase {
+            what: "attnflash2_gqa_f16kv_hd128 causal split",
+            kernel: "attnflash2_gqa_f16kv_hd128",
+            not_kernel: "attnflash2_c128_f16kv_hd128",
+            rows: 4,
+            kv_len: 4100,
+            nh: 16,
+            nkv: 8,
+            hd: 128,
+            pos: 4096,
+            mask: AttnMask::Causal,
+            dt: DType::F16,
+            cache_rows: 4112,
+            dead: (4100..4104).collect(),
+            seed: 617,
+        },
+        MaskedVCase {
+            what: "attnflash2_gqa_f16kv_hd256 causal unsplit",
+            kernel: "attnflash2_gqa_f16kv_hd256",
+            not_kernel: "attnflash2_gqa_reduce_f32",
+            rows: 16,
+            kv_len: 4097,
+            nh: 64,
+            nkv: 16,
+            hd: 256,
+            pos: 4081,
+            mask: AttnMask::Causal,
+            dt: DType::F16,
+            cache_rows: 4112,
+            dead: (4097..4104).collect(),
+            seed: 618,
+        },
     ];
     for c in &cases {
         assert!(!c.dead.is_empty(), "{}: nothing planted", c.what);
@@ -1099,11 +1149,19 @@ fn attention_prefill_flash_masked_nonfinite_v() {
             }
             // The reference never reads the dead keys, so it is the same output the kernel owes.
             let want = c.run_on(&CpuBackend::new(), plant);
+            // GQA uses a tighter tolerance chosen to catch a single wrong key; the older
+            // cooperative builds keep the existing bound because their worst error was not
+            // re-measured here.
+            let tol = if c.kernel.starts_with("attnflash2_gqa_") {
+                5e-5
+            } else {
+                5e-3
+            };
             for (i, (w, m)) in want.iter().zip(&got).enumerate() {
                 let err = (w - m).abs() / w.abs().max(1.0);
                 assert!(
-                    err <= 5e-3,
-                    "{}: planted {plant}, elem {i}: cpu={w} metal={m} rel_err={err} > 5e-3",
+                    err <= tol,
+                    "{}: planted {plant}, elem {i}: cpu={w} metal={m} rel_err={err} > {tol}",
                     c.what
                 );
             }
