@@ -1691,8 +1691,9 @@ fn check_large_activation_gemm_parity_cfg(
 #[test]
 #[ignore = "requires a Metal GPU"]
 fn linear_large_activations_cmm_parity() {
-    // m=40 covers one full 32-row tile plus an 8-row partial tile on `linear_q4k_cmm`.
-    let (m, in_f, out_f) = (40usize, 256usize, 128usize);
+    // m=72 stays above the m <= 64 split-K band and covers two full 32-row tiles plus an 8-row
+    // partial tile on `linear_q4k_cmm`.
+    let (m, in_f, out_f) = (72usize, 256usize, 128usize);
     check_large_activation_gemm_parity(
         DType::Q4K,
         synth_q4k(out_f * in_f, 241),
@@ -1719,6 +1720,18 @@ fn linear_large_activations_cmm_ks_parity() {
         5e-3,
         &["row_scale_f16", "linear_q4k_cmm_ks", "cmm_ks_reduce"],
         cfg,
+    );
+    // m=40 with default config exercises both a full 32-row tile (`rt + 32 <= p.m`) and an 8-row
+    // partial tile on `linear_q4k_cmm_ks` + `cmm_ks_reduce`.
+    let (m, in_f, out_f) = (40usize, 512usize, 128usize);
+    check_large_activation_gemm_parity(
+        DType::Q4K,
+        synth_q4k(out_f * in_f, 243),
+        m,
+        in_f,
+        out_f,
+        5e-3,
+        &["row_scale_f16", "linear_q4k_cmm_ks", "cmm_ks_reduce"],
     );
 }
 
