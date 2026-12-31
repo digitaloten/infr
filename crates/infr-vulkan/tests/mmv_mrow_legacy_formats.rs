@@ -248,13 +248,15 @@ fn mmv_mrow_legacy_formats_match_host_reference() {
     println!("legacy 32-block int8 mrow == from-scratch host reference (worst {worst:.2e})");
 }
 
-/// A Q8_0 `Linear` of more rows than the kernel's band takes the int8 multi-row GEMV in chunks
-/// (`Recorder::linear_mmv_mrow_chunked_at`, the route `mmv_mrow.untiled_int8` turns on), each chunk
-/// reading its own rows of the one quantized activation and writing its own rows of `y`. One
-/// recording must (a) match the host reference within the bound above and (b) match, bit for bit,
-/// separate calls on each chunk's own buffers: a wrong row offset on any of `qa`, `dact`, `sact`
-/// or `y` reads or writes the wrong rows. It drives the recorder directly, so it runs on the
-/// device `INFR_DEV` picks whatever `mmv_mrow.untiled_int8` says.
+/// A Q8_0 `Linear` of more rows than the kernel's band takes the int8 multi-row GEMV's row-tile
+/// build (`Recorder::linear_mmv_mrow_chunked_at`, the route `mmv_mrow.untiled_int8` turns on), each
+/// tile of `chunk` rows reading its own rows of the one quantized activation and writing its own
+/// rows of `y`. One recording must (a) match the host reference within the bound above and (b)
+/// match, bit for bit, a separate call of the 16-row build on each tile's own buffers: a wrong row
+/// offset on any of `qa`, `dact`, `sact` or `y` reads or writes the wrong rows. The last tile's
+/// call is filled up to `chunk` rows, because a shorter one takes a build that sums its lanes in
+/// another order. It drives the recorder directly, so it runs on the device `INFR_DEV` picks
+/// whatever `mmv_mrow.untiled_int8` says.
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn mmv_mrow_chunked_rows_match_host_reference_and_separate_calls() {
@@ -349,7 +351,13 @@ fn mmv_mrow_chunked_rows_match_host_reference_and_separate_calls() {
             worst_abs / rms
         );
 
-        // (b) Separate calls, each on its own chunk-sized buffers holding that chunk's rows.
+        // (b) Separate calls, each on its own chunk-sized buffers holding that tile's rows, and
+        // behind the last tile's the batch's first ones.
+        let filled = |bytes: &[u8], row0: usize, rows: usize, row_bytes: usize| -> Vec<u8> {
+            let mut out = bytes[row0 * row_bytes..(row0 + rows) * row_bytes].to_vec();
+            out.extend_from_slice(&bytes[..(chunk - rows) * row_bytes]);
+            out
+        };
         for row0 in (0..m).step_by(chunk) {
             let rows = chunk.min(m - row0);
             let up = |bytes: &[u8]| {
@@ -357,11 +365,11 @@ fn mmv_mrow_chunked_rows_match_host_reference_and_separate_calls() {
                 be.upload(b.as_ref(), bytes).unwrap();
                 b
             };
-            let qa_c = up(&qa_b[row0 * in_f..(row0 + rows) * in_f]);
-            let dact_c = up(&dact_b[row0 * nblk * 2..(row0 + rows) * nblk * 2]);
-            let sact_c = up(&sact_b[row0 * nblk * 2..(row0 + rows) * nblk * 2]);
+            let qa_c = up(&filled(&qa_b, row0, rows, in_f));
+            let dact_c = up(&filled(&dact_b, row0, rows, nblk * 2));
+            let sact_c = up(&filled(&sact_b, row0, rows, nblk * 2));
             let y_c = be
-                .alloc(rows * out_f * 4, BufferUsage::Activations)
+                .alloc(chunk * out_f * 4, BufferUsage::Activations)
                 .unwrap();
             let rec = be.recorder().unwrap();
             rec.linear_mmv_mrow_at(
@@ -373,7 +381,7 @@ fn mmv_mrow_chunked_rows_match_host_reference_and_separate_calls() {
                 sact_c.as_ref(),
                 None,
                 y_c.as_ref(),
-                rows,
+                chunk,
                 in_f,
                 out_f,
             );

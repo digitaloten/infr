@@ -1012,14 +1012,13 @@ fn mmv_q4k_packed_meta_default_and_overrides() {
 }
 
 /// Lowers a Q8_0 `Linear` of 16 outputs (Qwen3.5's `ssm_alpha`) at 34 and 33 rows and reads
-/// back the dispatches the recorder was asked for: with `mmv_mrow.untiled_int8` on, the int8
-/// multi-row GEMV runs once per chunk of `mmv_mrow.max_m` rows (two full chunks and a tail
-/// of two and of one row), each with the grid and the build `mmv_mrow_variant` gives its row
-/// count; with it off, no such dispatch is recorded. The route is the `Linear`'s own lowering,
-/// so a predicate that returns no chunk fails here, not only in `untiled_int8_chunk`'s tests.
+/// back the dispatches the recorder was asked for: with `mmv_mrow.untiled_int8` on, the row-tile
+/// build of the int8 multi-row GEMV runs once, over a grid of two full 16-row tiles and a short
+/// one; with it off, no such dispatch is recorded. The route is the `Linear`'s own lowering, so a
+/// predicate that returns no chunk fails here, not only in `untiled_int8_chunk`'s tests.
 #[test]
 #[ignore = "requires a Vulkan GPU with an accelerated int8 dot"]
-fn an_untiled_q8_linear_dispatches_the_int8_gemv_in_chunks() {
+fn an_untiled_q8_linear_dispatches_the_int8_gemv_once() {
     let (dt, in_f, out_f) = (DType::Q8_0, 1024usize, 16usize);
     let w: Vec<f32> = (0..in_f * out_f)
         .map(|i| ((i as f32 * 0.37).sin()) * 0.5)
@@ -1030,8 +1029,7 @@ fn an_untiled_q8_linear_dispatches_the_int8_gemv_in_chunks() {
         let mut cfg = crate::test_config();
         cfg.kernels.vulkan.tune.pin("mmv_mrow.min_elems", "0");
         cfg.kernels.vulkan.tune.pin("mmv_mrow.min_m", "2");
-        // The fp32 K-quant tile's demotion would otherwise take the route off, and the chunk
-        // and build names below assume the m16 band's height.
+        // The fp32 K-quant tile's demotion would otherwise take the route off.
         cfg.kernels.vulkan.tune.pin("gemm.kq_fma", "false");
         cfg.kernels.vulkan.tune.pin("mmv_mrow.max_m", "16");
         cfg.kernels.vulkan.tune.pin(
@@ -1047,8 +1045,7 @@ fn an_untiled_q8_linear_dispatches_the_int8_gemv_in_chunks() {
             infr_testkit::note_skip(&"device lacks accelerated int8 dot");
             return;
         }
-        let o4 = crate::recorder::MmvO4::of(be_.tuning());
-        for (m, tail) in [(34usize, 2usize), (33, 1)] {
+        for m in [34usize, 33] {
             let mut g = Graph::new();
             let xi = g.input(TensorDesc::new(vec![m, in_f], DType::F32));
             let wi = g.weight(TensorDesc::new(vec![out_f, in_f], dt));
@@ -1084,26 +1081,9 @@ fn an_untiled_q8_linear_dispatches_the_int8_gemv_in_chunks() {
                 assert!(got.is_empty(), "m = {m}: {got:?} with the route off");
                 continue;
             }
-            let want: Vec<(&str, [u32; 3])> = [16, 16, tail]
-                .into_iter()
-                .map(|rows| {
-                    let (name, _, outs) =
-                        crate::recorder::mmv_mrow_variant(dt, rows, in_f, false, o4)
-                            .expect("an int8 build for every chunk's row count");
-                    (name, [(out_f as u32).div_ceil(outs), 1, 1])
-                })
-                .collect();
-            assert_eq!(
-                got.iter().map(|&&(n, g)| (n, g)).collect::<Vec<_>>(),
-                want,
-                "m = {m}: chunk dispatches"
-            );
-            // The full chunks are the m16 build, the tail is not.
-            assert!(
-                want[0].0.ends_with("m16") && want[1].0 == want[0].0,
-                "{want:?}"
-            );
-            assert!(!want[2].0.ends_with("m16"), "{want:?}");
+            // Three tiles of 16 outputs, two to a workgroup.
+            let want = ("native_mmv_mrow_q8_0_m16_rt", [3 * 8, 1, 1]);
+            assert_eq!(got, [&want], "m = {m}");
         }
     }
 }
