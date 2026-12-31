@@ -140,17 +140,22 @@ O(kv_len) chain:
   696.4 against 698.1 t/s, `pp4@d16k` 95.8 against 95.7. Templated over
   compile-time head_dim (hd 64/128/256 instantiations — the fully-unrolled loops
   were worth +38% alone; hd=256 is gemma, whose absence was a 3× prefill
-  crater); NSG=8 benched slower. At `hd=64`, `attnflash2_f16kv_hd64` runs
-  `attnflash2_f16kv_rego_t`, keeping its two O fragments per simdgroup resident
-  in registers across the KV loop, pairing QK^T score fragments so `sq` loads
-  once per pair, and splitting scores (`ss`) from f32 probabilities (`sp`) so
-  each KV step needs two threadgroup barriers instead of three (5.1 KiB shared
-  memory). Wider shapes (`hd=128`, `hd=256`, `C=128`) keep O staged in
-  threadgroup `so` because holding 4–8 O fragments live across QK^T and softmax
-  hits register-pressure/occupancy cliffs on M3 Pro. On wrapped sliding-window
-  ring caches (wide launches with `rows * n_head >= 256`) whose row capacity is
-  a multiple of the kernel's KV block (`C=64`, or `C=128` for
-  `attnflash2_c128_f16kv_hd128`) and at least the call's live key span
+  crater); NSG=8 benched slower. Both `attnflash2_body` and
+  `attnflash2_body_rego` run softmax in base-2 log space (`exp2`, scaling
+  `scale`, ALiBi slopes, and sinks by log2(e)), write `half` probabilities to a
+  disjoint `sp` buffer for `half`×`half`->`f32` `simdgroup_matrix` P·V, pair
+  QK^T score fragments so Q loads once per pair, and use two threadgroup
+  barriers per KV step (with one post-loop barrier in `attnflash2_body` before
+  the row-split O/S epilogue). At `hd=64`, `attnflash2_f16kv_hd64` runs
+  `attnflash2_f16kv_rego_t`, keeping both its two O fragments and its
+  `q_reg[hd/8]` half Q fragments resident in registers across the KV loop (4.1
+  KiB shared memory). Wider shapes (`hd=128`, `hd=256`, `C=128`, and
+  `attnflash2_canvas_f16kv_hd256`) keep O staged in threadgroup `so` (9, 15, 12,
+  and 15 KiB shared memory respectively) because holding 4–8 O fragments live
+  across QK^T and softmax hits register-pressure/occupancy cliffs on M3 Pro. On
+  wrapped sliding-window ring caches (wide launches with `rows * n_head >= 256`)
+  whose row capacity is a multiple of the kernel's KV block (`C=64`, or `C=128`
+  for `attnflash2_c128_f16kv_hd128`) and at least the call's live key span
   (`policy::flash_coop_ring_fits`), each block maps contiguously into the ring
   at `ic % cap_rows` with logical positions retained for bounds, masks, the
   interior check, and `nkeys`.
