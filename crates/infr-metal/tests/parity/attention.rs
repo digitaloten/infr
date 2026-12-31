@@ -2595,3 +2595,170 @@ fn attention_hd_above_512_is_refused() {
         );
     }
 }
+
+/// Multi-threadgroup split-KV decode parity (`attnvec_split_f16kv_hd256` +
+/// `attnvec_split_reduce_f32`) for under-subscribed `f16` `head_dim = 256` launches:
+/// full causal `nh = 4`/`8`, uneven tail `kv = 130`, wrapped long SWA ring (`window = 2048`,
+/// `cap_rows = 2048`, `kv_len = 2500`), and masked non-finite `V` (`+Inf`/`NaN`).
+#[test]
+#[ignore = "requires a Metal GPU"]
+fn attention_decode_split_hd256_parity() {
+    let be = MetalBackend::new().expect("metal backend");
+    let cpu = CpuBackend::new();
+    let split_kern = "attnvec_split_f16kv_hd256";
+    let reduce_kern = "attnvec_split_reduce_f32";
+    let vec_kern = "attnvec_f16kv_hd256";
+    if let Err(why) = be.kernel_fits(split_kern, 256) {
+        infr_testkit::not_exercised("attention_decode_split_hd256_parity", &why);
+        return;
+    }
+    if let Err(why) = be.kernel_fits(reduce_kern, 32) {
+        infr_testkit::not_exercised("attention_decode_split_hd256_parity", &why);
+        return;
+    }
+
+    struct SplitCase {
+        what: &'static str,
+        nh: usize,
+        nkv: usize,
+        kv_len: usize,
+        cap_rows: usize,
+        pos: usize,
+        mask: AttnMask,
+        dead_slots: Vec<usize>,
+        seed: u64,
+    }
+
+    let cases = [
+        SplitCase {
+            what: "nh=4 nkv=1 kv=512 causal",
+            nh: 4,
+            nkv: 1,
+            kv_len: 512,
+            cap_rows: 528,
+            pos: 511,
+            mask: AttnMask::Causal,
+            dead_slots: (512..528).collect(),
+            seed: 1201,
+        },
+        SplitCase {
+            what: "nh=8 nkv=2 kv=1024 causal",
+            nh: 8,
+            nkv: 2,
+            kv_len: 1024,
+            cap_rows: 1040,
+            pos: 1023,
+            mask: AttnMask::Causal,
+            dead_slots: (1024..1040).collect(),
+            seed: 1202,
+        },
+        SplitCase {
+            what: "nh=4 nkv=1 kv=130 uneven tail causal",
+            nh: 4,
+            nkv: 1,
+            kv_len: 130,
+            cap_rows: 144,
+            pos: 129,
+            mask: AttnMask::Causal,
+            dead_slots: (130..144).collect(),
+            seed: 1203,
+        },
+        SplitCase {
+            what: "nh=4 nkv=1 kv=2500 window=2048 wrapped ring",
+            nh: 4,
+            nkv: 1,
+            kv_len: 2500,
+            cap_rows: 2048,
+            pos: 2499,
+            mask: AttnMask::SlidingWindow(2048),
+            // Live keys are 452..=2499 (2048 keys), filling every slot in the 2048-row ring.
+            dead_slots: vec![],
+            seed: 1204,
+        },
+        SplitCase {
+            what: "nh=4 nkv=1 kv=2100 window=2048 linear masked lo",
+            nh: 4,
+            nkv: 1,
+            kv_len: 2100,
+            cap_rows: 2112,
+            pos: 2099,
+            mask: AttnMask::SlidingWindow(2048),
+            // Keys 0..52 are below `lo = 52`; keys 2100..2112 are past causal end.
+            dead_slots: (0..52).chain(2100..2112).collect(),
+            seed: 1205,
+        },
+    ];
+
+    let hd = 256usize;
+    let mut worst = 0.0f32;
+    for c in &cases {
+        let q = rand_f32(c.nh * hd, c.seed);
+        let k = rand_f32(c.cap_rows * c.nkv * hd, c.seed + 1);
+        let v_base = rand_f32(c.cap_rows * c.nkv * hd, c.seed + 2);
+        let row_elems = c.nkv * hd;
+        let plants: &[f32] = if c.dead_slots.is_empty() {
+            &[0.0]
+        } else {
+            &[0.0, f32::INFINITY, f32::NAN]
+        };
+        for &plant in plants {
+            let mut v = v_base.clone();
+            for &slot in &c.dead_slots {
+                v[slot * row_elems..(slot + 1) * row_elems].fill(plant);
+            }
+            let mut g = Graph::new();
+            let qt = g.input(TensorDesc::new(vec![1, c.nh, hd], DType::F32));
+            let kc = g.input(TensorDesc::new(vec![c.cap_rows, c.nkv, hd], DType::F16));
+            let vc = g.input(TensorDesc::new(vec![c.cap_rows, c.nkv, hd], DType::F16));
+            let dst = g.output(TensorDesc::new(vec![1, c.nh, hd], DType::F32));
+            g.push(Op::Attention {
+                q: qt,
+                k_cache: kc,
+                v_cache: vc,
+                dst,
+                rows: 1,
+                kv_len: c.kv_len as u32,
+                n_head: c.nh as u32,
+                n_kv: c.nkv as u32,
+                head_dim: hd as u32,
+                scale: 1.0 / (hd as f32).sqrt(),
+                mask: c.mask,
+                pos: c.pos as u32,
+                sinks: None,
+                key_bias: None,
+                comp: None,
+            });
+            let bound = vec![
+                (qt, f32_bytes(&q)),
+                (kc, f16_bytes(&k)),
+                (vc, f16_bytes(&v)),
+            ];
+            let want = run(&cpu, &g, &bound, dst, c.nh * hd);
+            be.observe_dispatches(true);
+            let got = run(&be, &g, &bound, dst, c.nh * hd);
+            be.assert_kernel_dispatched(split_kern);
+            be.assert_kernel_dispatched(reduce_kern);
+            assert!(
+                !be.dispatched_kernel_names().contains(&vec_kern),
+                "{}: routing unexpectedly dispatched {vec_kern}",
+                c.what
+            );
+            be.observe_dispatches(false);
+            for (i, (w, m)) in want.iter().zip(&got).enumerate() {
+                assert!(
+                    m.is_finite(),
+                    "{}: plant={plant} elem {i} is non-finite ({m})",
+                    c.what
+                );
+                let err = (w - m).abs() / w.abs().max(1.0);
+                worst = worst.max(err);
+                assert!(
+                    err <= 1.5e-4,
+                    "{}: plant={plant} elem {i}: cpu={w} metal={m} rel_err={err} > 1.5e-4",
+                    c.what
+                );
+            }
+        }
+    }
+    eprintln!("attention_decode_split_hd256_parity max_err={worst:.6e}");
+}
