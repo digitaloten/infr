@@ -69,6 +69,7 @@ fn the_8x8_tile_without_gemm_cm8_leaves_every_quantized_route_alone() {
             Recorder::MAX_GROUP_COUNT_X,
             false,
             false,
+            false,
             &g,
             DType::Q4K,
             true,

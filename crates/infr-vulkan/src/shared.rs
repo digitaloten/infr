@@ -116,6 +116,9 @@ pub struct VulkanShared {
     /// run that could use one. Read through [`VulkanBackend::i8cm_layout`], where unset means "not
     /// usable".
     pub(crate) i8cm_layout: OnceLock<Option<crate::caps::I8cmLayout>>,
+    /// Whether the 8x8x32 probe found the one layout `native_gemm_i8cm_q4k_cm8` reads. Apart from
+    /// `i8cm_layout`, whose builds are 16x16x16 only; unset when it never ran.
+    pub(crate) i8cm_8x8x32_ok: OnceLock<bool>,
     /// Probed `VK_NV_cooperative_vector` INT8-in / INT32-result combo support (for quantized
     /// `Q8_0` / `Q4_K` / `INT8` coopvec GEMVs).
     pub(crate) coopvec_i8_i32: bool,

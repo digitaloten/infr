@@ -26,8 +26,9 @@ them that state an order are held bit for bit by
   resident expert (`_xp`), split two-code (`_lo`, including
   `native_gemm_mmq_q4_0_lo` and `native_gemm_mmq_iq4_xs_lo`; the joint
   `_lo_joint` builds have the `int8_mmq_joint` case) and bound-weight
-  (`native_gemm_mmq_q4k`, `native_gemm_mmq_q6k`) builds; and the dp4a `_lo`
-  builds.
+  (`native_gemm_mmq_q4k`, `native_gemm_mmq_q6k`) builds; the dp4a `_lo` builds;
+  and the 8x8x32 Q4_K GEMMs (`native_gemm_i8cm_q4k_cm8`, `_cm8_lo`;
+  `i8cm_q4k_cm8_matches_decomposition_and_mmq_wide` keeps their decomposition).
 - The fp8 path: the E4M3 coopmat GEMM (`native_gemm_f8cm_*`), its row quantizer
   (`quant_f8_row`) and the Q8_0-to-E4M3 weight repack (`repack_q8_to_f8`).
   Covering them takes an E4M3 emulation of the activations and the repacked

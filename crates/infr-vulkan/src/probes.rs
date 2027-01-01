@@ -224,6 +224,25 @@ impl VulkanBackend {
         self.tuning().int8_coopmat_allowed() && self.tuning().i8cm_kq_enabled
     }
 
+    /// The 8x8x32 int8 cooperative-matrix Q4_K GEMM (`native_gemm_i8cm_q4k_cm8`) may be dispatched:
+    /// `gemm_i8cm_kq.cm8` is on, the device's int8 tile is 8x8x32, and its own layout probe passed.
+    /// Disjoint from [`Self::i8_coopmat_ready`] and [`Self::i8cm_kq_ready`], whose kernels are
+    /// 16x16x16.
+    pub(crate) fn i8cm_kq_cm8_ready(&self) -> bool {
+        self.i8cm_kq_cm8_wanted() && self.shared.i8cm_8x8x32_ok.get() == Some(&true)
+    }
+
+    /// Whether this run could dispatch the 8x8x32 GEMM, before its layout probe.
+    ///
+    /// Gated on the int8 dot, which the kernel does not use, because every format without a build of
+    /// it is int8 through the dot alone: where the dot is off those prefill in float, and this kernel
+    /// would mix the two.
+    fn i8cm_kq_cm8_wanted(&self) -> bool {
+        self.tuning().int8_dot_active(&self.shared.caps)
+            && self.tuning().i8cm_kq_cm8
+            && self.shared.caps.i8_coopmat_8x8x32()
+    }
+
     /// Known-answer check of this driver's int8 coopmat accumulator fragment layout, run once at
     /// init when an int8 coopmat GEMM could be dispatched — and the ONLY thing standing between a
     /// driver that lays that fragment out differently and silently wrong GEMM results.
@@ -240,6 +259,9 @@ impl VulkanBackend {
     /// opt-in, or [`Self::i8cm_kq_wanted`]), so a run that could not use one pays no init
     /// dispatch.
     pub(crate) fn verify_i8_coopmat_layout(&self) {
+        if self.i8cm_kq_cm8_wanted() {
+            self.verify_i8_coopmat_layout_8x8x32();
+        }
         let wanted = self.tuning().int8_coopmat_allowed()
             && (self.tuning().gemm_i8_coopmat_q8
                 || self.i8cm_kq_wanted()
@@ -275,6 +297,33 @@ impl VulkanBackend {
                      on this device ({e}) — the int8 coopmat GEMMs stay off."
                 );
             }
+        }
+    }
+
+    /// [`Self::verify_i8_coopmat_layout`] for the 8x8x32 shape of `native_gemm_i8cm_q4k_cm8`.
+    fn verify_i8_coopmat_layout_8x8x32(&self) {
+        let (a, b) = crate::caps::frag_probe_inputs_8x8x32();
+        let verdict = self
+            .run_layout_probe(
+                "coopmat_i8_layout_cm8",
+                crate::kernels::coopmat_i8_layout_cm8_spv(),
+                crate::caps::CM8_SUBGROUP,
+                bytemuck::cast_slice(&a),
+                bytemuck::cast_slice(&b),
+                crate::caps::FRAG_PROBE_WORDS_8X8,
+            )
+            .map_err(|e| format!("the probe could not run on this device ({e})"))
+            .and_then(|out| crate::caps::check_i8_coopmat_layout_8x8x32(&out));
+        let _ = self.shared.i8cm_8x8x32_ok.set(verdict.is_ok());
+        match verdict {
+            Ok(()) => tracing::info!(
+                "[infr] int8 coopmat 8x8x32: accumulator fragment layout verified — \
+                 native_gemm_i8cm_q4k_cm8 armed"
+            ),
+            Err(why) => tracing::error!(
+                "[infr] int8 coopmat 8x8x32 REFUSED: {why}. native_gemm_i8cm_q4k_cm8 stays off \
+                 and the dp4a tier runs instead."
+            ),
         }
     }
 

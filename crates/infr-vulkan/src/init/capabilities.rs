@@ -254,7 +254,7 @@ pub(super) fn probe_support(
         matrix_units: f16_shape(false, false) == Some(infr_core::COOPMAT_TILE_16),
         dot_accelerated: device_probe.dot4x8_signed_accelerated,
     };
-    let (tuned, tuning_report, coopmat_f16) =
+    let (mut tuned, mut tuning_report, coopmat_f16) =
         resolve_tuning(&facts, cfg, f16_shape, pins_8, pins_16)?;
     let CoopmatSubTiers {
         has_coop_matrix,
@@ -270,13 +270,25 @@ pub(super) fn probe_support(
         &post_ash,
         coopmat_f16,
         crate::caps::bf16_coopmat_8x8_allowed(&tuned),
+        crate::caps::i8_coopmat_8x8x32_allowed(&tuned, f16_coopmat_usable, pins_8),
     );
+    match crate::caps::settle_i8cm_kq_cm8(&mut tuned.i8cm_kq_cm8, coopmat_i8) {
+        Ok(false) => {}
+        Ok(true) => tracing::info!(
+            "[infr] gemm_i8cm_kq.cm8: 8x8x32 int8 coopmat selected — native_gemm_i8cm_q4k_cm8 \
+             prefill tier live once its layout probe passes"
+        ),
+        Err(why) => {
+            tracing::warn!("[infr] gemm_i8cm_kq.cm8 has no effect: {why} — kernel set unchanged");
+            tuning_report.note("gemm_i8cm_kq.cm8", why);
+        }
+    }
     // Scalar/dot post-ash capabilities (independent of coopmat, so masking coopmat off still
     // keeps scalar/dot bf16 and f8 enabled when supported by the device).
     let has_bf16 = has_bf16_ext && post_ash.bf16_type;
     let has_bf16_dot = has_bf16_ext && post_ash.bf16_dot;
     let has_f8 = has_f8_ext && post_ash.f8;
-    let has_coopmat2 = coopmat2.is_ok() && has_coop_matrix;
+    let has_coopmat2 = coopmat2.is_ok() && coopmat_f16.is_some();
     let has_coopvec = has_coopvec_ext && post_ash.coopvec;
     // What the coopvec GEMVs need beyond the feature bit: the F16/INT8/FP8 combinations in the
     // device's property list, and the memory model their SPIR-V declares.

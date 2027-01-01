@@ -10,7 +10,7 @@
 //!
 //! Nothing here reads the environment, the config, or a `VkPhysicalDevice`.
 
-use infr_core::{COOPMAT_TILE_8, COOPMAT_TILE_16};
+use infr_core::{COOPMAT_TILE_8, COOPMAT_TILE_16, COOPMAT_TILE_I8_8};
 
 use crate::spec::Shape;
 use ash::vk;
@@ -212,6 +212,21 @@ pub fn settle_cm8(
         }
     };
     settle_flag(param, f16_tile == Some(COOPMAT_TILE_8) && pinned, reason)
+}
+
+/// Settle the resolved `gemm_i8cm_kq.cm8` against the int8 tile the device was given: on only with
+/// [`COOPMAT_TILE_I8_8`]. The accumulator-layout probe is a later gate of its own
+/// (`VulkanBackend::i8cm_kq_cm8_ready`).
+pub fn settle_i8cm_kq_cm8(
+    i8cm_kq_cm8: &mut bool,
+    i8_tile: Option<(u32, u32, u32)>,
+) -> Result<bool, &'static str> {
+    settle_flag(
+        i8cm_kq_cm8,
+        i8_tile == Some(COOPMAT_TILE_I8_8),
+        "off: the device has no usable 8x8x32 int8 coopmat tile (none trusted, 16x16x16 int8 \
+         listed instead, no pinnable subgroup of 8, or coopmat masked off)",
+    )
 }
 
 /// Settle the resolved `attn_flash.sg_rows` against the device's compute-stage subgroup

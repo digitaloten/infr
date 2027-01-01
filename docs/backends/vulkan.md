@@ -53,10 +53,11 @@ pooled descriptor fallback via `INFR_PUSH_DESC=0`), `VK_EXT_memory_budget`,
   matrices (`Enumerated`) are enabled by default on trusted drivers (AMD RDNA3+,
   NVIDIA Turing+, Intel Xe2+); Intel Xe1/Alchemist refuses 16×16×16
   (`Tile8Only`: 8×8×16 XMX is opt-in through `gemm.cm8` and `gemm.float_cm8`,
-  and `attn_flash.cm8` is on by default on discrete Xe1 via
-  `intel-xe1-discrete-attn-flash-cm8`); non-coopmat parts (RDNA2 iGPUs, GCN,
-  NVIDIA Pre-Turing such as MX550, and Xe1 iGPUs) take the `gemm.mmq` / `dp4a`
-  and non-coopmat flash attention (`attn_nc_fa` / `attn_mrows`) tiers.
+  its 8×8×32 int8 tile through `gemm_i8cm_kq.cm8`, and `attn_flash.cm8` is on by
+  default on discrete Xe1 via `intel-xe1-discrete-attn-flash-cm8`); non-coopmat
+  parts (RDNA2 iGPUs, GCN, NVIDIA Pre-Turing such as MX550, and Xe1 iGPUs) take
+  the `gemm.mmq` / `dp4a` and non-coopmat flash attention (`attn_nc_fa` /
+  `attn_mrows`) tiers.
 
 ## Memory architecture, BDA arenas, and UMA vs. discrete
 
@@ -145,11 +146,12 @@ Every weight format in `ALL_DTYPES` (`linear.rs`) has a native kernel on Vulkan
 (`adapter/exl3_linear.rs`, single-device).
 
 - **Prefill GEMM:** Selects between 16×16×16 F16 cooperative matrix (`dqblk` /
-  `gemm_warp`), int8 cooperative-matrix K-quant (`gemm_i8cm_kq`), or non-coopmat
-  `gemm.mmq` / `dp4a` (`gemm.mmq_lo` two-code mode on Intel Xe1 to meet
-  tolerance). Int8 paths quantize activations in 32-element blocks via
-  `quant_q8.comp` (plus `quant_q8.experts_hi` outlier splitting on routed MoE
-  inputs — [`internals/int8-activations.md`](../internals/int8-activations.md)).
+  `gemm_warp`), int8 cooperative-matrix K-quant (`gemm_i8cm_kq`; its 8×8×32
+  `cm8` build for Q4_K on Intel Xe1 is opt-in), or non-coopmat `gemm.mmq` /
+  `dp4a` (`gemm.mmq_lo` two-code mode on Intel Xe1 to meet tolerance). Int8
+  paths quantize activations in 32-element blocks via `quant_q8.comp` (plus
+  `quant_q8.experts_hi` outlier splitting on routed MoE inputs —
+  [`internals/int8-activations.md`](../internals/int8-activations.md)).
 - **Decode GEMV and small batches:** Unified `mmv_mrow` kernels cover
   `m = 1..8`, alongside `dp4a` `mmq` / `mmv_decode` and `gemv.kq_fma` /
   `gemv.kq_warp` for non-`i8_dot` / non-coopmat cards, with fused RMSNorm + int8

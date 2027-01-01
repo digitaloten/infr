@@ -1144,8 +1144,10 @@ dp4a K-quant GEMM (Q4_K, Q5_K, Q6_K) where its shared memory
 build, all without a block-sum term, run their plain GEMM once per code and add
 the second output scaled by `1/QUANT_Q8_LO_DIV`. A Q8_0 `Linear` that no tile
 fits and `mmv_mrow.untiled_int8` keeps int8 takes both codes too, in the
-multi-row GEMV's `-DROW_TILES -DACT_LO` build. Cooperative-matrix devices, the
-CPU, the decode GEMVs and the routed experts' GEMMs are untouched.
+multi-row GEMV's `-DROW_TILES -DACT_LO` build. On the 8x8x32 int8 tile
+`gemm_i8cm_kq.cm8` takes both codes for Q4_K (`native_gemm_i8cm_q4k_cm8_lo`).
+Devices with the 16x16x16 tile, the CPU, the decode GEMVs and the routed
+experts' GEMMs are untouched.
 
 On the Arc A750 (Vulkan0, Mesa ANV 26.3.3), the row costs speed; its reason is
 accuracy: the deep Qwen3 test. At 8,192 tokens `gpu_deep_tolerance_qwen3` fails

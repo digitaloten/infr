@@ -21,6 +21,39 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_KHR_shader_subgroup_basic : require
 
+#ifdef CM8
+// -DCM8: the same probe at the 8x8x32 shape and pinned subgroup of 8 `native_gemm_i8cm_kq.comp`'s
+// -DI8CM_8X8X32 build uses (Intel DG2/Alchemist XMX): A = [8,32] row-major, B = [32,8]
+// column-major (`caps::frag_probe_inputs_8x8x32`), judged by
+// `caps::check_i8_coopmat_layout_8x8x32`. The layout of `outv` is the one below, for 8 lanes.
+layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer ABuf { int8_t a[]; };
+layout(binding = 1) readonly buffer BBuf { int8_t b[]; };
+layout(binding = 2) writeonly buffer OutBuf { int outv[]; };
+
+void main() {
+    coopmat<int8_t, gl_ScopeSubgroup, 8, 32, gl_MatrixUseA> af;
+    coopmat<int8_t, gl_ScopeSubgroup, 32, 8, gl_MatrixUseB> bf;
+    coopmat<int, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> csub =
+        coopmat<int, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0);
+    coopMatLoad(af, a, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(bf, b, 0, 32, gl_CooperativeMatrixLayoutColumnMajor);
+    csub = coopMatMulAdd(af, bf, csub);
+
+    uint lane = gl_SubgroupInvocationID;
+    uint len = csub.length();
+    if (lane == 0u) {
+        outv[0] = int(len);
+        outv[1] = int(gl_SubgroupSize);
+    }
+    for (uint i = 0u; i < len; i++) {
+        if (lane < 8u && i < 8u) {
+            outv[2u + lane * 8u + i] = csub[i];
+        }
+    }
+}
+#else
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(binding = 0) readonly buffer ABuf { int8_t a[]; };    // [16,16] row-major:    A[r][k] = a[r*16+k]
@@ -52,3 +85,4 @@ void main() {
         }
     }
 }
+#endif

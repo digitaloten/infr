@@ -195,6 +195,7 @@ fn float_cm8_leaves_a_quantized_linear_alone() {
             Recorder::MAX_GROUP_COUNT_X,
             false,
             false,
+            false,
             &Graph::new(),
             DType::Q4K,
             true,

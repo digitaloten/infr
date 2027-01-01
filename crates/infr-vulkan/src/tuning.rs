@@ -1065,6 +1065,12 @@ pub(crate) struct Tuning {
     pub gemm_warp_q5_0_ag: bool,
     /// `gemm_i8cm_kq.*`: the int8 cooperative-matrix K-quant prefill GEMM.
     pub i8cm_kq_enabled: bool,
+    /// `gemm_i8cm_kq.cm8`: the 8x8x32 int8 tile and its Q4_K GEMM `native_gemm_i8cm_q4k_cm8` (Intel
+    /// DG2/Alchemist XMX). The probe turns it off where the device lacks the tile or cannot pin a
+    /// subgroup of 8.
+    pub i8cm_kq_cm8: bool,
+    /// `gemm_i8cm_kq.cm8_min_grid`: fewest 64x64 workgroups for which a Linear takes that GEMM.
+    pub i8cm_kq_cm8_min_grid: usize,
     pub i8cm_kq_l_fill_per_cu: usize,
     /// `gemm_bf16cm.enabled`: opt-in native bfloat16 cooperative-matrix prefill GEMM
     /// (`native_gemm_warp -DBF16CM`, requires `caps.bf16_coopmat()`).

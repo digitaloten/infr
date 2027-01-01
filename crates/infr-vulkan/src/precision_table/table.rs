@@ -1497,6 +1497,30 @@ pub static TABLE: &[Row] = &[
         reason: None,
     },
     Row {
+        stems: &[Stem::Exact("native_gemm_i8cm_q4k_cm8")],
+        unit: Some(ComputeUnit::Int8Coopmat),
+        allowed: &[int8(Q8_PLAIN)],
+        narrow: &[],
+        router: false,
+        orders: &[],
+        case: None,
+        reason: Some(
+            "the 8x8x32 int8 Q4_K proof, held to its decomposition by kq_gemm_tests::i8cm_q4k_cm8_matches_decomposition_and_mmq_wide",
+        ),
+    },
+    Row {
+        stems: &[Stem::Exact("native_gemm_i8cm_q4k_cm8_lo")],
+        unit: Some(ComputeUnit::Int8Coopmat),
+        allowed: &[int8(Q8_TWO_CODE)],
+        narrow: &[],
+        router: false,
+        orders: &[],
+        case: None,
+        reason: Some(
+            "the 8x8x32 int8 Q4_K proof's two-code build, held to their decomposition by kq_gemm_tests::two_code_gemms_match_the_exact_dot",
+        ),
+    },
+    Row {
         stems: &[
             Stem::Prefix("native_gemm_i8cm_cm2_"),
             Stem::Prefix("native_gemm_i8cm_iq4_"),
@@ -2809,7 +2833,10 @@ pub static TABLE: &[Row] = &[
         ),
     },
     Row {
-        stems: &[Stem::Exact("coopmat_i8_layout")],
+        stems: &[
+            Stem::Exact("coopmat_i8_layout"),
+            Stem::Exact("coopmat_i8_layout_cm8"),
+        ],
         unit: Some(ComputeUnit::Int8Coopmat),
         allowed: &[],
         narrow: &[],

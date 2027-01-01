@@ -374,7 +374,16 @@ fn collect_quant_linear(
         dt,
         (m, in_f, out_f),
     );
-    let is_gemm = cm8_ok
+    let i8_cm8_ok = i8cm_q4k_cm8_ok(
+        env.i8cm_kq_cm8_ready,
+        env.vk,
+        env.tuning,
+        route_caps.is_none(),
+        dt,
+        (m, in_f, out_f, w_off),
+    );
+    let is_gemm = i8_cm8_ok
+        || cm8_ok
         || (gemm_ok
             && route_caps.is_none()
             && env.caps.f16_coopmat()
@@ -386,6 +395,24 @@ fn collect_quant_linear(
     }
 
     // 4. Coopmat tiled GEMM (`coopmat_gemm`); its bf16 8x8x16 arm pools nothing.
+    if i8_cm8_ok {
+        // The dp4a tile's own padded codes, one or two (`collect_nc_gemm`).
+        let (nblk, mpad) = (in_f / 32, m.div_ceil(64) * 64);
+        let specs = [
+            ("mmq_qa", mpad * in_f),
+            ("mmq_dact", mpad * nblk * 2),
+            ("mmq_sact", mpad * nblk * 2),
+            ("mmq_qlo", mpad * in_f),
+            ("mmq_slo", mpad * nblk * 4),
+        ];
+        let (tag, n) = if env.tuning.gemm_mmq_lo(dt) {
+            ("mmq_nc_lo", 5)
+        } else {
+            ("mmq_nc", 3)
+        };
+        b.use_memo(op_idx, memo_prev, (x, m, in_f, tag), &specs[..n]);
+        return;
+    }
     if bf16_cm8_ok {
         return;
     }

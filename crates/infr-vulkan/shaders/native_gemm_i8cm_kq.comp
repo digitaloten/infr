@@ -55,6 +55,140 @@
 
 #include "native_weight_addr.glsl"
 
+#ifdef I8CM_8X8X32
+// Intel DG2/Alchemist XMX (`gemm_i8cm_kq.cm8`, a Q4_K proof): 8x8 fragments whose k is 32, so one
+// `dpas.8x8` is a whole weight sub-block, at the SIMD8 that unit is native to. 16 subgroups of 8
+// lanes each own a 16x16 output. The body below this arm is the 16x16x16 one of the other builds.
+#if !defined(FMT_Q4K)
+#error "native_gemm_i8cm_kq (-DI8CM_8X8X32): only FMT_Q4K is built"
+#endif
+#if !defined(TILE_BT) || !defined(TILE_BW) || !defined(TILE_BKS)
+#error "native_gemm_i8cm_kq (-DI8CM_8X8X32): define TILE_BT, TILE_BW and TILE_BKS"
+#endif
+
+// Accumulator element `e` of lane `l` is row `e`, column `l`, which `coopmat_i8_layout.comp`'s
+// -DCM8 build verifies at init. `h`, the subgroup half of the other layouts, has no meaning here.
+#define FRAG_ROW_AT(base, e, h) ((base) + (e))
+
+const uint BT = TILE_BT;       // tokens per workgroup
+const uint BW = TILE_BW;       // weight rows (output features) per workgroup
+const uint BK_STEP = TILE_BKS; // 32-element k blocks staged per barrier pair
+const uint FRAG = 8u;
+const uint CM_K = 32u;
+const uint SG_T = BT / 16u;
+const uint NSG = SG_T * (BW / 16u);
+const uint THREADS = NSG * 8u;
+
+layout(local_size_x = THREADS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint m; uint n; uint k; uint w_base; uint w_lo; uint w_hi;
+} pc;
+layout(binding = 0) readonly buffer QA { uvec4 qa4[]; };       // [m, k] int8, 16 per uvec4
+layout(binding = 1) readonly buffer DA { float16_t dact[]; };  // [m, k/32]
+layout(binding = 2) readonly buffer SA { int16_t sact[]; };    // [m, k/32]
+#ifdef ACT_LO
+// Two-code activations (`gemm.mmq_lo`): the second code runs through the same `dpas` accumulator,
+// as code1 * QUANT_Q8_LO_DIV + code2, which f32 holds exactly for a block; one scale, one sum.
+#include "quant_lo.glsl"
+#define ACT_LO_ONE_SUM
+layout(binding = 3) readonly buffer QL { uvec4 qlo4[]; };      // [m, k] second codes
+layout(binding = 4) readonly buffer SL { float slo[]; };       // [m, k/32]
+layout(binding = 5) writeonly buffer CB { float c[]; };        // [m, n]
+#else
+layout(binding = 3) writeonly buffer CB { float c[]; };        // [m, n]
+#endif
+
+#include "kq_stage.glsl"
+
+void main() {
+    w_addr = arena_base(pc.w_lo, pc.w_hi);
+    uint tiles_t = (pc.m + BT - 1u) / BT;
+    uint tiles_w = pc.n / BW;
+    // The flat tile index of a grid `Recorder::dispatch_wide` may have folded into two dimensions.
+    uint tile = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (tile >= tiles_t * tiles_w) {
+        return; // uniform across the workgroup, ahead of every barrier
+    }
+    uint t0 = (tile % tiles_t) * BT;
+    uint o0 = (tile / tiles_t) * BW;
+    uint tid = gl_LocalInvocationIndex;
+    uint sg = gl_SubgroupID;
+    uint col = gl_SubgroupInvocationID;
+    uint wt0 = (sg % SG_T) * 16u; // this subgroup's token offset in the tile
+    uint ww0 = (sg / SG_T) * 16u; // and its weight-row offset
+
+    float sums[2u * 2u * 8u];
+    [[unroll]] for (uint i = 0u; i < 32u; i++) {
+        sums[i] = 0.0;
+    }
+
+    uint nblk = pc.k / 32u;
+    for (uint kb = 0u; kb < nblk; kb += BK_STEP) {
+        // Each step's reads go straight to shared memory. The other builds hold the next step's in
+        // registers while this one computes; here they and the accumulators exceed the 128 there
+        // are.
+        prefetch(t0, o0, kb, tid);
+        store_to_shared(o0, kb, tid);
+        barrier();
+        // Stays a loop: unrolled, the compiler keeps the address of every shared load live across
+        // the k loop, and those spill.
+        [[dont_unroll]] for (uint ks = 0u; ks < BK_STEP; ks++) {
+            float bd0[2];
+            float bmin[2];
+            [[unroll]] for (uint cf = 0u; cf < 2u; cf++) {
+                uint wr = ww0 + cf * FRAG + col;
+                bd0[cf] = Bd[ks * BW + wr];
+                bmin[cf] = Bmin[ks * BW + wr];
+            }
+            [[unroll]] for (uint r = 0u; r < 2u; r++) {
+                coopmat<int8_t, gl_ScopeSubgroup, FRAG, CM_K, gl_MatrixUseA> fa;
+                coopMatLoad(fa, As, (wt0 + r * FRAG) * QP + ks * 8u, QP,
+                            gl_CooperativeMatrixLayoutRowMajor);
+#ifdef ACT_LO
+                coopmat<int8_t, gl_ScopeSubgroup, FRAG, CM_K, gl_MatrixUseA> fa2;
+                coopMatLoad(fa2, As2, (wt0 + r * FRAG) * QP + ks * 8u, QP,
+                            gl_CooperativeMatrixLayoutRowMajor);
+#endif
+                [[unroll]] for (uint cf = 0u; cf < 2u; cf++) {
+                    coopmat<int, gl_ScopeSubgroup, FRAG, FRAG, gl_MatrixUseAccumulator> acc =
+                        coopmat<int, gl_ScopeSubgroup, FRAG, FRAG, gl_MatrixUseAccumulator>(0);
+                    coopmat<int8_t, gl_ScopeSubgroup, CM_K, FRAG, gl_MatrixUseB> fb;
+                    coopMatLoad(fb, Bs, (ww0 + cf * FRAG) * QP + ks * 8u, QP,
+                                gl_CooperativeMatrixLayoutColumnMajor);
+                    acc = coopMatMulAdd(fa, fb, acc);
+#ifdef ACT_LO
+                    acc = coopMatMulAdd(fa2, fb, acc * int(QUANT_Q8_LO_DIV));
+#endif
+                    uint s = (r * 2u + cf) * 8u;
+                    [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                        uint tr = FRAG_ROW_AT(wt0 + r * FRAG, e, 0u);
+                        float ad = Ad[ks * BT + tr];
+                        float as_ = Asum[ks * BT + tr];
+                        float t = fma(float(acc[e]) * ad, bd0[cf], sums[s + e]);
+                        sums[s + e] = fma(as_, bmin[cf], t);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint r = 0u; r < 2u; r++) {
+        [[unroll]] for (uint cf = 0u; cf < 2u; cf++) {
+            uint s = (r * 2u + cf) * 8u;
+            uint oc = o0 + ww0 + cf * FRAG + col;
+            [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                uint tr = FRAG_ROW_AT(t0 + wt0 + r * FRAG, e, 0u);
+                if (tr < pc.m) {
+                    c[tr * pc.n + oc] = sums[s + e];
+                }
+            }
+        }
+    }
+}
+#else
+
 // The row, counted from fragment row `base`, of accumulator element `e` held by a lane in half `h`
 // (= lane>>4); its column is always lane&15. The host picks the build matching the probed layout:
 //   default:      RDNA3 interleaves the halves, row = 2*e + h.
@@ -377,3 +511,4 @@ void main() {
     }
 #endif
 }
+#endif

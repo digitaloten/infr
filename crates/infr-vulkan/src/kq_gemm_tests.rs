@@ -432,6 +432,432 @@ mod tests {
         }
     }
 
+    /// A backend with `sets` pinned.
+    fn tuned_backend(sets: &[(&str, &str)]) -> Option<VulkanBackend> {
+        let mut cfg = crate::test_config();
+        for (key, value) in sets {
+            cfg.kernels.vulkan.tune.pin(key, value);
+        }
+        infr_testkit::gpu_or_skip_noted(VulkanBackend::new_with(std::sync::Arc::new(cfg)))
+    }
+
+    /// The 8x8x32 int8 tile armed on a backend with `sets` pinned beside `gemm_i8cm_kq.cm8`; `None`
+    /// on a device without that tile. A device that has it must pass its layout probe: a refusal
+    /// is a failure here, never a skip.
+    fn i8_cm8_backend(test: &str, sets: &[(&str, &str)]) -> Option<VulkanBackend> {
+        let mut all = vec![("gemm_i8cm_kq.cm8", "true")];
+        all.extend_from_slice(sets);
+        let be = tuned_backend(&all)?;
+        if !be.caps().i8_coopmat_8x8x32() {
+            infr_testkit::not_exercised(test, "no 8x8x32 int8 cooperative matrix");
+            return None;
+        }
+        assert!(be.i8cm_kq_cm8_ready(), "the 8x8x32 layout probe refused");
+        Some(be)
+    }
+
+    /// With int8 taken away (the `kernels.vulkan.i8_dot` mask, or `linear.lineup = float`) the 8x8x32
+    /// GEMM stays off although `gemm_i8cm_kq.cm8` is on: every other format then prefills in float,
+    /// and the one int8 kernel left would mix data types within the prefill.
+    #[test]
+    #[ignore = "requires a Vulkan GPU with 8x8x32 int8 cooperative matrix"]
+    fn i8cm_q4k_cm8_stays_off_in_a_float_prefill() {
+        const NAME: &str = "i8cm_q4k_cm8_stays_off_in_a_float_prefill";
+        if i8_cm8_backend(NAME, &[]).is_none() {
+            return;
+        }
+        let lineup = tuned_backend(&[("gemm_i8cm_kq.cm8", "true"), ("linear.lineup", "float")]);
+        assert!(
+            !lineup.expect("backend").i8cm_kq_cm8_ready(),
+            "float lineup"
+        );
+        let mut cfg = crate::test_config();
+        cfg.kernels.vulkan.tune.pin("gemm_i8cm_kq.cm8", "true");
+        cfg.kernels.vulkan.i8_dot = false;
+        let masked = VulkanBackend::new_with(std::sync::Arc::new(cfg)).expect("backend");
+        assert!(!masked.i8cm_kq_cm8_ready(), "int8 dot masked off");
+    }
+
+    /// The 8x8x32 int8 coopmat Q4_K GEMM against the decomposition and the wide dp4a tile on the
+    /// same activation codes, with no store past the last real row. Recorded directly, not through
+    /// the adapter, whose padded destination would hide such a store. Every int8 switch is on: the
+    /// 16x16x16 tiers must stay unarmed on a device that has only the 8x8x32 tile.
+    #[test]
+    #[ignore = "requires a Vulkan GPU with 8x8x32 int8 cooperative matrix"]
+    fn i8cm_q4k_cm8_matches_decomposition_and_mmq_wide() {
+        const NAME: &str = "i8cm_q4k_cm8_matches_decomposition_and_mmq_wide";
+        let sets = [
+            ("gemm.i8_coopmat_q8", "true"),
+            ("gemm_i8cm_kq.enabled", "true"),
+        ];
+        let Some(be) = i8_cm8_backend(NAME, &sets) else {
+            return;
+        };
+        assert!(!be.i8_coopmat_ready() && !be.i8cm_kq_ready());
+        let dt = DType::Q4K;
+        let fx = Fixture::new(be);
+        for real_mins in [false, true] {
+            let (wbuf, w_host, mins) = fx.weights_with(dt, real_mins);
+            let w_addr = wbuf.device_addr().expect("weights carry a device address");
+            let (qa, dact, sact) = (fx.qa.as_ref(), fx.dact.as_ref(), fx.sact.as_ref());
+            let got = fx.run(|rec, out| {
+                rec.matmul_i8cm_q4k_cm8(qa, dact, sact, w_addr, W_BASE, out, M, K, N)
+            });
+            assert!(
+                fx.be
+                    .built_kernel_names()
+                    .contains(&"native_gemm_i8cm_q4k_cm8")
+            );
+            fx.assert_matches_decomposition(dt, "8x8x32", &got, &w_host, &mins);
+            // The wide tile writes its pad rows, so it gets an output of whole tiles.
+            let rows = M.div_ceil(128) * 128;
+            let wide_out = fx.be.alloc(rows * N * 4, BufferUsage::Activations).unwrap();
+            let rec = fx.be.recorder().unwrap();
+            rec.matmul_mmq_wide_at(
+                dt,
+                crate::kernels::MmqWideTile::Tile128x64,
+                qa,
+                dact,
+                sact,
+                w_addr,
+                W_BASE,
+                wide_out.as_ref(),
+                M,
+                K,
+                N,
+            );
+            rec.finish().unwrap();
+            let mut wide = vec![0f32; rows * N];
+            fx.be
+                .download(wide_out.as_ref(), bytemuck::cast_slice_mut(&mut wide))
+                .unwrap();
+            let host = fx.host();
+            for r in 0..M {
+                for o in 0..N {
+                    let (_, mag) = decomposition(&host, r, o, &w_host, &mins);
+                    let (g, w) = (got[r * N + o] as f64, wide[r * N + o] as f64);
+                    assert!(
+                        (g - w).abs() <= 2e-5 * mag,
+                        "row {r} col {o}: 8x8x32 {g}, wide dp4a {w} (term sum {mag})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Through the adapter, `gemm_i8cm_kq.cm8` moves a Q4_K prefill Linear from the wide dp4a tile
+    /// to the 8x8x32 coopmat GEMM and back, with one activation code and with two: under
+    /// `gemm.mmq_lo` it is the two-code build that runs, on one pass of the two-code quantizer.
+    #[test]
+    #[ignore = "requires a Vulkan GPU with 8x8x32 int8 cooperative matrix"]
+    fn i8cm_q4k_cm8_adapter_routes_and_dispatches() {
+        const NAME: &str = "i8cm_q4k_cm8_adapter_routes_and_dispatches";
+        const WIDE: [(&str, &str); 4] = [
+            ("gemm.dp4a_kq", "false"),
+            ("gemm.mmq_wide", "128x64"),
+            ("gemm.mmq_wide_min_m", "1"),
+            ("gemm_i8cm_kq.cm8_min_grid", "0"),
+        ];
+        let (m, k, n) = (128usize, 512usize, 128usize);
+        let built = |be: &VulkanBackend| {
+            use infr_core::{Graph, Op, TensorDesc};
+            let mut g = Graph::new();
+            let x = g.input(TensorDesc::new(vec![m, k], DType::F32));
+            let w = g.weight(TensorDesc::new(vec![n, k], DType::Q4K));
+            let y = g.output(TensorDesc::new(vec![m, n], DType::F32));
+            g.push(Op::Linear {
+                x,
+                weight: w,
+                dst: y,
+                m: m as u32,
+                in_f: k as u32,
+                out_f: n as u32,
+                w_off: 0,
+            });
+            let xs = infr_testkit::gen_f32(m * k, 5);
+            let bound = [
+                (x, infr_testkit::f32_bytes(&xs)),
+                (w, synth_bank(DType::Q4K, n * k, 0x5eed)),
+            ];
+            let (got, grids) = crate::recorder::capture_test_grids(|| {
+                infr_testkit::run_graph(be, &g, &bound, y, m * n)
+            });
+            assert!(got.iter().all(|v| v.is_finite()));
+            // The GEMMs and quantizer passes of the one Linear, in the order they ran.
+            let mut ran: Vec<&str> = grids.iter().map(|&(name, _)| name).collect();
+            ran.retain(|s| s.starts_with("native_gemm") || s.starts_with("quant_q8"));
+            ran
+        };
+        for (lo, quant, tile, wide) in [
+            (
+                "false",
+                "quant_q8",
+                "native_gemm_i8cm_q4k_cm8",
+                "native_gemm_mmq_wide_q4k_128x64",
+            ),
+            (
+                "true",
+                "quant_q8_lo",
+                "native_gemm_i8cm_q4k_cm8_lo",
+                "native_gemm_mmq_wide_q4k_128x64_lo",
+            ),
+        ] {
+            let mut sets = WIDE.to_vec();
+            sets.push(("gemm.mmq_lo", lo));
+            let Some(be) = i8_cm8_backend(NAME, &sets) else {
+                return;
+            };
+            assert_eq!(built(&be), [quant, tile], "gemm.mmq_lo={lo}");
+            drop(be);
+            let off = tuned_backend(&sets).expect("same device");
+            assert_eq!(built(&off), [quant, wide], "gemm.mmq_lo={lo}, cm8 off");
+        }
+    }
+
+    /// An in-place softcap folded into a Q4_K Linear still runs when the 8x8x32 GEMM takes that
+    /// Linear: the kernel has no softcap build, so the softcap is a dispatch of its own after it.
+    #[test]
+    #[ignore = "requires a Vulkan GPU with 8x8x32 int8 cooperative matrix"]
+    fn i8cm_q4k_cm8_leaves_a_folded_softcap_to_its_own_dispatch() {
+        use infr_core::{Graph, Op, TensorDesc};
+        const NAME: &str = "i8cm_q4k_cm8_leaves_a_folded_softcap_to_its_own_dispatch";
+        const CAP: f32 = 0.5;
+        let sets = [("gemm_i8cm_kq.cm8_min_grid", "0"), ("gemm.mmq_lo", "true")];
+        let Some(be) = i8_cm8_backend(NAME, &sets) else {
+            return;
+        };
+        let (m, k, n) = (128usize, 512usize, 128usize);
+        let run = |softcap: bool| {
+            let mut g = Graph::new();
+            let x = g.input(TensorDesc::new(vec![m, k], DType::F32));
+            let w = g.weight(TensorDesc::new(vec![n, k], DType::Q4K));
+            let y = g.output(TensorDesc::new(vec![m, n], DType::F32));
+            g.push(Op::Linear {
+                x,
+                weight: w,
+                dst: y,
+                m: m as u32,
+                in_f: k as u32,
+                out_f: n as u32,
+                w_off: 0,
+            });
+            if softcap {
+                g.push(Op::Softcap {
+                    x: y,
+                    dst: y,
+                    cap: CAP,
+                    n: (m * n) as u32,
+                });
+            }
+            let bound = [
+                (x, infr_testkit::f32_bytes(&infr_testkit::gen_f32(m * k, 5))),
+                (w, synth_bank(DType::Q4K, n * k, 0x5eed)),
+            ];
+            crate::recorder::capture_test_grids(|| {
+                infr_testkit::run_graph(&be, &g, &bound, y, m * n)
+            })
+        };
+        let (plain, _) = run(false);
+        let (capped, grids) = run(true);
+        let ran: Vec<&str> = grids.iter().map(|&(name, _)| name).collect();
+        assert_eq!(
+            ran,
+            ["quant_q8_lo", "native_gemm_i8cm_q4k_cm8_lo", "softcap"]
+        );
+        for (i, (&p, &c)) in plain.iter().zip(&capped).enumerate() {
+            let want = f64::from(CAP) * (f64::from(p) / f64::from(CAP)).tanh();
+            assert!(
+                (f64::from(c) - want).abs() < 1e-5,
+                "output {i}: {c} against {want} from {p}"
+            );
+        }
+        assert!(
+            plain.iter().any(|p| p.abs() > CAP),
+            "no output reaches the cap"
+        );
+    }
+
+    /// GPU time of the 8x8x32 coopmat GEMM against the wide dp4a tile on Qwen3-1.7B's prefill
+    /// shapes, 128 to 1,536 tiles, the activations quantized beforehand and the arms alternated
+    /// A B B A.
+    #[test]
+    #[ignore = "benchmark, requires a Vulkan GPU with 8x8x32 int8 cooperative matrix"]
+    fn q4k_i8cm8_vs_mmq_wide_bench() {
+        if infr_testkit::measurement_only() {
+            return;
+        }
+        const REPS: usize = 20;
+        let Some(be) = i8_cm8_backend("q4k_i8cm8_vs_mmq_wide_bench", &[]) else {
+            return;
+        };
+        let alloc = |bytes| be.alloc(bytes, BufferUsage::Activations).unwrap();
+        for (m, k, n) in [
+            (512usize, 2048usize, 1024usize),
+            (512, 2048, 2048),
+            (512, 6144, 2048),
+            (512, 2048, 12288),
+            (1024, 2048, 1024),
+        ] {
+            let xs = infr_testkit::gen_f32(m * k, 5);
+            let x = alloc(m * k * 4);
+            be.upload(x.as_ref(), bytemuck::cast_slice(&xs)).unwrap();
+            let (qa, dact, sact) = (alloc(m * k), alloc(m * k / 16), alloc(m * k / 16));
+            let bank = synth_bank(DType::Q4K, n * k, 0x5eed);
+            let w = be.alloc(bank.len(), BufferUsage::Weights).unwrap();
+            be.upload(w.as_ref(), &bank).unwrap();
+            let w_addr = w.device_addr().expect("weights carry a device address");
+            let out = alloc(m * n * 4);
+            let rec = be.recorder().unwrap();
+            rec.quant_q8(x.as_ref(), qa.as_ref(), dact.as_ref(), sact.as_ref(), m, k);
+            rec.finish().unwrap();
+            // Microseconds of one GEMM, the mean of a short segmented run.
+            let time = |xmx: bool| -> f64 {
+                const OPS: usize = 4;
+                let (qa, dact, sact) = (qa.as_ref(), dact.as_ref(), sact.as_ref());
+                let report = crate::bench::run(&be, OPS, |rec, _| {
+                    if xmx {
+                        rec.matmul_i8cm_q4k_cm8(qa, dact, sact, w_addr, 0, out.as_ref(), m, k, n);
+                    } else {
+                        rec.matmul_mmq_wide_at(
+                            DType::Q4K,
+                            crate::kernels::MmqWideTile::Tile128x64,
+                            qa,
+                            dact,
+                            sact,
+                            w_addr,
+                            0,
+                            out.as_ref(),
+                            m,
+                            k,
+                            n,
+                        );
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                report.gpu_ns as f64 / OPS as f64 / 1e3
+            };
+            for xmx in [false, true, true, false] {
+                time(xmx); // clocks
+            }
+            let mut us = [Vec::new(), Vec::new()];
+            for rep in 0..REPS {
+                let first = rep % 2 == 1;
+                for xmx in [first, !first] {
+                    us[usize::from(xmx)].push(time(xmx));
+                }
+            }
+            let stat = |v: &[f64]| {
+                let mut s = v.to_vec();
+                s.sort_unstable_by(f64::total_cmp);
+                (v.iter().sum::<f64>() / v.len() as f64, s[s.len() / 2])
+            };
+            let (wide, xmx) = (stat(&us[0]), stat(&us[1]));
+            let gflops = |us: f64| 2.0 * (m * k * n) as f64 / us / 1e3;
+            println!(
+                "Q4_K m={m} k={k} n={n}: mmq_wide 128x64 mean {:.1} us, median {:.1} us, \
+                 {:.0} GFLOP/s | 8x8x32 mean {:.1} us, median {:.1} us, {:.0} GFLOP/s | \
+                 speedup {:.3} (medians)",
+                wide.0,
+                wide.1,
+                gflops(wide.1),
+                xmx.0,
+                xmx.1,
+                gflops(xmx.1),
+                wide.1 / xmx.1,
+            );
+        }
+    }
+
+    /// GPU time of the two-code 8x8x32 coopmat GEMM against the two-code wide dp4a tile on
+    /// Qwen3-1.7B's Q4_K prefill shapes, the arms alternated A B B A.
+    #[test]
+    #[ignore = "benchmark, requires a Vulkan GPU with 8x8x32 int8 cooperative matrix"]
+    fn i8cm8_lo_vs_mmq_wide_lo_bench() {
+        if infr_testkit::measurement_only() {
+            return;
+        }
+        const REPS: usize = 10;
+        const OPS: usize = 4;
+        let Some(be) = i8_cm8_backend("i8cm8_lo_vs_mmq_wide_lo_bench", &[]) else {
+            return;
+        };
+        let dt = DType::Q4K;
+        for (m, k, n) in [
+            (512usize, 2048usize, 1024usize),
+            (512, 2048, 2048),
+            (512, 6144, 2048),
+            (512, 2048, 12288),
+            (1024, 2048, 1024),
+            (1024, 2048, 12288),
+        ] {
+            let x = be.alloc(m * k * 4, BufferUsage::Activations).unwrap();
+            be.upload(
+                x.as_ref(),
+                bytemuck::cast_slice(&infr_testkit::gen_f32(m * k, 5)),
+            )
+            .unwrap();
+            let acts = quantize_both(&be, x.as_ref(), m, k);
+            let lo = [
+                acts.qa_lo.as_ref(),
+                acts.dact_lo.as_ref(),
+                acts.sact_lo.as_ref(),
+                acts.qlo.as_ref(),
+                acts.slo.as_ref(),
+            ];
+            let bank = synth_bank(dt, n * k, 0x5eed);
+            let w = be.alloc(bank.len(), BufferUsage::Weights).unwrap();
+            be.upload(w.as_ref(), &bank).unwrap();
+            let addr = w.device_addr().expect("weights carry a device address");
+            let out = be.alloc(m * n * 4, BufferUsage::Activations).unwrap();
+            // Microseconds of one GEMM, the mean of a short segmented run.
+            let time = |xmx: bool| -> f64 {
+                let report = crate::bench::run(&be, OPS, |rec, _| {
+                    if xmx {
+                        rec.matmul_i8cm_q4k_cm8_lo(lo, addr, 0, out.as_ref(), m, k, n);
+                    } else {
+                        let tile = crate::kernels::MmqWideTile::Tile128x64;
+                        let form = crate::kernels::LoForm::Split;
+                        rec.matmul_mmq_wide_lo_at(
+                            dt,
+                            tile,
+                            form,
+                            lo,
+                            addr,
+                            0,
+                            out.as_ref(),
+                            m,
+                            k,
+                            n,
+                        );
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                report.gpu_ns as f64 / OPS as f64 / 1e3
+            };
+            for xmx in [false, true, true, false] {
+                time(xmx); // clocks
+            }
+            let mut us = [Vec::new(), Vec::new()];
+            for rep in 0..REPS {
+                let first = rep % 2 == 1;
+                for xmx in [first, !first] {
+                    us[usize::from(xmx)].push(time(xmx));
+                }
+            }
+            let [wide, xmx] = us.map(|mut v| {
+                v.sort_unstable_by(f64::total_cmp);
+                v[v.len() / 2]
+            });
+            println!(
+                "two codes, {dt:?} m={m} k={k} n={n}: mmq_wide_lo 128x64 {wide:.1} us, 8x8x32 \
+                 {xmx:.1} us, speedup {:.3} (medians)",
+                wide / xmx
+            );
+        }
+    }
+
     /// The Q8_0 int8 coopmat GEMM (`native_gemm_i8cm_q8_0.comp`) in every build the recorder
     /// dispatches — the bound-weight one the adapter takes, its arena-addressed twin, and the
     /// whole-row activation scale (`-DROW_SCALE`) — against the decomposition from the GPU's own
@@ -618,7 +1044,8 @@ mod tests {
     /// through the non-coopmat tier's GEMMs: the first code's scale is the plain quantizer's
     /// rounded up to a value f16 holds; each plain GEMM pass (the first code, then the second)
     /// matches the f64 decomposition from its own codes, and each `-DACT_LO` build that reads both
-    /// codes in one dispatch (`matmul_mmq_lo_at`, `matmul_dp4a_kq_lo`) the decomposition of both,
+    /// codes in one dispatch (`matmul_mmq_lo_at`, `matmul_dp4a_kq_lo`, and `matmul_i8cm_q4k_cm8_lo`
+    /// where the device has its tile) the decomposition of both,
     /// its min term taken on the block sum of the reconstructed elements; and every way the tier
     /// runs a format is held to the exact f64 dot of the f32 activations at least `LO_GAIN` times
     /// closer than the one-code GEMM over the whole output, for the dense `mmq` tile of each
@@ -628,7 +1055,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan GPU with int8 dot"]
     fn two_code_gemms_match_the_exact_dot() {
-        let Some(be) = infr_testkit::gpu_or_skip_noted(VulkanBackend::new()) else {
+        let Some(be) = tuned_backend(&[("gemm_i8cm_kq.cm8", "true")]) else {
             return;
         };
         if !be.caps().i8_dot {
@@ -737,7 +1164,17 @@ mod tests {
                 DType::Q4_1 | DType::Q5_1 => &["mmq fused", "mmq joint fused"],
                 _ => &["mmq"],
             };
-            for &kind in kinds {
+            let mut kinds = kinds.to_vec();
+            if dt == DType::Q4K {
+                if be.caps().i8_coopmat_8x8x32() {
+                    // A device with the tile must pass its probe: a refusal is a failure here.
+                    assert!(be.i8cm_kq_cm8_ready(), "the 8x8x32 layout probe refused");
+                    kinds.push("8x8x32 fused");
+                } else {
+                    eprintln!("{dt:?} 8x8x32 fused: no 8x8x32 int8 coopmat here — skipped");
+                }
+            }
+            for kind in kinds {
                 let run = |q: &dyn Buffer, d: &dyn Buffer, s: &dyn Buffer| {
                     let out = be.alloc(mt * N * 4, BufferUsage::Activations).unwrap();
                     let rec = be.recorder().unwrap();
@@ -798,6 +1235,8 @@ mod tests {
                     (v, vec![0f32; mt * N])
                 } else if joined {
                     let out = be.alloc(mt * N * 4, BufferUsage::Activations).unwrap();
+                    be.upload(out.as_ref(), bytemuck::cast_slice(&vec![f32::NAN; mt * N]))
+                        .unwrap();
                     let rec = be.recorder().unwrap();
                     let codes = [fx.qa.as_ref(), fx.dact.as_ref(), fx.sact.as_ref()];
                     let second = [lo.qa.as_ref(), slo.as_ref()];
@@ -806,6 +1245,17 @@ mod tests {
                             dt,
                             codes,
                             second,
+                            w_addr,
+                            W_BASE,
+                            out.as_ref(),
+                            M,
+                            K,
+                            N,
+                        );
+                    } else if kind == "8x8x32 fused" {
+                        let ([q, d, s], [ql, sl]) = (codes, second);
+                        rec.matmul_i8cm_q4k_cm8_lo(
+                            [q, d, s, ql, sl],
                             w_addr,
                             W_BASE,
                             out.as_ref(),
@@ -836,6 +1286,10 @@ mod tests {
                     let mut v = vec![0f32; mt * N];
                     be.download(out.as_ref(), bytemuck::cast_slice_mut(&mut v))
                         .unwrap();
+                    if kind == "8x8x32 fused" {
+                        // Clipped at the last real row; the dp4a tiles write their pad rows.
+                        assert_rows_past_m_untouched(dt, kind, &v);
+                    }
                     (v, vec![0f32; mt * N])
                 } else {
                     (

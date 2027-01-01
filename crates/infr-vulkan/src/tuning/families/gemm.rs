@@ -574,6 +574,37 @@ pub(super) const PARAMS: &[Param] = &[
     },
     Param {
         family: "gemm_i8cm_kq",
+        name: "cm8",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc: "the 8x8x32 int8 cooperative-matrix prefill GEMM for Q4_K weights \
+              (native_gemm_i8cm_q4k_cm8, and native_gemm_i8cm_q4k_cm8_lo for the two \
+              activation codes of gemm.mmq_lo@q4_k) on a device whose int8 tile it is and that \
+              can pin a subgroup of 8 (Intel DG2/Alchemist XMX under Mesa ANV; still needs its \
+              init-time layout check). Off where the prefill is float (no int8 dot, or \
+              linear.lineup = float), with gemm.quant_coopmat off, and for a grid under \
+              gemm_i8cm_kq.cm8_min_grid; every other format keeps its route",
+        rule: "false",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.i8cm_kq_cm8),
+        set: |t, _, v| t.i8cm_kq_cm8 = v.flag(),
+    },
+    Param {
+        family: "gemm_i8cm_kq",
+        name: "cm8_min_grid",
+        kind: Kind::Host,
+        ty: uint(0, 65536),
+        axis: Axis::None,
+        doc: "fewest 64x64 tiles (rows / 64, rounded up, times out_f / 64) for which a Linear \
+              takes gemm_i8cm_kq.cm8; a smaller grid keeps the dp4a tile",
+        rule: "256",
+        default: |_, _| Value::Uint(256),
+        get: |t, _| Value::Uint(t.i8cm_kq_cm8_min_grid as u64),
+        set: |t, _, v| t.i8cm_kq_cm8_min_grid = v.usize(),
+    },
+    Param {
+        family: "gemm_i8cm_kq",
         name: "l_fill_per_cu",
         kind: Kind::Variant,
         ty: uint(0, U32),

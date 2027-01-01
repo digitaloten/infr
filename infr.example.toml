@@ -575,6 +575,13 @@ replay = true # false records no decode replay tape
 # amd-proprietary-i8cm-kq sets true under AMD_PROPRIETARY;
 # amd-proprietary-rdna4-i8cm-kq-off sets false on RDNA4).
 # "gemm_i8cm_kq.enabled" = false
+# 8x8x32 int8 cooperative-matrix prefill GEMM for Q4_K weights on Intel
+# DG2/Alchemist XMX (native_gemm_i8cm_q4k_cm8; needs its init-time layout check,
+# and has no effect where the int8 dot is off). Default: false.
+# "gemm_i8cm_kq.cm8" = false
+# Fewest 64x64 tiles (rows / 64, rounded up, times out_f / 64) for which a Linear
+# takes gemm_i8cm_kq.cm8. Default: 256.
+# "gemm_i8cm_kq.cm8_min_grid" = 256
 # Workgroups per compute unit gemm_i8cm_kq's large 128x128 tile's grid must reach
 # before it takes over the 64x64 tile. Default: 2.
 # "gemm_i8cm_kq.l_fill_per_cu" = 2

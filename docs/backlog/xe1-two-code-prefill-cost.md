@@ -47,6 +47,8 @@ it. If they pass, the PR with the row was asked on #208 to bring:
 A timing on an A770 has been asked for too. It decides whether the row covers
 both cards.
 
-**Other ideas:** `gemm.mmq_wide` off for short prompts with two codes (pp128 on
-E4B, Mesa 25.0.7: 838.6 without it, 814.8 with it); two codes only for the
-formats or layers that need them.
+**Other ideas:** a row for `gemm_i8cm_kq.cm8`, the int8 matrix unit for Q4_K
+with both codes ([`gemm.md`](../kernel-tuning/gemm.md)), which is off by
+default; `gemm.mmq_wide` off for short prompts with two codes (pp128 on E4B,
+Mesa 25.0.7: 838.6 without it, 814.8 with it); two codes only for the formats or
+layers that need them.

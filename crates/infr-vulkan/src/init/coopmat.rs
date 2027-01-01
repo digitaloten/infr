@@ -136,7 +136,9 @@ pub(super) struct CoopmatSubTiers {
 }
 
 /// Pick the f8, f4, bf16 and i8 tiles, and drop them all without the f16 tile. `allow_bf16_8x8`
-/// ([`crate::caps::bf16_coopmat_8x8_allowed`]) admits the 8x8x16 bf16 tile beside the 16x16x16 one.
+/// ([`crate::caps::bf16_coopmat_8x8_allowed`]) admits the 8x8x16 bf16 tile beside the 16x16x16 one,
+/// and `allow_i8_8x8x32` ([`crate::caps::i8_coopmat_8x8x32_allowed`]) the 8x8x32 int8 tile, the one
+/// tier that stays without an f16 tile.
 pub(super) fn select_coopmat_sub_tiers(
     coopmat_configs: &[CoopmatConfig],
     trusted: impl Fn(&&CoopmatConfig) -> bool + Copy,
@@ -144,6 +146,7 @@ pub(super) fn select_coopmat_sub_tiers(
     post_ash: &crate::vkext::PostAshFeatures,
     coopmat_f16: Option<(u32, u32, u32)>,
     allow_bf16_8x8: bool,
+    allow_i8_8x8x32: bool,
 ) -> CoopmatSubTiers {
     let ExtPresence {
         has_f8_ext,
@@ -192,8 +195,8 @@ pub(super) fn select_coopmat_sub_tiers(
     // `shaderBFloat16CooperativeMatrix` enabled on the device, not just a bf16 config in the
     // enumeration.
     .filter(|_| has_bf16_ext && post_ash.bf16_coopmat);
-    // i8 coopmat: configs with SINT8 A AND B operands and a SINT32 result, 16x16x16 only (the shape
-    // every int8 coopmat shader here uses) — same discipline as `coopmat_f16`'s shape selection in
+    // i8 coopmat: configs with SINT8 A AND B operands and a SINT32 result, 16x16x16, or 8x8x32
+    // for `native_gemm_i8cm_q4k_cm8` under `gemm_i8cm_kq.cm8` — same discipline as `coopmat_f16`'s shape selection in
     // `probe_support`. DETECTION ONLY (see the `coopmat_i8` doc comment on `Capabilities`): the
     // standalone `coopmat_int8_test` harness confirmed this exact config (SINT8xSINT8->SINT32,
     // subgroup-pinned 32, A RowMajor/B ColumnMajor) dispatches correctly on this driver, but int8
@@ -205,13 +208,13 @@ pub(super) fn select_coopmat_sub_tiers(
     // Known issue: docs/known-issues.md, "RADV's int8 cooperative matrix hung the GPU".
     let i8c = vk::ComponentTypeKHR::SINT8;
     let i32c = vk::ComponentTypeKHR::SINT32;
-    let coopmat_i8 = crate::caps::select_coopmat_shape(
+    let coopmat_i8 = crate::caps::select_i8_coopmat_shape(
         coopmat_configs
             .iter()
             .filter(trusted)
             .filter(|&&(_, _, _, a, b, _, r, _)| a == i8c && b == i8c && r == i32c)
             .map(|&(m, n, k, ..)| (m, n, k)),
-        false,
+        allow_i8_8x8x32,
     );
 
     // ── force-disable capabilities for fallback-path testing on capable HW ──
@@ -229,19 +232,17 @@ pub(super) fn select_coopmat_sub_tiers(
     // it is false unless a parameter with `_cm8` builds selected that shape in `probe_support`
     // (default OFF: the ext is then NOT enabled, byte-identical to the pre-shape-table behavior
     // there).
-    let has_coop_matrix = coopmat_f16.is_some();
+    // `gemm_i8cm_kq.cm8`'s 8x8x32 int8 tile enables it too, without an f16 tile; the 16x16x16 int8
+    // tile rides the f16 one, as the tiers below do (`caps::mask_coopmat_tiers`).
+    let has_f16_tile = coopmat_f16.is_some();
+    let (has_coop_matrix, coopmat_i8) = crate::caps::mask_coopmat_tiers(coopmat_f16, coopmat_i8);
     // f8 coopmat is a coopmat sub-tier, so dropping coopmat drops it too.
-    let coopmat_f8 = coopmat_f8.filter(|_| has_coop_matrix);
+    let coopmat_f8 = coopmat_f8.filter(|_| has_f16_tile);
     // f4 coopmat: same coopmat sub-tier dependency.
-    let coopmat_f4 = coopmat_f4.filter(|_| has_coop_matrix);
+    let coopmat_f4 = coopmat_f4.filter(|_| has_f16_tile);
     let has_f4_coopmat = coopmat_f4.is_some();
     // bf16 coopmat: same coopmat sub-tier dependency (rides the coopmat device-feature enable).
-    let coopmat_bf16 = coopmat_bf16.filter(|_| has_coop_matrix);
-    // i8 coopmat rides the SAME device feature enable (coopmat_ci is only chained into
-    // device_ci when `has_coop_matrix`) — without it the extension isn't enabled on the
-    // logical device even if int8 configs were enumerated, so this is a real dependency, not
-    // just symmetry with coopmat_f8 above. `!coopmat`/`!f16` drop it too.
-    let coopmat_i8 = coopmat_i8.filter(|_| has_coop_matrix);
+    let coopmat_bf16 = coopmat_bf16.filter(|_| has_f16_tile);
     CoopmatSubTiers {
         has_coop_matrix,
         coopmat_f8,

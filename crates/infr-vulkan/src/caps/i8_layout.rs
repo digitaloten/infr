@@ -163,3 +163,58 @@ pub fn check_i8_coopmat_layout(out: &[i32]) -> Result<I8cmLayout, String> {
         lanes * per_lane,
     ))
 }
+
+// ── the 8x8x32 shape ─────────────────────────────────────────────────────────────────────────────
+
+/// The subgroup size `native_gemm_i8cm_q4k_cm8` is pinned to, and the lanes, rows and columns of
+/// its 8x8 accumulator: each lane owns 8 elements.
+const FRAG_8: usize = 8;
+/// Total i32 words the 8x8x32 probe's output buffer holds.
+pub const FRAG_PROBE_WORDS_8X8: usize = FRAG_PROBE_HEADER + FRAG_8 * FRAG_8;
+
+/// [`frag_probe_inputs`] for the 8x8x32 shape: `(A [8,32] row-major, B [32,8] column-major)` with
+/// `A[r][k] = [1, r, 0…]` and `B[k][c] = [c+1, 8, 0…]`, so `C[r][c] = 8*r + c + 1`, every element
+/// distinct and non-zero.
+pub fn frag_probe_inputs_8x8x32() -> (Vec<i8>, Vec<i8>) {
+    let mut a = vec![0i8; 8 * 32];
+    let mut b = vec![0i8; 8 * 32];
+    for i in 0..8i8 {
+        a[i as usize * 32] = 1;
+        a[i as usize * 32 + 1] = i;
+        b[i as usize * 32] = i + 1;
+        b[i as usize * 32 + 1] = 8;
+    }
+    (a, b)
+}
+
+/// Whether an 8x8x32 probe readback is the one layout `native_gemm_i8cm_q4k_cm8` reads: component
+/// `i` of lane `lane` is `C[i][lane]`, at a subgroup of 8 with 8 components a lane.
+pub fn check_i8_coopmat_layout_8x8x32(out: &[i32]) -> Result<(), String> {
+    if out.len() < FRAG_PROBE_WORDS_8X8 {
+        return Err(format!(
+            "8x8x32 layout probe returned {} words, expected {FRAG_PROBE_WORDS_8X8}",
+            out.len()
+        ));
+    }
+    if (out[0], out[1]) != (FRAG_8 as i32, FRAG_8 as i32) {
+        return Err(format!(
+            "the 8x8x32 layout probe saw {} accumulator elements per lane at a subgroup of {}, \
+             where the kernel is written for {FRAG_8} at {FRAG_8}",
+            out[0], out[1]
+        ));
+    }
+    for lane in 0..FRAG_8 {
+        for i in 0..FRAG_8 {
+            let got = out[FRAG_PROBE_HEADER + lane * FRAG_8 + i];
+            let want = (FRAG_8 * i + lane + 1) as i32;
+            if got != want {
+                return Err(format!(
+                    "lane {lane} accumulator element {i} read back as {got}, not the {want} of \
+                     C[{i}][{lane}]: this driver lays an 8x8 SINT32 accumulator fragment out in a \
+                     way native_gemm_i8cm_q4k_cm8 does not read"
+                ));
+            }
+        }
+    }
+    Ok(())
+}

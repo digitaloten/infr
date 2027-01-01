@@ -57,6 +57,14 @@ const WHOLE: &[Listed] = &[
         "measure_reduction_orders",
     ),
     (
+        "infr-vulkan/src/kq_gemm_tests.rs",
+        "i8cm8_lo_vs_mmq_wide_lo_bench",
+    ),
+    (
+        "infr-vulkan/src/kq_gemm_tests.rs",
+        "q4k_i8cm8_vs_mmq_wide_bench",
+    ),
+    (
         "infr-vulkan/src/recorder/recorder_tests/attention_nc_fa.rs",
         "attention_prefill_nc_fa_bench",
     ),

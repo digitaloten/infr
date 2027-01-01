@@ -532,6 +532,32 @@ pub(super) const INT8: &[Entry] = &[
     // (native_gemm_i8cm_kq.comp; the adapter's `i8cm_kq_choice`). Two tiles per format: `_l`
     // (128 tokens x 128 rows, 512 threads) for grids that fill the device, `_m` (64 x 64,
     // 128 threads) for the narrower ones.
+    // The 8x8x32 Q4_K proof on Intel DG2/Alchemist XMX (`gemm_i8cm_kq.cm8`): the same source's
+    // -DI8CM_8X8X32 body, pinned at subgroup 8 by `Recorder::matmul_i8cm_q4k_cm8`.
+    (
+        "native_gemm_i8cm_kq",
+        "native_gemm_i8cm_q4k_cm8",
+        &[
+            "-DI8CM_8X8X32",
+            "-DFMT_Q4K",
+            "-DTILE_BT=64u",
+            "-DTILE_BW=64u",
+            "-DTILE_BKS=2u",
+        ],
+    ),
+    // Its two-code twin (`gemm.mmq_lo`).
+    (
+        "native_gemm_i8cm_kq",
+        "native_gemm_i8cm_q4k_cm8_lo",
+        &[
+            "-DI8CM_8X8X32",
+            "-DFMT_Q4K",
+            "-DACT_LO",
+            "-DTILE_BT=64u",
+            "-DTILE_BW=64u",
+            "-DTILE_BKS=2u",
+        ],
+    ),
     (
         "native_gemm_i8cm_kq",
         "native_gemm_i8cm_q4k_l",

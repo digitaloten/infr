@@ -704,6 +704,104 @@ for `Q4_K` where no warp tile fits); for `Q8_0`, `gemm_f8cm.enabled` and
   2048-wide projections `103.6` vs `101.5 us`; `ffn_down` `347.6`/`304.7` vs
   `354.7`/`298.8 us` (`Q6_K`/`Q4_K`); 1024-wide K/V `101.4` vs `64.2 us`.
 
+### `gemm_i8cm_kq.cm8` and `gemm_i8cm_kq.cm8_min_grid`
+
+- **`gemm_i8cm_kq.cm8`:** `bool`, default `false`. No table row sets it.
+
+Sends Q4_K prefill Linears to `native_gemm_i8cm_q4k_cm8`, the `-DI8CM_8X8X32`
+build of `native_gemm_i8cm_kq.comp`, on a device whose trusted int8
+cooperative-matrix tile is 8x8x32 and that can pin a subgroup of 8 (Intel
+DG2/Alchemist XMX under Mesa ANV). With `gemm.mmq_lo@q4_k` on it takes the
+two-code build (`native_gemm_i8cm_q4k_cm8_lo`), which runs both codes through
+one integer accumulator, `code1 * 254 + code2`, exact in f32 for a block.
+
+- **Shapes:** an input width and a weight offset of whole 256-element
+  superblocks, and an output width of whole 64-row tiles. It reads the weight by
+  address, so a streamed weight takes it too; a weight past the u32 addressing
+  cap keeps its route. Every other Linear and format keeps its route.
+- **Off where the prefill is float:** without the int8 dot
+  (`kernels.vulkan.i8_dot` off, or a device that lacks it) or with
+  `linear.lineup = float`, although the kernel does not use the dot: the other
+  formats are int8 through it alone, and the prefill would mix data types.
+  `gemm.quant_coopmat` off declines it as well.
+- **Layout probe:** a known product runs at init. Where the driver lays the
+  accumulator out differently the kernel stays off, with an error in the log.
+- It goes ahead of `gemm.cm8` where both are on, and needs neither that
+  parameter nor an f16 tile.
+
+Kernel alone on an Arc A750 (Mesa ANV 26.3.3, 2027-01-01), two codes, against
+the 128x64 two-code `gemm.mmq_wide` tile this card's rows select, medians of
+`i8cm8_lo_vs_mmq_wide_lo_bench`:
+
+| `m`  | `in_f` x `out_f` | wide tile, us | 8x8x32, us | speedup |
+| ---- | ---------------- | ------------- | ---------- | ------- |
+| 512  | 2048 x 1024      | 1005.0        | 508.0      | 1.98    |
+| 512  | 2048 x 2048      | 1037.2        | 636.1      | 1.63    |
+| 512  | 6144 x 2048      | 1649.3        | 1382.0     | 1.19    |
+| 512  | 2048 x 12288     | 2551.0        | 1855.9     | 1.37    |
+| 1024 | 2048 x 1024      | 568.5         | 452.0      | 1.26    |
+| 1024 | 2048 x 12288     | 5045.2        | 3636.6     | 1.39    |
+
+Prompt speed on the same card (Mesa ANV 26.3.3, 2027-01-02, under `gatr perf`),
+t/s, all `Q4_K_M`, release build of `694e223e8` (`measured/int8-cm8-1`) with
+`gemm_i8cm_kq.cm8` off and on, `cm8_min_grid=128` in both and the row's two
+codes (`gemm.mmq_lo`), beside llama.cpp `5090ef2882aa`. Two rounds of each, in
+the order off, on, llama.cpp, llama.cpp, on, off at depth 0 and llama.cpp, off,
+on, on, off, llama.cpp at depth, where infr pauses before each repetition as
+long as llama.cpp's cache restore takes (`--rep-pause-ms`), so both start cold.
+The first repetition of every round is dropped; infr's two rounds lie within
+1.2% in every cell, llama.cpp's within 3.6% but for `gemma-4-E2B-it` `pp512@d0`
+(8.9%):
+
+| Model          | Shape          | off   | on    | on/off | llama.cpp | on/llama.cpp |
+| -------------- | -------------- | ----- | ----- | ------ | --------- | ------------ |
+| Qwen3-8B       | `pp512@d0`     | 598.9 | 780.2 | 1.303  | 900.0     | 0.867        |
+| Qwen3-8B       | `pp2048@d0`    | 591.3 | 776.7 | 1.314  | 852.6     | 0.911        |
+| Qwen3-8B       | `pp512@d16384` | 290.4 | 320.9 | 1.105  | 377.3     | 0.851        |
+| Qwen3-1.7B     | `pp512@d0`     | 2,664 | 3,222 | 1.209  | 3,608     | 0.893        |
+| Qwen3-1.7B     | `pp2048@d0`    | 2,624 | 3,252 | 1.239  | 3,226     | 1.008        |
+| Qwen3-1.7B     | `pp512@d16384` | 862.6 | 895.3 | 1.038  | 818.2     | 1.094        |
+| Qwen3-1.7B     | `pp512@d32768` | 503.6 | 515.8 | 1.024  | 457.6     | 1.127        |
+| Qwen3-0.6B     | `pp512@d0`     | 6,243 | 7,253 | 1.162  | 7,639     | 0.950        |
+| Qwen3-0.6B     | `pp2048@d0`    | 6,278 | 6,863 | 1.093  | 6,055     | 1.133        |
+| Qwen3-0.6B     | `pp512@d16384` | 1,037 | 1,058 | 1.020  | 923.6     | 1.146        |
+| Qwen3-0.6B     | `pp512@d32768` | 559.6 | 565.0 | 1.010  | 494.8     | 1.142        |
+| gemma-3-1b-it  | `pp512@d0`     | 4,529 | 4,815 | 1.063  | 5,027     | 0.958        |
+| gemma-3-1b-it  | `pp2048@d0`    | 5,492 | 5,843 | 1.064  | 4,635     | 1.261        |
+| gemma-3-1b-it  | `pp512@d16384` | 3,180 | 3,300 | 1.038  | 2,812     | 1.174        |
+| gemma-3-1b-it  | `pp512@d32768` | 2,491 | 2,575 | 1.033  | 2,000     | 1.287        |
+| Qwen3.5-0.8B   | `pp512@d0`     | 5,095 | 5,305 | 1.041  | 5,232     | 1.014        |
+| Qwen3.5-0.8B   | `pp2048@d0`    | 5,101 | 5,354 | 1.050  | 5,236     | 1.023        |
+| Qwen3.5-0.8B   | `pp512@d16384` | 2,435 | 2,471 | 1.015  | 1,684     | 1.467        |
+| Qwen3.5-0.8B   | `pp512@d32768` | 1,596 | 1,618 | 1.014  | 974.5     | 1.660        |
+| gemma-4-E2B-it | `pp512@d0`     | 1,717 | 1,954 | 1.138  | 4,625     | 0.422        |
+| gemma-4-E2B-it | `pp2048@d0`    | 1,830 | 2,178 | 1.190  | 4,826     | 0.451        |
+| gemma-4-E2B-it | `pp512@d16384` | 651.0 | 672.6 | 1.033  | 1,670     | 0.403        |
+| gemma-4-E2B-it | `pp512@d32768` | 372.2 | 380.8 | 1.023  | 1,006     | 0.379        |
+
+Accuracy on the same card, the parameter off and on with `cm8_min_grid=0`, so
+that every Linear it fits takes the kernel (`65dbf2a1a`, a commit on the
+contributor's fork, not in this repo): `gpu_seam_tolerance_qwen3`,
+`gpu_seam_tolerance_qwen3_1_7b`, `gpu_seam_tolerance_gemma3`,
+`gpu_deep_tolerance_qwen3` and `gpu_deep_tolerance_gemma3` pass both ways. Worst
+KL of the shipped run (`gpu`) against the CPU reference at 16,384 tokens, off to
+on: Qwen3-0.6B prefill 9.4e-5 to 4.6e-5 and decode 1.8e-3 to 4.1e-3 (limit
+4.0e-2), gemma-3-1b prefill 4.7e-5 to 2.0e-5 and decode 3.4e-3 to 5.5e-3 (limit
+2.0e-1). The decode kernels are the same in both; the decode reads the cache the
+prefill wrote.
+
+Tried and not kept: a Q6_K build, whose two scales a block cost two
+multiplications a code (6144x2048 at `m` 512 took 2197 us against 1719), and
+loading both weight fragments once ahead of the token loop, which Mesa ANV
+26.3.3 compiles to the same instructions.
+
+- **`gemm_i8cm_kq.cm8_min_grid`:** `0..=65536`, default `256`. The fewest 64x64
+  tiles (rows / 64, rounded up, times output width / 64) for which a Linear
+  takes the kernel. With one code, in profiles of Qwen3-1.7B and Qwen3-8B
+  (`INFR_PROF_OPS=1`, 2026-12-26), the two shapes of 128 tiles lost to the wide
+  tile (0.91 and 0.97 times its speed) and the fourteen of 256 or more won (1.03
+  to 1.42). With two codes the shape of 128 tiles wins (the first row above).
+
 ### `gemm_bf16cm.enabled`, `gemm_f8cm.enabled`, `gemm_f8cm.coopmat2`
 
 - **`gemm_bf16cm.enabled`:** `bool`, default `false`. Opt-in native bfloat16

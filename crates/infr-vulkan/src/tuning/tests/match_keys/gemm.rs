@@ -954,3 +954,19 @@ fn gemm_float_cm8_defaults_off_takes_overrides_and_its_bf16_tile_is_a_tier_of_it
     let full = with_tile(COOPMAT_TILE_16);
     assert!(full.bf16_coopmat() && !full.bf16_coopmat_8x8());
 }
+
+/// `gemm_i8cm_kq.cm8` is off on every fixture, and `INFR_TUNE` sets it either way without moving
+/// the 16x16x16 tier's `gemm_i8cm_kq.enabled`.
+#[test]
+fn gemm_i8cm_kq_cm8_defaults_off_and_takes_overrides() {
+    for (id, _) in fixtures() {
+        assert!(!fixture_tuning(&id).i8cm_kq_cm8, "{id}");
+    }
+    let arc = "intel-arc-a770-anv";
+    let on = fixture_tuning_env(arc, &[("INFR_TUNE", "gemm_i8cm_kq.cm8=true")]);
+    assert!(on.i8cm_kq_cm8 && !on.i8cm_kq_enabled);
+    assert!(!fixture_tuning_env(arc, &[("INFR_TUNE", "gemm_i8cm_kq.cm8=false")]).i8cm_kq_cm8);
+    assert_eq!(on.i8cm_kq_cm8_min_grid, 256);
+    let low = fixture_tuning_env(arc, &[("INFR_TUNE", "gemm_i8cm_kq.cm8_min_grid=8")]);
+    assert_eq!(low.i8cm_kq_cm8_min_grid, 8);
+}
