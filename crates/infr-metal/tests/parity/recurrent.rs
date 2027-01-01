@@ -216,6 +216,109 @@ fn deltanet_multirow_case(rows: usize, kd: usize) {
     );
 }
 
+#[test]
+#[ignore = "requires a Metal GPU"]
+fn deltanet_partial_threadgroup_vd_matches_reference() {
+    for vd in [12usize, 20] {
+        for rows in [1usize, 12] {
+            deltanet_shaped_case(rows, 4, 2, 64, vd, false, false);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Metal GPU"]
+fn deltanet_all_kpl_strided_and_grouped_match_reference() {
+    for kd in [32usize, 64, 128, 256] {
+        for rows in [1usize, 5, 9] {
+            deltanet_shaped_case(rows, 4, 2, kd, 20, true, true);
+        }
+    }
+}
+
+fn deltanet_shaped_case(
+    rows: usize,
+    nv: usize,
+    nk: usize,
+    kd: usize,
+    vd: usize,
+    grouped_heads: bool,
+    strided: bool,
+) {
+    let mut g = Graph::new();
+    let base_row = 2 * nk * kd + nv * vd;
+    let src_stride = if strided { base_row + 3 } else { 0 };
+    let (q, k, v, bound_qkv) = if strided {
+        let mut packed = vec![0.0f32; rows * src_stride];
+        let q_raw = rand_f32(rows * nk * kd, 400 + kd as u64);
+        let k_raw = rand_f32(rows * nk * kd, 410 + kd as u64);
+        let v_raw = rand_f32(rows * nv * vd, 420 + kd as u64);
+        for t in 0..rows {
+            let r = t * src_stride;
+            packed[r..r + nk * kd].copy_from_slice(&q_raw[t * nk * kd..(t + 1) * nk * kd]);
+            packed[r + nk * kd..r + 2 * nk * kd]
+                .copy_from_slice(&k_raw[t * nk * kd..(t + 1) * nk * kd]);
+            packed[r + 2 * nk * kd..r + base_row]
+                .copy_from_slice(&v_raw[t * nv * vd..(t + 1) * nv * vd]);
+        }
+        let qkv = g.input(TensorDesc::new(vec![rows, src_stride], DType::F32));
+        (qkv, qkv, qkv, vec![(qkv, f32_bytes(&packed))])
+    } else {
+        let q = g.input(TensorDesc::new(vec![rows, nk * kd], DType::F32));
+        let k = g.input(TensorDesc::new(vec![rows, nk * kd], DType::F32));
+        let v = g.input(TensorDesc::new(vec![rows, nv * vd], DType::F32));
+        (
+            q,
+            k,
+            v,
+            vec![
+                (q, f32_bytes(&rand_f32(rows * nk * kd, 400 + kd as u64))),
+                (k, f32_bytes(&rand_f32(rows * nk * kd, 410 + kd as u64))),
+                (v, f32_bytes(&rand_f32(rows * nv * vd, 420 + kd as u64))),
+            ],
+        )
+    };
+    let b = g.input(TensorDesc::new(vec![rows, nv], DType::F32));
+    let a = g.input(TensorDesc::new(vec![rows, nv], DType::F32));
+    let a_coef = g.weight(TensorDesc::new(vec![nv], DType::F32));
+    let dt_bias = g.weight(TensorDesc::new(vec![nv], DType::F32));
+    let state = g.input(TensorDesc::new(vec![nv * kd * vd], DType::F32));
+    let dst = g.output(TensorDesc::new(vec![rows, nv * vd], DType::F32));
+    g.push(Op::DeltaNet {
+        q,
+        k,
+        v,
+        b,
+        a,
+        a_coef,
+        dt_bias,
+        state,
+        dst,
+        rows: rows as u32,
+        n_vhead: nv as u32,
+        n_khead: nk as u32,
+        head_k: kd as u32,
+        head_v: vd as u32,
+        eps: 1e-6,
+        grouped_heads,
+        src_stride: src_stride as u32,
+    });
+    let mut bound = bound_qkv;
+    bound.extend([
+        (b, f32_bytes(&rand_f32(rows * nv, 430 + rows as u64))),
+        (a, f32_bytes(&rand_f32(rows * nv, 440 + rows as u64))),
+        (a_coef, f32_bytes(&rand_f32(nv, 450))),
+        (dt_bias, f32_bytes(&rand_f32(nv, 460))),
+        (state, f32_bytes(&rand_f32(nv * kd * vd, 470 + vd as u64))),
+    ]);
+    let reads = [(dst, rows * nv * vd), (state, nv * kd * vd)];
+    let cpu = run_multi(&CpuBackend::new(), &g, &bound, &reads);
+    let mtl = run_multi(&MetalBackend::new().expect("metal"), &g, &bound, &reads);
+    let label = format!("r={rows} kd={kd} vd={vd} grp={grouped_heads} str={src_stride}");
+    assert_close(&cpu[0], &mtl[0], 1e-4, &format!("deltanet dst ({label})"));
+    assert_close(&cpu[1], &mtl[1], 1e-4, &format!("deltanet state ({label})"));
+}
+
 // Multi-row conv: the rolling state shifts once per row and survives to the next.
 #[test]
 #[ignore = "requires a Metal GPU"]
