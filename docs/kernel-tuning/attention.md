@@ -320,13 +320,28 @@ at `attn_flash.min_kv_deep+` keys. Measured on Raphael iGPU (Mesa 26.3.1 RADV,
 
 ### `attn_nc_fa.min_query_elems`
 
-- **Type / default:** `0..=usize::MAX`, default `0` (no such floor).
+- **Type / default:** `0..=usize::MAX`, default `0` (no such floor); `49152` on
+  discrete Intel Xe1 ANV (`intel-xe1-discrete-nc-fa-query-elems`).
 
 Fewest `query rows * query heads * head dim` that take `attn_nc_fa` or
 `attn_flash_cm8` below 64 query rows at `attn_flash.min_kv_deep+` keys, beside
 `attn_nc_fa.min_head_rows`. A flash launch of few rows leaves most of a large
 GPU idle, and how few is too few follows the query work, not the KV heads: a
 head count or head dim twice as large reaches the same point at half the rows.
+
+Measured on an Arc A750 (Mesa 26.3.3 ANV, `Q4_K_M`) at 16,384 keys, split-K
+against the flash kernel, over 35 cells of Qwen3-0.6B, Qwen3-1.7B, Qwen3-8B,
+ERNIE-4.5-0.3B, Qwen3.5-0.8B, LFM3-1.7B and gemma-3-1b: split-K wins every cell
+of up to 40,960 query elements (`1.04x` to `2.98x`), the two are about even at
+49,152 (`0.94x` to `1.08x`), and flash wins from 65,536. With the floor at
+49,152, the cells below it gain `1.19x` to `3.22x` at 8,192 to 32,768 keys
+(Qwen3-0.6B `pp16@d16384` `95.1` -> `153.6 t/s`), and those at or above it keep
+their kernel. It leaves a little behind at 49,152 itself: `1.08x` on Qwen3-8B
+`pp12` and `1.04x` on gemma-3-1b `pp48`.
+
+Why the point sits there is a hypothesis, not a measurement: 49,152 query
+elements would be six full flash tiles, too few to keep the card busy. No
+counter was read to confirm it. No other discrete Xe1 card was measured.
 
 ### `attn_canvas.chunks`
 

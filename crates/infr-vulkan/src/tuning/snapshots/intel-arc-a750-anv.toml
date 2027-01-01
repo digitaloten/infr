@@ -1,6 +1,6 @@
 device = "Intel(R) Arc(tm) A750 Graphics (DG2) (IntelXe1, INTEL_OPEN_SOURCE_MESA)"
 match = "vendor=intel arch=IntelXe1 driver=INTEL_OPEN_SOURCE_MESA integrated=false device_id=0x56a1 cu=28 subgroup=8-32 driver_version=0x6803003"
-hash = "17e69c47"
+hash = "f85c930e"
 rows = [
   "intel-xe1-discrete-no-dp4a-kq [class row, contributor] sets gemm.dp4a_kq",
   "intel-xe1-discrete-gemm-mmq-wide [class row, contributor] sets gemm.mmq_wide",
@@ -10,6 +10,7 @@ rows = [
   "intel-xe1-discrete-attn-mrows [class row, contributor] sets attn_mrows.min_kv, attn_mrows.min_rows, attn_mrows.subgroup",
   "intel-xe1-discrete-gemm-mmq-wide-min-m [class row, contributor] sets gemm.mmq_wide_min_m",
   "intel-xe1-discrete-attn-flash-cm8 [class row, contributor] sets attn_flash.cm8",
+  "intel-xe1-discrete-nc-fa-query-elems [class row, contributor] sets attn_nc_fa.min_query_elems",
 ]
 
 [params]
@@ -158,7 +159,7 @@ rows = [
 "attn_nc_fa.rows" = { value = "32", source = "default" }
 "attn_nc_fa.canvas_tile" = { value = "false", source = "default" }
 "attn_nc_fa.min_head_rows" = { value = "24", source = "default" }
-"attn_nc_fa.min_query_elems" = { value = "0", source = "default" }
+"attn_nc_fa.min_query_elems" = { value = "49152", source = "row intel-xe1-discrete-nc-fa-query-elems" }
 "attn_split.target_chunks" = { value = "32", source = "fixed" }
 "attn_split.min_chunk" = { value = "64", source = "fixed" }
 "attn_split.decode_min_chunk" = { value = "64", source = "default" }

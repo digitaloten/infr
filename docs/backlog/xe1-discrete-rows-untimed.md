@@ -49,3 +49,13 @@ above:
   against default tuning.
 
 Untimed for that row on the A750 itself: files other than `Q4_K_M`.
+
+The short-prefill row `intel-xe1-discrete-nc-fa-query-elems`
+(`attn_nc_fa.min_query_elems`) matches the same cards and was timed on the A750
+only. On another card, besides the gates above:
+
+- Speed: `-p 8 -n 0 -d D -r 3` and `-p 16 -n 0 -d D -r 3` at `D` = `8192`,
+  `16384` and `32768` on Qwen3-0.6B and Qwen3-1.7B with
+  `INFR_TUNE=attn_nc_fa.min_query_elems=0` against default tuning. A card with
+  more Xe-cores may want a higher floor: compare `49152` with `65536` at `-p 24`
+  on Qwen3-0.6B.
