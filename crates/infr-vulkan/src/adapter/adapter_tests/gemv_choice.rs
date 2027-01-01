@@ -1013,8 +1013,9 @@ fn mmv_q4k_packed_meta_default_and_overrides() {
 
 /// Lowers a Q8_0 `Linear` of 16 outputs (Qwen3.5's `ssm_alpha`) at 34 and 33 rows and reads
 /// back the dispatches the recorder was asked for: with `mmv_mrow.untiled_int8` on, the row-tile
-/// build of the int8 multi-row GEMV runs once, over a grid of two full 16-row tiles and a short
-/// one; with it off, no such dispatch is recorded. The route is the `Linear`'s own lowering, so a
+/// build of the int8 multi-row GEMV runs once, its two-code twin where `gemm.mmq_lo` is on,
+/// over a grid of two full 16-row tiles and a short one; with it off, no such dispatch is
+/// recorded. The route is the `Linear`'s own lowering, so a
 /// predicate that returns no chunk fails here, not only in `untiled_int8_chunk`'s tests.
 #[test]
 #[ignore = "requires a Vulkan GPU with an accelerated int8 dot"]
@@ -1025,7 +1026,7 @@ fn an_untiled_q8_linear_dispatches_the_int8_gemv_once() {
         .collect();
     let wq = q8_0(&w);
     let x: Vec<f32> = (0..34 * in_f).map(|i| (i as f32 * 0.013).cos()).collect();
-    for untiled_int8 in [true, false] {
+    for (untiled_int8, codes) in [(true, 1), (true, 2), (false, 1), (false, 2)] {
         let mut cfg = crate::test_config();
         cfg.kernels.vulkan.tune.pin("mmv_mrow.min_elems", "0");
         cfg.kernels.vulkan.tune.pin("mmv_mrow.min_m", "2");
@@ -1036,6 +1037,10 @@ fn an_untiled_q8_linear_dispatches_the_int8_gemv_once() {
             "mmv_mrow.untiled_int8",
             if untiled_int8 { "true" } else { "false" },
         );
+        cfg.kernels
+            .vulkan
+            .tune
+            .pin("gemm.mmq_lo", if codes == 2 { "true" } else { "false" });
         let Some(be_) =
             infr_testkit::gpu_or_skip_noted(VulkanBackend::new_with(std::sync::Arc::new(cfg)))
         else {
@@ -1082,8 +1087,13 @@ fn an_untiled_q8_linear_dispatches_the_int8_gemv_once() {
                 continue;
             }
             // Three tiles of 16 outputs, two to a workgroup.
-            let want = ("native_mmv_mrow_q8_0_m16_rt", [3 * 8, 1, 1]);
-            assert_eq!(got, [&want], "m = {m}");
+            let name = if codes == 2 {
+                "native_mmv_mrow_q8_0_m16_rt_lo"
+            } else {
+                "native_mmv_mrow_q8_0_m16_rt"
+            };
+            let want = (name, [3 * 8, 1, 1]);
+            assert_eq!(got, [&want], "m = {m}, {codes} codes");
         }
     }
 }
