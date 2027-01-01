@@ -693,6 +693,56 @@ for `Q4_K` where no warp tile fits); for `Q8_0`, `gemm_f8cm.enabled` and
   2048-wide projections `103.6` vs `101.5 us`; `ffn_down` `347.6`/`304.7` vs
   `354.7`/`298.8 us` (`Q6_K`/`Q4_K`); 1024-wide K/V `101.4` vs `64.2 us`.
 
+### `gemm_i8cm_kq.cm8` and `gemm_i8cm_kq.cm8_min_grid`
+
+- **`gemm_i8cm_kq.cm8`:** `bool`, default `false`. No table row sets it.
+
+Sends Q4_K prefill Linears to `native_gemm_i8cm_q4k_cm8`, the `-DI8CM_8X8X32`
+build of `native_gemm_i8cm_kq.comp`, on a device whose trusted int8
+cooperative-matrix tile is 8x8x32 and that can pin a subgroup of 8 (Intel
+DG2/Alchemist XMX under Mesa ANV). With `gemm.mmq_lo@q4_k` on it takes the
+two-code build (`native_gemm_i8cm_q4k_cm8_lo`), which runs both codes through
+one integer accumulator, `code1 * 254 + code2`, exact in f32 for a block.
+
+- **Shapes:** an input width and a weight offset of whole 256-element
+  superblocks, and an output width of whole 64-row tiles. It reads the weight by
+  address, so a streamed weight takes it too; a weight past the u32 addressing
+  cap keeps its route. Every other Linear and format keeps its route.
+- **Off where the prefill is float:** without the int8 dot
+  (`kernels.vulkan.i8_dot` off, or a device that lacks it) or with
+  `linear.lineup = float`, although the kernel does not use the dot: the other
+  formats are int8 through it alone, and the prefill would mix data types.
+  `gemm.quant_coopmat` off declines it as well.
+- **Layout probe:** a known product runs at init. Where the driver lays the
+  accumulator out differently the kernel stays off, with an error in the log.
+- It goes ahead of `gemm.cm8` where both are on, and needs neither that
+  parameter nor an f16 tile.
+
+Kernel alone on an Arc A750 (Mesa ANV 26.3.3, 2027-01-01), two codes, against
+the 128x64 two-code `gemm.mmq_wide` tile this card's rows select, medians of
+`i8cm8_lo_vs_mmq_wide_lo_bench`:
+
+| `m`  | `in_f` x `out_f` | wide tile, us | 8x8x32, us | speedup |
+| ---- | ---------------- | ------------- | ---------- | ------- |
+| 512  | 2048 x 1024      | 1005.0        | 508.0      | 1.98    |
+| 512  | 2048 x 2048      | 1037.2        | 636.1      | 1.63    |
+| 512  | 6144 x 2048      | 1649.3        | 1382.0     | 1.19    |
+| 512  | 2048 x 12288     | 2551.0        | 1855.9     | 1.37    |
+| 1024 | 2048 x 1024      | 568.5         | 452.0      | 1.26    |
+| 1024 | 2048 x 12288     | 5045.2        | 3636.6     | 1.39    |
+
+Tried and not kept: a Q6_K build, whose two scales a block cost two
+multiplications a code (6144x2048 at `m` 512 took 2197 us against 1719), and
+loading both weight fragments once ahead of the token loop, which Mesa ANV
+26.3.3 compiles to the same instructions.
+
+- **`gemm_i8cm_kq.cm8_min_grid`:** `0..=65536`, default `256`. The fewest 64x64
+  tiles (rows / 64, rounded up, times output width / 64) for which a Linear
+  takes the kernel. With one code, in profiles of Qwen3-1.7B and Qwen3-8B
+  (`INFR_PROF_OPS=1`, 2026-12-26), the two shapes of 128 tiles lost to the wide
+  tile (0.91 and 0.97 times its speed) and the fourteen of 256 or more won (1.03
+  to 1.42). With two codes the shape of 128 tiles wins (the first row above).
+
 ### `gemm_bf16cm.enabled`, `gemm_f8cm.enabled`, `gemm_f8cm.coopmat2`
 
 - **`gemm_bf16cm.enabled`:** `bool`, default `false`. Opt-in native bfloat16

@@ -617,6 +617,34 @@ native_gemm_i8cm_q4_1_m_res_gfx12
   1 type float16_t
   1 type int16_t
 
+native_gemm_i8cm_q4k_cm8
+  1 call unpackHalf2x16
+  1 const BK_STEP=2u
+  1 const BT=64u
+  1 const BW=64u
+  1 const CM_K=32u
+  1 const FRAG=8u
+  1 const KSCALES=1u
+  1 const SB_WORDS=36u
+  2 coopmat int
+  2 coopmat int8_t
+  1 type float16_t
+  1 type int16_t
+
+native_gemm_i8cm_q4k_cm8_lo
+  1 call unpackHalf2x16
+  1 const BK_STEP=2u
+  1 const BT=64u
+  1 const BW=64u
+  1 const CM_K=32u
+  1 const FRAG=8u
+  1 const KSCALES=1u
+  1 const SB_WORDS=36u
+  2 coopmat int
+  3 coopmat int8_t
+  1 type float16_t
+  1 type int16_t
+
 native_gemm_i8cm_q4k_l
 native_gemm_i8cm_q4k_l_gfx12
 native_gemm_i8cm_q4k_l_res

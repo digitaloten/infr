@@ -485,6 +485,7 @@ fn fused_indexer_mask_stretches_lidx_scratch_through_the_absorbed_topk_mask() {
         max_x: 65535,
         i8_coopmat_ready: false,
         i8cm_kq_ready: false,
+        i8cm_kq_cm8_ready: false,
         rmsnorm_q8_ok: true,
         rmsnorm_wide_q8_ok: true,
         rmsnorm_gate_q8_ok: true,

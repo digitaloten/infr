@@ -1186,6 +1186,37 @@ pub fn native_gemm_warp_cm8_build_spv(
     })
 }
 
+/// The 8x8x32 int8 cooperative-matrix Q4_K GEMM (Intel DG2/Alchemist XMX): the `-DI8CM_8X8X32`
+/// build of `native_gemm_i8cm_kq.comp`, one 64x64 tile at a pinned subgroup of 8, dispatched under
+/// `gemm_i8cm_kq.cm8` once the layout probe armed it (`VulkanBackend::i8cm_kq_cm8_ready`).
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub fn native_gemm_i8cm_q4k_cm8_spv() -> (&'static str, &'static [u32]) {
+    const NAME: &str = "native_gemm_i8cm_q4k_cm8";
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    let spv = S.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/native_gemm_i8cm_q4k_cm8.spv"
+        )))
+    });
+    (NAME, spv.as_slice())
+}
+
+/// The two-code (`-DACT_LO`, `gemm.mmq_lo`) twin of [`native_gemm_i8cm_q4k_cm8_spv`]: both
+/// activation codes run through one integer accumulator against weights staged once.
+#[cfg_attr(feature = "profile", infr_prof::instrument)]
+pub fn native_gemm_i8cm_q4k_cm8_lo_spv() -> (&'static str, &'static [u32]) {
+    const NAME: &str = "native_gemm_i8cm_q4k_cm8_lo";
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    let spv = S.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/native_gemm_i8cm_q4k_cm8_lo.spv"
+        )))
+    });
+    (NAME, spv.as_slice())
+}
+
 /// Residual-epilogue (`-DUSE_RES`) twin of [`native_gemm_warp_cm8_build_spv`]: the same
 /// resident-only `_cm8` warptile reading the fused `Linear+Add` residual and adding it to `c`.
 #[cfg_attr(feature = "profile", infr_prof::instrument)]

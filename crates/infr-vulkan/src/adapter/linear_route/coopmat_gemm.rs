@@ -114,16 +114,27 @@ fn gemm_eligibility(c: &QuantCall<'_, '_>) -> GemmEligibility {
     }
 }
 
+/// The 8-lane matrix tile (Intel DG2/Alchemist XMX) that takes a Linear ahead of every other branch
+/// of [`coopmat_gemm`].
+#[derive(Clone, Copy)]
+pub(super) enum Cm8Tile {
+    /// The 8x8x32 int8 tile, for Q4_K (`gemm_i8cm_kq.cm8`).
+    Int8,
+    /// The 8x8x16 bf16 tile, for BF16 (`gemm.float_cm8`).
+    Bf16,
+    /// The 8x8x16 f16 tile's quantized `_cm8` builds (`gemm.cm8`), for a resident weight.
+    Warp,
+}
+
 /// The coopmat tiled prefill GEMM tier: which kernel, in the order its conditions are tried,
 /// recorded into a padded destination (`with_padded_dst`).
 pub(super) fn coopmat_gemm(
     c: QuantCall<'_, '_>,
-    cm8_ok: bool,
-    bf16_cm8_ok: bool,
+    cm8: Option<Cm8Tile>,
     pool: &mut ScratchPool,
     mmv_memo: &mut Option<MmvMemo>,
 ) -> Result<bool> {
-    coopmat_gemm_inner(c, cm8_ok, bf16_cm8_ok, None, pool, mmv_memo)
+    coopmat_gemm_inner(c, cm8, None, pool, mmv_memo)
 }
 
 /// Fused `Linear+Add` coopmat prefill GEMM: the selected coopmat route with its `-DUSE_RES`
@@ -150,6 +161,7 @@ pub(in crate::adapter) fn coopmat_gemm_fused(
         out_f,
         ..
     } = c;
+    let cm8 = cm8_ok.then_some(Cm8Tile::Warp);
     let el = gemm_eligibility(&c);
     // A direct `out` (an Internal `dst` written in place) must not alias a buffer the fused
     // epilogue reads before writing, or the GEMM overwrites its own operands.
@@ -160,8 +172,7 @@ pub(in crate::adapter) fn coopmat_gemm_fused(
             if out_overlaps(residual) || out_overlaps(xb) {
                 return Ok(false);
             }
-            return coopmat_gemm_inner(c, cm8_ok, false, Some(residual), pool, mmv_memo)
-                .map(|_| true);
+            return coopmat_gemm_inner(c, cm8, Some(residual), pool, mmv_memo).map(|_| true);
         }
         if el.f8cm_ok || el.i8cm_ok || el.bf16cm_ok {
             return Ok(false);
@@ -203,13 +214,12 @@ pub(in crate::adapter) fn coopmat_gemm_fused(
             return Ok(false);
         }
     }
-    coopmat_gemm_inner(c, cm8_ok, false, Some(residual), pool, mmv_memo).map(|_| true)
+    coopmat_gemm_inner(c, cm8, Some(residual), pool, mmv_memo).map(|_| true)
 }
 
 fn coopmat_gemm_inner(
     c: QuantCall<'_, '_>,
-    cm8_ok: bool,
-    bf16_cm8_ok: bool,
+    cm8: Option<Cm8Tile>,
     residual: Option<&dyn Buffer>,
     pool: &mut ScratchPool,
     mmv_memo: &mut Option<MmvMemo>,
@@ -236,12 +246,26 @@ fn coopmat_gemm_inner(
         let el = gemm_eligibility(&c);
         // The tiers below that bind the weight buffer run only on a resident weight.
         let bound = |ok: bool| w.buffer.filter(|_| ok);
-        if bf16_cm8_ok {
+        if let Some(Cm8Tile::Int8) = cm8 {
+            // The 8x8x32 int8 tile (`gemm_i8cm_kq.cm8`), by address. First, so that the parameter
+            // decides a Q4_K Linear even with `gemm.cm8` on.
+            let lo = be_.tuning().gemm_mmq_lo(dt);
+            let (q8, second) = quant_mmq_padded(c, lo, pool, mmv_memo)?;
+            let [q, d, s] = [&q8.qa, &q8.dact, &q8.sact].map(|b| pool[b].as_ref());
+            match second {
+                Some([ql, sl]) => {
+                    let codes = [q, d, s, pool[&ql].as_ref(), pool[&sl].as_ref()];
+                    rec.matmul_i8cm_q4k_cm8_lo(codes, w.addr, w_off, out, m, in_f, out_f);
+                }
+                None => rec.matmul_i8cm_q4k_cm8(q, d, s, w.addr, w_off, out, m, in_f, out_f),
+            }
+            Ok(false)
+        } else if let Some(Cm8Tile::Bf16) = cm8 {
             // The 8x8x16 bf16 tile (`gemm.float_cm8`), which reads the weight by address, so a
             // streamed one takes it too. Like the arm below it excludes every 16x16x16 branch.
             rec.matmul_float_cm8_at(dt, xb, w.addr, w_off, out, m, in_f, out_f);
             Ok(false)
-        } else if let Some(wb) = bound(cm8_ok) {
+        } else if let Some(wb) = bound(matches!(cm8, Some(Cm8Tile::Warp))) {
             // 8x8x16 `_cm8` warptile (see the doc above `let cm8_ok` in quantized.rs).
             // Ahead of the rest of the chain: when it's true, `caps.f16_coopmat()` is false (the
             // shapes are mutually exclusive), so every 16x16x16 branch below would mis-dispatch —
@@ -474,6 +498,56 @@ fn i8cm_kq_gemm(
     Ok(())
 }
 
+/// The Linear's activations as int8 codes in scratch of whole 64-row tiles, which the mmq shaders
+/// stage to the last row; only the `m` real rows are quantized. Under the `"mmq_nc"` memo tag, so a
+/// Linear before it on the same activations, in this tier or the non-coopmat one, shares the pass.
+/// With `lo` the two-code quantizer writes them, with the second codes and their sums beside them
+/// (`Q8Act` first, then `[qlo, slo]`), under the `"mmq_nc_lo"` tag the non-coopmat tier uses. The
+/// scratch is pooled: every same-shape Linear in the graph reuses one set.
+fn quant_mmq_padded(
+    c: QuantCall<'_, '_>,
+    lo: bool,
+    pool: &mut ScratchPool,
+    mmv_memo: &mut Option<MmvMemo>,
+) -> Result<(Q8Act, Option<[ScratchKey; 2]>)> {
+    let QuantCall {
+        be_,
+        x,
+        xb,
+        m,
+        in_f,
+        rec,
+        memo_prev,
+        ..
+    } = c;
+    let nblk = in_f / 32;
+    let mpad = m.div_ceil(64) * 64;
+    let qa = pooled(pool, be_, "mmq_qa", mpad * in_f)?;
+    let dact = pooled(pool, be_, "mmq_dact", mpad * nblk * 2)?;
+    let sact = pooled(pool, be_, "mmq_sact", mpad * nblk * 2)?;
+    let lo_bufs = if lo {
+        Some((
+            pooled(pool, be_, "mmq_qlo", mpad * in_f)?,
+            pooled(pool, be_, "mmq_slo", mpad * nblk * 4)?,
+        ))
+    } else {
+        None
+    };
+    let tag = if lo { "mmq_nc_lo" } else { "mmq_nc" };
+    let memo_cur = MmvMemo::mmq(*x, m, in_f, tag, qa, dact, sact, lo_bufs);
+    if !MmvMemo::can_reuse(memo_prev, memo_cur) {
+        let [q, d, s] = [&qa, &dact, &sact].map(|b| pool[b].as_ref());
+        match &lo_bufs {
+            Some((ql, sl)) => {
+                rec.quant_q8_lo(xb, q, d, s, pool[ql].as_ref(), pool[sl].as_ref(), m, in_f);
+            }
+            None => rec.quant_q8(xb, q, d, s, m, in_f),
+        }
+    }
+    *mmv_memo = Some(memo_cur);
+    Ok((Q8Act { qa, dact, sact }, lo_bufs.map(|(ql, sl)| [ql, sl])))
+}
+
 /// `quant_linear`'s dp4a mmq GEMM for a `Q4_K` shape no warp tile covers.
 fn mmq_q4k_gemm(
     c: QuantCall<'_, '_>,
@@ -482,40 +556,17 @@ fn mmq_q4k_gemm(
     mmv_memo: &mut Option<MmvMemo>,
 ) -> Result<()> {
     let QuantCall {
-        be_,
         dt,
         w,
         w_off,
-        x,
-        xb,
         m,
         in_f,
         out_f,
         rec,
-        memo_prev,
         ..
     } = c;
     // mmq (dp4a int8): quantize activations once, integer matmul on raw blocks.
-    // Scratch is pooled — every same-shape Linear in the graph reuses one set.
-    // Sized to whole 64-row tiles: the mmq shaders stage every row of the last
-    // tile, and only the `m` real rows are quantized.
-    let nblk = in_f / 32;
-    let mpad = m.div_ceil(64) * 64;
-    let qa = pooled(pool, be_, "mmq_qa", mpad * in_f)?;
-    let dact = pooled(pool, be_, "mmq_dact", mpad * nblk * 2)?;
-    let sact = pooled(pool, be_, "mmq_sact", mpad * nblk * 2)?;
-    let memo_cur = MmvMemo::mmq(*x, m, in_f, "mmq_nc", qa, dact, sact, None);
-    if !MmvMemo::can_reuse(memo_prev, memo_cur) {
-        rec.quant_q8(
-            xb,
-            pool[&qa].as_ref(),
-            pool[&dact].as_ref(),
-            pool[&sact].as_ref(),
-            m,
-            in_f,
-        );
-    }
-    *mmv_memo = Some(memo_cur);
+    let (Q8Act { qa, dact, sact }, _) = quant_mmq_padded(c, false, pool, mmv_memo)?;
     // A streamed slot reads through the arena-addressed build of the same shader.
     match w.buffer {
         Some(wb) => rec.matmul_mmq_q4k(

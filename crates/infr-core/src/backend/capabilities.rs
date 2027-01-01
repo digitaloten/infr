@@ -13,6 +13,9 @@ pub const COOPMAT_TILE_16: (u32, u32, u32) = (16, 16, 16);
 /// `attn_flash.cm8`, only the last on by default, on discrete Intel Xe1; see the Vulkan backend's
 /// shape selection).
 pub const COOPMAT_TILE_8: (u32, u32, u32) = (8, 8, 16);
+/// The 8x8x32 (M,N,K) tile Intel Arc (Mesa ANV, XMX) enumerates for int8, built for by
+/// `native_gemm_i8cm_q4k_cm8` only (opt-in via the Vulkan tuning parameter `gemm_i8cm_kq.cm8`).
+pub const COOPMAT_TILE_I8_8: (u32, u32, u32) = (8, 8, 32);
 
 /// How a backend takes an EXL3 weight: the dense weight the runner dequantizes it to at load, the
 /// packed trellis it runs natively, or no way at all.
@@ -79,8 +82,9 @@ pub struct Capabilities {
     /// — only honored when the Vulkan tuning parameter `gemm.cm8`, `gemm.float_cm8` or
     /// `attn_flash.cm8` is on, since only their `_cm8` builds exist at that shape). `None` = no
     /// usable f16 coopmat (route to the non-coopmat tiers), and then every other `coopmat_*` tile
-    /// is `None` too: the device feature is enabled only with a usable f16 tile. Call sites that
-    /// need the 16x16x16 tile use the [`f16_coopmat`](Self::f16_coopmat) accessor.
+    /// is `None` too, but for [`COOPMAT_TILE_I8_8`] in `coopmat_i8`, whose own parameter enables
+    /// the device feature. Call sites that need the 16x16x16 tile use the
+    /// [`f16_coopmat`](Self::f16_coopmat) accessor.
     pub coopmat_f16: Option<(u32, u32, u32)>,
     /// f8 (== fp8, E4M3/E5M2) storage/convert support (`VK_EXT_shader_float8`-class). infr has no
     /// scalar f8 math path today; this exists for symmetry / future use. False on RDNA3.
@@ -105,8 +109,10 @@ pub struct Capabilities {
     /// primitive from coopmat (hence not `coopmat_i8`). Independent of `f16`/`coopmat_f16`.
     pub i8_dot: bool,
     /// The (M,N,K) tile the cooperative-matrix unit accepts for SINT8×SINT8→SINT32 components
-    /// (enumerated from the device's coopmat config list, same discipline as `coopmat_f16`; only
-    /// [`COOPMAT_TILE_16`] is ever selected — the shape every int8 coopmat shader is hardcoded to).
+    /// (enumerated from the device's coopmat config list, same discipline as `coopmat_f16`):
+    /// [`COOPMAT_TILE_16`], the shape the int8 coopmat shaders are hardcoded to, or
+    /// [`COOPMAT_TILE_I8_8`] on an Intel Arc under the Vulkan tuning parameter `gemm_i8cm_kq.cm8`,
+    /// for `native_gemm_i8cm_q4k_cm8` alone and with or without an f16 tile.
     /// DETECTION ONLY: enumerating the config arms no kernel, since a driver that advertises int8
     /// coopmat may still hang the GPU on it (the standalone `coopmat_int8_test` harness checks a
     /// device). The int8 coopmat GEMMs are `native_gemm_i8cm_q8_0`, behind the Vulkan tuning
@@ -296,6 +302,11 @@ impl Capabilities {
     /// own (see `coopmat_i8`).
     pub fn i8_coopmat(&self) -> bool {
         self.coopmat_i8 == Some(COOPMAT_TILE_16)
+    }
+    /// 8x8x32 i8 coopmat available (DG2/Alchemist XMX under `gemm_i8cm_kq.cm8`): gates
+    /// `native_gemm_i8cm_q4k_cm8` only, which also needs its own accumulator-layout probe.
+    pub fn i8_coopmat_8x8x32(&self) -> bool {
+        self.coopmat_i8 == Some(COOPMAT_TILE_I8_8)
     }
     /// 16x16x16 bf16 coopmat GEMM tier available (see `coopmat_bf16`).
     pub fn bf16_coopmat(&self) -> bool {

@@ -1,6 +1,6 @@
 device = "Intel(R) Arc(tm) A770 Graphics (DG2) (IntelXe1, INTEL_OPEN_SOURCE_MESA)"
 match = "vendor=intel arch=IntelXe1 driver=INTEL_OPEN_SOURCE_MESA integrated=false device_id=0x56a0 cu=32 subgroup=8-32 driver_version=0x0"
-hash = "829bae38"
+hash = "0dfece16"
 rows = [
   "intel-xe1-discrete-no-dp4a-kq [class row, contributor] sets gemm.dp4a_kq",
   "intel-xe1-discrete-gemm-mmq-wide [class row, contributor] sets gemm.mmq_wide",
@@ -268,6 +268,8 @@ rows = [
 "gemm.mmq_wide_min_m" = { value = "321", source = "row intel-xe1-discrete-gemm-mmq-wide-min-m" }
 "gemm.fma_wide_min_m" = { value = "65", source = "default" }
 "gemm_i8cm_kq.enabled" = { value = "false", source = "default" }
+"gemm_i8cm_kq.cm8" = { value = "false", source = "default" }
+"gemm_i8cm_kq.cm8_min_grid" = { value = "256", source = "default" }
 "gemm_i8cm_kq.l_fill_per_cu" = { value = "2", source = "default" }
 "gemm_bf16cm.enabled" = { value = "false", source = "default" }
 "gemm_f8cm.enabled" = { value = "false", source = "default" }

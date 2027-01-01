@@ -356,6 +356,8 @@ const ACCESSORS: &[Accessor] = &[
     // dispatched once at init when an int8 coopmat tier could run, to find which layout this driver
     // gives a 16x16 SINT32 accumulator fragment, and so which int8 coopmat GEMM build it gets.
     profiled("coopmat_i8_layout"),
+    // The same probe for the 8x8x32 shape of Intel DG2/Alchemist XMX (`gemm_i8cm_kq.cm8`).
+    profiled("coopmat_i8_layout_cm8"),
     // The 8x8 f32 accumulator-layout probe, dispatched once at init where `attn_flash.cm8` engaged.
     profiled("coopmat_f32_layout_8x8"),
     // The 8x8x16 coopmat flash prefill, one build per head dim and heads a workgroup.

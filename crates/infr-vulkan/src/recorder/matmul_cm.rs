@@ -102,6 +102,104 @@ impl<'a> Recorder<'a> {
         self.dispatch(kern, &bufs, 1, &push, groups);
     }
 
+    /// The 8x8x32 int8 cooperative-matrix GEMM for a Q4_K weight (`native_gemm_i8cm_kq.comp`'s
+    /// `-DI8CM_8X8X32` build, Intel DG2/Alchemist XMX): [`Self::matmul_i8cm_kq`]'s operands and
+    /// output, on one 64x64 tile at a pinned subgroup of 8. The adapter dispatches it only once the
+    /// 8x8x32 layout probe has passed (`VulkanBackend::i8cm_kq_cm8_ready`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per binding and push constant"
+    )]
+    pub(crate) fn matmul_i8cm_q4k_cm8(
+        &self,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        sact: &dyn Buffer,
+        w_addr: u64,
+        w_base: usize,
+        c: &dyn Buffer,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        let (name, spv) = crate::kernels::native_gemm_i8cm_q4k_cm8_spv();
+        assert!(
+            k.is_multiple_of(256) && w_base.is_multiple_of(256) && n.is_multiple_of(64),
+            "{name}: k ({k}) and w_base ({w_base}) must be whole superblocks (256) and n ({n}) \
+             whole 64-row tiles"
+        );
+        self.label_gemm(name, m, k, n);
+        let kern = self.be.kernel_sg(name, spv, 4, 24, 8);
+        let mut push = [0u8; 24];
+        push[0..4].copy_from_slice(&(m as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(n as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(k as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&(w_addr as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&((w_addr >> 32) as u32).to_ne_bytes());
+        let groups = (m.div_ceil(64) * (n / 64)) as u32;
+        // The shader reads `gl_NumWorkGroups`, so the work bound must know the grid is a wide one.
+        self.tag_gemm_wide(crate::work::Family::Matrix, m, k, n);
+        self.math(om::int8(Q8_PLAIN));
+        self.dispatch_wide(
+            kern,
+            &[
+                Self::vkb(qa),
+                Self::vkb(dact),
+                Self::vkb(sact),
+                Self::vkb(c),
+            ],
+            1,
+            &push,
+            groups,
+        );
+    }
+
+    /// [`Self::matmul_i8cm_q4k_cm8`] on two-code activations: `lo` is `[qa, dact, sact, qlo, slo]`
+    /// from [`Self::quant_q8_lo`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per operand and push constant"
+    )]
+    pub(crate) fn matmul_i8cm_q4k_cm8_lo(
+        &self,
+        lo: [&dyn Buffer; 5],
+        w_addr: u64,
+        w_base: usize,
+        c: &dyn Buffer,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        let (name, spv) = crate::kernels::native_gemm_i8cm_q4k_cm8_lo_spv();
+        assert!(
+            k.is_multiple_of(256) && w_base.is_multiple_of(256) && n.is_multiple_of(64),
+            "{name}: k ({k}) and w_base ({w_base}) must be whole superblocks (256) and n ({n}) \
+             whole 64-row tiles"
+        );
+        self.label_gemm(name, m, k, n);
+        let kern = self.be.kernel_sg(name, spv, 6, 24, 8);
+        let mut push = [0u8; 24];
+        push[0..4].copy_from_slice(&(m as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(n as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(k as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&(w_addr as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&((w_addr >> 32) as u32).to_ne_bytes());
+        let groups = (m.div_ceil(64) * (n / 64)) as u32;
+        // The shader reads `gl_NumWorkGroups`, so the work bound must know the grid is a wide one.
+        self.tag_gemm_wide(crate::work::Family::Matrix, m, k, n);
+        self.math(om::int8(Q8_TWO_CODE));
+        let [qa, dact, sact, qlo, slo] = lo.map(Self::vkb);
+        self.dispatch_wide(
+            kern,
+            &[qa, dact, sact, qlo, slo, Self::vkb(c)],
+            1,
+            &push,
+            groups,
+        );
+    }
+
     /// int8 cooperative-matrix prefill GEMM for a K-quant (`Q2_K`–`Q6_K`), `Q2_0`, `PQ2_0`,
     /// `Q1_0`, `PQ1_0`, `TQ1_0`, `PTQ1_0`, `IQ4_NL`, `IQ4_XS`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0` or
     /// `Q5_1` weight (`native_gemm_i8cm_kq.comp`): `c[m, n] = qa·Wᵀ` with `qa`/`dact`/`sact` from

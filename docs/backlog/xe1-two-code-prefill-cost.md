@@ -29,7 +29,8 @@ activation quantizer (two-code `*_q8_lo` producer fusion is now implemented for
 `rmsnorm`, `add_rmsnorm`, `rmsnorm_gate`, and the `silu_mul*` / `gelu_mul*` /
 `swiglu_oai_mul*` / `situ_mul*` gated activations).
 
-**To try:** the joint two-code form
+**To try:** `gemm_i8cm_kq.cm8`, the int8 matrix unit for Q4_K with both codes
+([`gemm.md`](../kernel-tuning/gemm.md)), off by default; the joint two-code form
 ([`gemm.mmq_lo_joint`](../kernel-tuning/gemm.md): one integer sum and one scale
 for both codes); `gemm.mmq_wide` off for short prompts with two codes (pp128 on
 E4B, Mesa 25.0.7: 838.6 without it, 814.8 with it); two codes only for the

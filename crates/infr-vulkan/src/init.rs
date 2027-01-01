@@ -448,6 +448,7 @@ impl VulkanBackend {
                     .contains(vk::SubgroupFeatureFlags::SHUFFLE),
                 slow_device,
                 i8cm_layout: OnceLock::new(),
+                i8cm_8x8x32_ok: OnceLock::new(),
                 coopvec_i8_i32: support.has_coopvec_i8_i32,
                 coopvec_f8_f32: support.has_coopvec_f8_f32,
                 cm8_layout_ok: OnceLock::new(),

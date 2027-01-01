@@ -681,8 +681,15 @@ fn fused_prefill_gemm(
         in_f,
         out_f,
     );
-    // The 8x8x16 bf16 tile has no residual build: the pair stays unfused.
-    if float_cm8_ok(
+    // The 8x8x32 int8 and 8x8x16 bf16 tiles have no residual build: the pair stays unfused.
+    if i8cm_q4k_cm8_ok(
+        be_.i8cm_kq_cm8_ready(),
+        &be_.cfg().kernels.vulkan,
+        be_.tuning(),
+        route_caps.is_none(),
+        dt,
+        (m, in_f, out_f, 0),
+    ) || float_cm8_ok(
         be_.caps(),
         &be_.cfg().kernels.vulkan,
         be_.tuning(),

@@ -107,6 +107,7 @@ fn next_linear_q8_consumer_at(
         env.max_x,
         env.i8_coopmat_ready,
         env.i8cm_kq_ready,
+        env.i8cm_kq_cm8_ready,
         graph,
         graph.desc(*weight).dtype,
         !is_streamed_linear(*weight),

@@ -1599,3 +1599,159 @@ fn srow_memo_shares_one_arena_slot_and_refuses_mismatches() {
         );
     }
 }
+
+/// The 8x8x32 int8 GEMM reads the padded `"mmq_nc"` activations the dp4a tile reads: with it armed,
+/// the scratch plan and the producer's predicted layout are the dp4a tile's own, resident or
+/// streamed and with `gemm.cm8` on too, and a shape or tuning it declines keeps its old answer.
+#[test]
+fn the_8x8x32_int8_gemm_shares_the_dp4a_tiles_activation_scratch() {
+    const M: usize = 100;
+    let caps = infr_core::backend::Capabilities {
+        coopmat_f16: Some(infr_core::backend::COOPMAT_TILE_8),
+        coopmat_i8: Some(infr_core::backend::COOPMAT_TILE_I8_8),
+        ..nc_caps(true)
+    };
+    let cfg = crate::test_config();
+    let vk = &cfg.kernels.vulkan;
+    let plan = |ready: bool, set: &str, dt: DType, in_f: usize, streamed: bool| {
+        let floor = if set.contains("cm8_min_grid") {
+            ""
+        } else {
+            ",gemm_i8cm_kq.cm8_min_grid=4"
+        };
+        // This card's rows turn both codes on.
+        let lo = if set.contains("mmq_lo") {
+            ""
+        } else {
+            ",gemm.mmq_lo=false"
+        };
+        let set = format!("gemm.dp4a_kq=false,gemm.mmq_wide=128x64{lo}{floor}{set}");
+        let tuning = crate::tuning::tests::fixture_tuning_env(
+            "intel-arc-a770-anv",
+            &[("INFR_TUNE", set.as_str())],
+        );
+        let mut g = Graph::new();
+        let x = g.input(TensorDesc::new(vec![M, in_f], DType::F32));
+        let w = g.weight(TensorDesc::new(vec![128, in_f], dt));
+        let y = g.output(TensorDesc::new(vec![M, 128], DType::F32));
+        g.push(Op::Linear {
+            x,
+            weight: w,
+            dst: y,
+            m: M as u32,
+            in_f: in_f as u32,
+            out_f: 128,
+            w_off: 0,
+        });
+        let mut env = cpu_q8_env(&caps, vk, &tuning);
+        env.i8cm_kq_cm8_ready = ready;
+        let plan = arena_scratch::collect_extra_scratch_with(
+            env,
+            &g,
+            &exl3_linear::Exl3Folds::plan(
+                &g,
+                env.tuning.exl3_mmv_fuse_had,
+                env.vk.fuse_add,
+                &HashMap::new(),
+            ),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &std::collections::HashSet::new(),
+            false,
+            |_| streamed,
+            |_| false,
+        );
+        let mut slots: Vec<_> = plan.planned.keys().map(|&(_, tag, n)| (tag, n)).collect();
+        slots.sort_unstable();
+        let q8 = linear_q8_consumer_for(
+            &caps,
+            vk,
+            &tuning,
+            Recorder::MAX_GROUP_COUNT_X,
+            false,
+            false,
+            ready,
+            &g,
+            dt,
+            !streamed,
+            M,
+            in_f,
+            128,
+            0,
+            false,
+        );
+        (slots, q8)
+    };
+    let dp4a = plan(false, "", DType::Q4K, 512, false);
+    assert_eq!(dp4a.0.len(), 3, "{dp4a:?}");
+    let q8 = dp4a.1.expect("the dp4a tile reads pooled codes");
+    assert_eq!((q8.memo_tag, q8.alloc_rows), ("mmq_nc", 128));
+    for streamed in [false, true] {
+        assert_eq!(plan(true, "", DType::Q4K, 512, streamed), dp4a);
+    }
+    // `gemm.cm8` alone pools nothing for this shape; the int8 tile goes first.
+    let both = plan(true, ",gemm.cm8=true", DType::Q4K, 512, false);
+    assert_eq!(both, dp4a);
+    assert_eq!(
+        plan(false, ",gemm.cm8=true", DType::Q4K, 512, false).1,
+        None
+    );
+    // Two codes: the dp4a tile's five buffers, and a producer writes both codes into them.
+    let two = plan(true, ",gemm.mmq_lo@q4_k=true", DType::Q4K, 512, false);
+    assert_eq!(two.0.len(), 5, "{two:?}");
+    let q8 = two.1.as_ref().expect("a producer may write both codes");
+    assert_eq!(
+        (q8.memo_tag, q8.lo_tags),
+        ("mmq_nc_lo", Some(("mmq_qlo", "mmq_slo")))
+    );
+    assert_eq!(
+        two,
+        plan(false, ",gemm.mmq_lo@q4_k=true", DType::Q4K, 512, false)
+    );
+    // Declined: another format, a grid under the floor (100 rows of 128 outputs are 4 tiles), and
+    // `gemm.quant_coopmat` off.
+    for (set, dt, in_f) in [
+        ("", DType::Q6K, 512),
+        (",gemm_i8cm_kq.cm8_min_grid=5", DType::Q4K, 512),
+        (",gemm.quant_coopmat=false", DType::Q4K, 512),
+    ] {
+        let off = plan(false, set, dt, in_f, false);
+        assert_eq!(plan(true, set, dt, in_f, false), off, "{dt:?}{set}");
+    }
+    let tuning = crate::tuning::Tuning {
+        i8cm_kq_cm8_min_grid: 0,
+        ..Default::default()
+    };
+    let ok = |shape| i8cm_q4k_cm8_ok(true, vk, &tuning, true, DType::Q4K, shape);
+    assert!(ok((2, 256, 64, 256)));
+    for shape in [
+        (1, 256, 64, 0),
+        (2, 288, 64, 0),
+        (2, 256, 96, 0),
+        (2, 256, 64, 32),
+    ] {
+        assert!(!ok(shape), "{shape:?}");
+    }
+    assert!(!i8cm_q4k_cm8_ok(
+        false,
+        vk,
+        &tuning,
+        true,
+        DType::Q4K,
+        (2, 256, 64, 0)
+    ));
+    // The floor counts whole 64x64 tiles: 449 rows are 8, 448 are 7.
+    let floor = crate::tuning::tests::fixture_tuning("intel-arc-a770-anv");
+    assert_eq!(floor.i8cm_kq_cm8_min_grid, 256);
+    let ok = |m, out_f| i8cm_q4k_cm8_ok(true, vk, &floor, true, DType::Q4K, (m, 2048, out_f, 0));
+    assert!(ok(449, 2048) && !ok(448, 2048));
+    assert!(ok(1024, 1024) && !ok(512, 1024));
+    // A weight at the u32 addressing cap keeps the route it has with the parameter off.
+    let capped = |cap: u64| infr_core::config::VulkanCfg {
+        bda_chunk_elems: Some(cap),
+        ..Default::default()
+    };
+    let ok = |vk| i8cm_q4k_cm8_ok(true, &vk, &tuning, true, DType::Q4K, (2, 256, 64, 0));
+    assert!(ok(capped(256 * 64 + 1)) && !ok(capped(256 * 64)));
+}

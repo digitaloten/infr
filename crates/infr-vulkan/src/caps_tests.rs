@@ -270,6 +270,99 @@ fn the_8x8_bf16_tile_follows_float_cm8_alone() {
     }
 }
 
+/// The 8x8x32 int8 tile stands on its own parameter: it enables the cooperative-matrix feature
+/// without an f16 tile, and every 16x16x16 tier keeps depending on that tile as it did.
+#[test]
+fn the_8x8x32_int8_tile_enables_coopmat_alone_and_revives_no_other_tier() {
+    let (t16, t8, i8_8) = (COOPMAT_TILE_16, COOPMAT_TILE_8, COOPMAT_TILE_I8_8);
+    for flags in four_flags() {
+        let [cm8, usable, pins_8, has_f16] = flags;
+        let says = format!("cm8={cm8} usable={usable} pins_8={pins_8} f16 tile={has_f16}");
+        let tuned = crate::tuning::Tuning {
+            i8cm_kq_cm8: cm8,
+            ..Default::default()
+        };
+        let allowed = i8_coopmat_8x8x32_allowed(&tuned, usable, pins_8);
+        assert_eq!(allowed, cm8 && usable && pins_8, "{says}");
+        // A 16x16x16 device: the int8 tile rides the f16 one, whatever the parameter says. With
+        // coopmat or f16 masked off (`usable` false) there is no f16 tile and nothing is left.
+        let f16 = (has_f16 && usable).then_some(t16);
+        for shapes in [vec![t16], vec![i8_8, t16]] {
+            let i8 = select_i8_coopmat_shape(shapes, allowed);
+            assert_eq!(i8, Some(t16), "{says}");
+            let masked = mask_coopmat_tiers(f16, i8);
+            assert_eq!(masked, (f16.is_some(), f16.and(Some(t16))), "{says}");
+        }
+        // An 8x8-only device, with and without the f16 tile of `gemm.float_cm8`.
+        let f16 = (has_f16 && usable).then_some(t8);
+        let i8 = select_i8_coopmat_shape([i8_8], allowed);
+        assert_eq!(i8, allowed.then_some(i8_8), "{says}");
+        let masked = mask_coopmat_tiers(f16, i8);
+        assert_eq!(masked, (f16.is_some() || allowed, i8), "{says}");
+        // No int8 config at all: exactly the f16 tile's own answer.
+        assert_eq!(select_i8_coopmat_shape([], allowed), None, "{says}");
+        assert_eq!(mask_coopmat_tiers(f16, None), (f16.is_some(), None));
+        // The parameter stays on only with its tile.
+        let mut flag = cm8;
+        let out = settle_i8cm_kq_cm8(&mut flag, i8);
+        assert_eq!(flag, allowed, "{says}");
+        assert_eq!(out.is_err(), cm8 && !allowed, "{says}");
+    }
+    let trust = trust_of(&arc_a770_anv());
+    assert!(coopmat_shape_trusted(trust, i8_8));
+    assert!(!coopmat_shape_trusted(trust, t16));
+    let caps = infr_core::Capabilities {
+        coopmat_i8: Some(i8_8),
+        ..Default::default()
+    };
+    assert!(caps.i8_coopmat_8x8x32() && !caps.i8_coopmat());
+}
+
+/// The 8x8x32 probe's verdict: its product read back as (row = component, column = lane) passes;
+/// another count or width, the transposed map, one swapped pair and an unwritten slot do not.
+#[test]
+fn the_8x8x32_layout_check_accepts_only_component_rows_and_lane_columns() {
+    let (a, b) = frag_probe_inputs_8x8x32();
+    let product = |r: usize, c: usize| -> i32 {
+        (0..32)
+            .map(|k| i32::from(a[r * 32 + k]) * i32::from(b[c * 32 + k]))
+            .sum()
+    };
+    let readback = |at: &dyn Fn(usize, usize) -> (usize, usize)| {
+        let mut out = vec![8i32, 8];
+        for lane in 0..8 {
+            for i in 0..8 {
+                let (r, c) = at(lane, i);
+                out.push(product(r, c));
+            }
+        }
+        out
+    };
+    let good = readback(&|lane, i| (i, lane));
+    assert_eq!(good.len(), FRAG_PROBE_WORDS_8X8);
+    let mut seen = good[2..].to_vec();
+    seen.sort_unstable();
+    assert_eq!(seen, (1..=64).collect::<Vec<_>>(), "every element distinct");
+    assert_eq!(check_i8_coopmat_layout_8x8x32(&good), Ok(()));
+    let refused = |out: &[i32], says: &str| {
+        let why = check_i8_coopmat_layout_8x8x32(out).expect_err(says);
+        assert!(why.contains(says), "{says}: {why}");
+    };
+    refused(&good[..65], "returned 65 words");
+    for at in [0, 1] {
+        let mut out = good.clone();
+        out[at] = 16;
+        refused(&out, "is written for 8 at 8");
+    }
+    refused(&readback(&|lane, i| (lane, i)), "read back as");
+    let mut out = good.clone();
+    out.swap(20, 21);
+    refused(&out, "read back as");
+    let mut out = good;
+    out[65] = 0;
+    refused(&out, "read back as 0");
+}
+
 #[test]
 fn flash_sg_rows_stays_on_only_when_shuffle_and_vote_are_supported() {
     let settle = |on: bool, ops| {

@@ -26,7 +26,8 @@ them that state an order are held bit for bit by
   `i8cm_kq_matches_its_decomposition` keeps their decomposition for every
   format), the Q8_0 int8 coopmat kernel (`native_gemm_i8cm_q8_0`, `_streamed`)
   and its row-scale build (`_rowscale`, which needs a case through the row-scale
-  quantizer).
+  quantizer), and the 8x8x32 Q4_K GEMMs (`native_gemm_i8cm_q4k_cm8`, `_cm8_lo`;
+  `i8cm_q4k_cm8_matches_decomposition_and_mmq_wide` keeps their decomposition).
 - The fp8 path: the E4M3 coopmat GEMM (`native_gemm_f8cm_*`), its row quantizer
   (`quant_f8_row`) and the Q8_0-to-E4M3 weight repack (`repack_q8_to_f8`).
   Covering them takes an E4M3 emulation of the activations and the repacked

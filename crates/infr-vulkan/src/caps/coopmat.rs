@@ -73,6 +73,45 @@ pub fn bf16_coopmat_8x8_allowed(tuned: &crate::tuning::Tuning) -> bool {
     tuned.gemm_float_cm8
 }
 
+/// Whether the int8 tile may be [`COOPMAT_TILE_I8_8`]: `gemm_i8cm_kq.cm8` is on, coopmat is
+/// `usable` (f16 and coopmat not masked off, not wave64; no f16 means no coopmat at all) and the
+/// device `pins_8`, the subgroup its one kernel runs at.
+pub fn i8_coopmat_8x8x32_allowed(
+    tuned: &crate::tuning::Tuning,
+    usable: bool,
+    pins_8: bool,
+) -> bool {
+    tuned.i8cm_kq_cm8 && usable && pins_8
+}
+
+/// Pick the int8 tile from the trusted SINT8×SINT8→SINT32 shapes: [`COOPMAT_TILE_16`] where listed,
+/// else [`COOPMAT_TILE_I8_8`] where allowed ([`i8_coopmat_8x8x32_allowed`]).
+pub fn select_i8_coopmat_shape(
+    shapes: impl IntoIterator<Item = (u32, u32, u32)>,
+    allow_8x8x32: bool,
+) -> Option<(u32, u32, u32)> {
+    let mut has_8x8x32 = false;
+    for s in shapes {
+        if s == COOPMAT_TILE_16 {
+            return Some(COOPMAT_TILE_16);
+        }
+        has_8x8x32 |= s == COOPMAT_TILE_I8_8;
+    }
+    (allow_8x8x32 && has_8x8x32).then_some(COOPMAT_TILE_I8_8)
+}
+
+/// Whether the device is created with the cooperative-matrix feature, and the int8 tile left once
+/// the f16 tile is known. Every 16x16x16 tier depends on the f16 tile, so masking that one off
+/// drops them all; the 8x8x32 int8 tile stands on its own parameter and enables the feature alone.
+pub fn mask_coopmat_tiers(
+    f16_tile: Option<(u32, u32, u32)>,
+    i8_tile: Option<(u32, u32, u32)>,
+) -> (bool, Option<(u32, u32, u32)>) {
+    let i8_tile = i8_tile.filter(|&t| t == COOPMAT_TILE_I8_8 || f16_tile.is_some());
+    let feature = f16_tile.is_some() || i8_tile.is_some();
+    (feature, i8_tile)
+}
+
 /// Extension-added `VkComponentTypeKHR` raw values (ash 0.38 predates these variants, so match by
 /// raw `i32`). All core types are `0..=10`; these are the KHR-standard extension values.
 pub const CT_E4M3: i32 = 1_000_491_002; // VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT
@@ -261,8 +300,9 @@ pub fn coopmat_trust(p: &DeviceProbe, arch: DeviceArch) -> CoopmatTrust {
                 CoopmatTrust::Tile8Only(
                     "Intel pre-Xe2: cooperative matrix is a documented performance regression on \
                      this generation (llama.cpp allows it only on Xe2+, or an integrated Xe1 on \
-                     the Windows proprietary driver), so only the 8x8x16 tile stays reachable and \
-                     only under gemm.cm8=true, gemm.float_cm8=true or attn_flash.cm8=true",
+                     the Windows proprietary driver), so only the 8x8x16 and int8 8x8x32 tiles stay \
+                     reachable, and only under gemm.cm8=true, gemm.float_cm8=true, \
+                     attn_flash.cm8=true or, on int8, gemm_i8cm_kq.cm8=true",
                 )
             }
         }
@@ -291,7 +331,7 @@ pub fn coopmat_trust(p: &DeviceProbe, arch: DeviceArch) -> CoopmatTrust {
 pub fn coopmat_shape_trusted(trust: CoopmatTrust, shape: (u32, u32, u32)) -> bool {
     match trust {
         CoopmatTrust::Enumerated => true,
-        CoopmatTrust::Tile8Only(_) => shape == COOPMAT_TILE_8,
+        CoopmatTrust::Tile8Only(_) => shape == COOPMAT_TILE_8 || shape == COOPMAT_TILE_I8_8,
         CoopmatTrust::Refused(_) => false,
     }
 }

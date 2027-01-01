@@ -90,6 +90,7 @@ coopmat_f32_layout_8x8
   2 type float16_t
 
 coopmat_i8_layout
+coopmat_i8_layout_cm8
   2 coopmat int
   2 coopmat int8_t
   2 type int8_t

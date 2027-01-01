@@ -1,8 +1,10 @@
 //! `Op::Linear` on a native quantized weight.
 
+use super::coopmat_gemm::Cm8Tile;
 use super::coopmat_gemm::{cm8_gemm_ok, coopmat_gemm};
 use super::f32_prefill::mrow_tier_of;
 use super::float_cm8::float_cm8_ok;
+use super::i8cm_cm8::i8cm_q4k_cm8_ok;
 use super::mrow::{
     MrowArm, moe_verify_keep_float, mrow_arm, untiled_int8_chunk, untiled_int8_two_code,
 };
@@ -181,7 +183,18 @@ pub(in crate::adapter) fn quant_linear(
         dt,
         (m, in_f, out_f),
     );
-    let is_gemm = cm8_ok
+    // The 8x8x32 int8 tile for Q4_K (`gemm_i8cm_kq.cm8`), by address as well, and ahead of
+    // `cm8_ok` where both are on.
+    let i8_cm8_ok = i8cm_q4k_cm8_ok(
+        be_.i8cm_kq_cm8_ready(),
+        &be_.cfg().kernels.vulkan,
+        be_.tuning(),
+        route_caps.is_none(),
+        dt,
+        (m, in_f, out_f, w_off),
+    );
+    let is_gemm = i8_cm8_ok
+        || cm8_ok
         || bf16_cm8_ok
         || (gemm_ok
             && route_caps.is_none()
@@ -243,7 +256,14 @@ pub(in crate::adapter) fn quant_linear(
         )));
     }
     if is_gemm {
-        return coopmat_gemm(call, cm8_ok, bf16_cm8_ok, pool, mmv_memo);
+        let cm8 = if i8_cm8_ok {
+            Some(Cm8Tile::Int8)
+        } else if bf16_cm8_ok {
+            Some(Cm8Tile::Bf16)
+        } else {
+            cm8_ok.then_some(Cm8Tile::Warp)
+        };
+        return coopmat_gemm(call, cm8, pool, mmv_memo);
     } else if let Some(kind) = nc {
         // Non-coopmat prefill GEMM tier (see the NON-COOPMAT doc above), reading the weight by
         // address.
@@ -717,6 +737,7 @@ pub(in crate::adapter) fn linear_q8_consumer_for(
     max_x: u32,
     i8_coopmat_ready: bool,
     i8cm_kq_ready: bool,
+    i8cm_kq_cm8_ready: bool,
     graph: &Graph,
     dt: infr_core::DType,
     resident_buf: bool,
@@ -889,7 +910,16 @@ pub(in crate::adapter) fn linear_q8_consumer_for(
         dt,
         (m, in_f, out_f),
     );
-    let is_gemm = cm8_ok
+    let i8_cm8_ok = i8cm_q4k_cm8_ok(
+        i8cm_kq_cm8_ready,
+        vk,
+        tuning,
+        route_caps.is_none(),
+        dt,
+        (m, in_f, out_f, w_off),
+    );
+    let is_gemm = i8_cm8_ok
+        || cm8_ok
         || bf16_cm8_ok
         || (gemm_ok && route_caps.is_none() && caps.f16_coopmat() && native_dense_supported(dt));
     let nc = nc_gemm_choice(nc_tier, graph, dt, gemm_ok, m, in_f, out_f, w_off);
@@ -899,6 +929,15 @@ pub(in crate::adapter) fn linear_q8_consumer_for(
 
     // 5. Coopmat tiled GEMM (`coopmat_gemm`).
     if is_gemm {
+        if i8_cm8_ok {
+            let lo = tuning.gemm_mmq_lo(dt);
+            return Some(Q8Consumer {
+                tags: Q8_TAGS_MMQ,
+                lo_tags: lo.then_some(Q8_LO_TAGS_MMQ),
+                memo_tag: if lo { "mmq_nc_lo" } else { "mmq_nc" },
+                alloc_rows: m.div_ceil(64) * 64,
+            });
+        }
         if bf16_cm8_ok || (resident_buf && cm8_ok) {
             return None;
         }
@@ -1056,6 +1095,7 @@ pub(in crate::adapter) fn next_linear_q8_consumer_at(
         NcTier::of(be_).max_x,
         be_.i8_coopmat_ready(),
         be_.i8cm_kq_ready(),
+        be_.i8cm_kq_cm8_ready(),
         graph,
         graph.desc(*weight).dtype,
         !streamed,

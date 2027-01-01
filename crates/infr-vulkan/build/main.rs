@@ -83,8 +83,11 @@ fn with_twins(builds: &[(&'static str, shaders::Entry)]) -> Vec<(&'static str, B
             // of the RDNA3 one. The layout is the hardware's, so the backend picks the build the
             // init-time probe recognised (`caps::I8cmLayout`); the define only swaps the
             // `FRAG_ROW` macro, so the default build stays byte-identical. Every residual twin
-            // added below is cloned too (`<stem>_res` -> `<stem>_res_gfx12`).
+            // added below is cloned too (`<stem>_res` -> `<stem>_res_gfx12`). The 8x8x32 builds
+            // have one layout of their own and no residual epilogue, so they get neither twin.
+            let cm8 = base.2.iter().any(|d| d == "-DI8CM_8X8X32");
             if src_stem == "native_gemm_i8cm_kq"
+                && !cm8
                 && !base
                     .2
                     .iter()
@@ -94,7 +97,7 @@ fn with_twins(builds: &[(&'static str, shaders::Entry)]) -> Vec<(&'static str, B
                 res.push("-DUSE_RES".to_string());
                 out.push((family, (base.0.clone(), format!("{}_res", base.1), res)));
             }
-            if matches!(src_stem, "native_gemm_i8cm_q8_0" | "native_gemm_i8cm_kq") {
+            if matches!(src_stem, "native_gemm_i8cm_q8_0" | "native_gemm_i8cm_kq") && !cm8 {
                 let twins: Vec<_> = out
                     .iter()
                     .filter(|(_, (_, dst, defines))| {

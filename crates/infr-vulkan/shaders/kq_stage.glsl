@@ -37,7 +37,7 @@ shared float Bmin[BK_STEP * KSCALES * BW];
 #ifdef ACT_LO
 // The second activation code, its scale and sum (the two-code activations, `-DACT_LO`).
 shared uint As2[BT * QP];
-#if defined(FMT_Q4K) || defined(FMT_Q5K) || defined(FMT_Q4_1) || defined(FMT_Q5_1)
+#if !defined(ACT_LO_ONE_SUM) && (defined(FMT_Q4K) || defined(FMT_Q5K) || defined(FMT_Q4_1) || defined(FMT_Q5_1))
 shared float Asum2[BK_STEP * BT];
 #endif
 #endif
@@ -54,7 +54,7 @@ float pre_as[AS_PER];
 int pre_sact[AS_PER];
 #ifdef ACT_LO
 uvec4 pre_a2[A_PER];
-#if defined(FMT_Q4K) || defined(FMT_Q5K) || defined(FMT_Q4_1) || defined(FMT_Q5_1)
+#if !defined(ACT_LO_ONE_SUM) && (defined(FMT_Q4K) || defined(FMT_Q5K) || defined(FMT_Q4_1) || defined(FMT_Q5_1))
 float pre_as2[AS_PER];
 #endif
 #endif
@@ -300,7 +300,11 @@ void prefetch(uint t0, uint o0, uint kb, uint tid) {
         pre_as[i] = live ? float(dact[at]) : 0.0;
         pre_sact[i] = live ? int(sact[at]) : 0;
 #ifdef ACT_LO
-#if defined(FMT_Q4K) || defined(FMT_Q5K) || defined(FMT_Q4_1) || defined(FMT_Q5_1)
+#ifdef ACT_LO_ONE_SUM
+        // The scale and the sum of `code1 * QUANT_Q8_LO_DIV + code2`. Both sums are integers.
+        pre_as[i] *= 1.0 / QUANT_Q8_LO_DIV;
+        pre_sact[i] = pre_sact[i] * int(QUANT_Q8_LO_DIV) + (live ? int(slo[at]) : 0);
+#elif defined(FMT_Q4K) || defined(FMT_Q5K) || defined(FMT_Q4_1) || defined(FMT_Q5_1)
         pre_as2[i] = live ? slo[at] : 0.0;
 #endif
 #endif
@@ -457,7 +461,7 @@ void store_to_shared(uint o0, uint kb, uint tid) {
 #if defined(FMT_Q4K) || defined(FMT_Q5K) || defined(FMT_Q4_1) || defined(FMT_Q5_1)
             Asum[ks * BT + r] = pre_as[i] * float(pre_sact[i]);
 #endif
-#if defined(ACT_LO) && (defined(FMT_Q4K) || defined(FMT_Q5K) || defined(FMT_Q4_1) || defined(FMT_Q5_1))
+#if defined(ACT_LO) && !defined(ACT_LO_ONE_SUM) && (defined(FMT_Q4K) || defined(FMT_Q5K) || defined(FMT_Q4_1) || defined(FMT_Q5_1))
             Asum2[ks * BT + r] = pre_as2[i];
 #endif
         }

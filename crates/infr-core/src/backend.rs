@@ -19,7 +19,9 @@ use crate::tensor::TensorId;
 mod bench;
 pub use bench::{BenchReport, BenchSegments, run_segmented};
 mod capabilities;
-pub use capabilities::{COOPMAT_TILE_8, COOPMAT_TILE_16, Capabilities, Exl3Weights};
+pub use capabilities::{
+    COOPMAT_TILE_8, COOPMAT_TILE_16, COOPMAT_TILE_I8_8, Capabilities, Exl3Weights,
+};
 mod kv;
 pub use kv::{KvAllocCost, KvRowAlign};
 mod memory;
