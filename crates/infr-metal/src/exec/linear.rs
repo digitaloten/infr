@@ -436,19 +436,41 @@ impl MetalBackend {
     }
 
     /// Per-row power-of-two scale buffer for half-cast prefill GEMMs (`row_scale_f16`).
+    /// For scratch tag 27 outside tape recording, reuses a cached `srow` when `(src, m, k)` is
+    /// unchanged since its producer or last `row_scale_f16` call.
     pub(super) fn row_scale_f16(
         &self,
         r: &mut Resident,
-        src: &MtlBuffer,
+        src: &Arc<MtlBuffer>,
         m: usize,
         k: usize,
         tag: u8,
     ) -> Result<Arc<MtlBuffer>> {
+        if tag == 27
+            && r.tape.is_none()
+            && let Some((csrc, cm, ck, csrow)) = &r.srow_cache
+            && csrc.as_ptr() == src.as_ptr()
+            && *cm == m
+            && *ck == k
+        {
+            return Ok(csrow.clone());
+        }
         let srow = self.scratch_buf(m.max(1), tag)?;
         let pso = self.pipelines.get("row_scale_f16")?;
         let mut p = (m as u32).to_ne_bytes().to_vec();
         p.extend_from_slice(&(k as u32).to_ne_bytes());
-        self.encode_tg_w(r, &pso, &[src, srow.as_ref()], 1 << 1, &p, m * 32, 32);
+        self.encode_tg_w(
+            r,
+            &pso,
+            &[src.as_ref(), srow.as_ref()],
+            1 << 1,
+            &p,
+            m * 32,
+            32,
+        );
+        if tag == 27 && r.tape.is_none() {
+            r.srow_cache = Some((src.clone(), m, k, srow.clone()));
+        }
         Ok(srow)
     }
 
@@ -581,7 +603,7 @@ impl MetalBackend {
             dst,
             ..
         } = *args;
-        let srow = self.row_scale_f16(r, bx.as_ref(), m, in_f, 27)?;
+        let srow = self.row_scale_f16(r, bx, m, in_f, 27)?;
         // Split-K for small/mid-m deep-k (verify rows, short prefills): the
         // plain tile's (out_f/64) * ceil(m/32) threadgroups underfill the GPU
         // and serialize the whole k loop. ksplit tiles share the k-dim into an

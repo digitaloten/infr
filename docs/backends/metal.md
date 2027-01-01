@@ -327,6 +327,11 @@ rows==1. The same disease showed in three more places, each fixed the same way:
   a whole-head copy (19% of TinyLlama decode). Now one thread per rotation pair.
 - The k-split GEMVs above (4 simdgroups per row group) — small/mid GEMVs
   underfill the GPU and serialize the whole k-dim.
+- `rmsnorm_srow_f32` and 256-lane `gatedactfused_srow_f32` (falling back to
+  `gatedactfused_f32` when the pipeline cap is below 256) emit tag-27 `srow`
+  directly when the next op is a `Linear` consuming `dst` outside tape
+  recording, and `Resident::srow_cache` reuses `(src, m, k)` across consecutive
+  same-input projections until a write to `src` or `srow` or `flush` clears it.
 
 The decode replay tape (`Capabilities::decode_replay`) records one token's
 dispatches and re-encodes them per token with **no graph walk** — and replays on

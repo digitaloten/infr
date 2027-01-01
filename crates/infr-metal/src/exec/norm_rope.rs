@@ -173,26 +173,43 @@ impl MetalBackend {
             .filter(|pl| pl.max_total_threads_per_threadgroup() >= 256);
         let vec4 = vec4_pso.is_some();
         let wide = wide_pso.is_some();
-        let pso = if let Some(pl) = vec4_pso {
-            pl
-        } else if let Some(pl) = wide_pso {
-            pl
-        } else {
-            self.pipelines.get("rmsnorm_f32")?
-        };
         let mut p = (rows as u32).to_ne_bytes().to_vec();
         p.extend_from_slice(&(dim as u32).to_ne_bytes());
         p.extend_from_slice(&eps.to_ne_bytes());
-        let tgw = if vec4 || wide { 256 } else { 32 };
-        self.encode_tg_w(
-            r,
-            &pso,
-            &[bx.as_ref(), bw.as_ref(), bd.as_ref()],
-            1 << 2,
-            &p,
-            rows * tgw,
-            tgw,
-        );
+        let next_is_linear =
+            matches!(cx.g.ops.get(cx.idx + 1), Some(Op::Linear { x, .. }) if *x == dst);
+        if rows > 0 && !vec4 && !wide && r.tape.is_none() && next_is_linear {
+            let srow = self.scratch_buf(rows.max(1), 27)?;
+            let pso = self.pipelines.get("rmsnorm_srow_f32")?;
+            self.encode_tg_w(
+                r,
+                &pso,
+                &[bx.as_ref(), bw.as_ref(), bd.as_ref(), srow.as_ref()],
+                (1 << 2) | (1 << 3),
+                &p,
+                rows * 32,
+                32,
+            );
+            r.srow_cache = Some((bd.clone(), rows, dim, srow));
+        } else {
+            let pso = if let Some(pl) = vec4_pso {
+                pl
+            } else if let Some(pl) = wide_pso {
+                pl
+            } else {
+                self.pipelines.get("rmsnorm_f32")?
+            };
+            let tgw = if vec4 || wide { 256 } else { 32 };
+            self.encode_tg_w(
+                r,
+                &pso,
+                &[bx.as_ref(), bw.as_ref(), bd.as_ref()],
+                1 << 2,
+                &p,
+                rows * tgw,
+                tgw,
+            );
+        }
         r.loc[dst.0 as usize] = Loc::Device;
         Ok(())
     }

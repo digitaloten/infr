@@ -173,6 +173,10 @@ pub(super) struct Resident {
     /// WriteKv) must take the CURRENT position — the tape path reads it on the GPU; this covers
     /// every graph the tape can't (MoE, gemma shapes, hd without a dyn instantiation).
     pub(super) dynpos: Option<u32>,
+    /// Cached per-row half-cast scale (`srow`, scratch tag 27) for `(src, m, k)`.
+    /// Holding both `Arc<MtlBuffer>`s ensures neither `MTLBuffer` address can be recycled while
+    /// cached; invalidated on any write to `src` or `srow` and cleared in `flush`.
+    pub(super) srow_cache: Option<(Arc<MtlBuffer>, usize, usize, Arc<MtlBuffer>)>,
 }
 
 /// Reinterpret raw buffer bytes as `f32` per `dtype` (dequantizing quant/f16/bf16, widening integer
@@ -343,6 +347,7 @@ impl MetalBackend {
     pub(super) fn ensure_device(&self, r: &mut Resident, id: TensorId) -> Result<Arc<MtlBuffer>> {
         let i = id.0 as usize;
         if r.dev[i].is_none() || r.loc[i] == Loc::Host {
+            r.srow_cache = None;
             r.dev[i] = Some(Arc::new(self.f32_buf(&r.vals[i])?));
             r.loc[i] = Loc::Device;
         }
@@ -433,7 +438,11 @@ impl MetalBackend {
             };
             r.dev[i] = Some(buf);
         }
-        Ok(r.dev[i].clone().expect("filled just above"))
+        let out = r.dev[i].clone().expect("filled just above");
+        if matches!(&r.srow_cache, Some((src, _, _, _)) if src.as_ptr() == out.as_ptr()) {
+            r.srow_cache = None;
+        }
+        Ok(out)
     }
 
     /// Ensure a tensor's value is in the host mirror `vals`, flushing the batch and downloading
