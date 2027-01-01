@@ -167,7 +167,13 @@ fn each_8x8_opt_in_selects_the_tile_only_with_its_own_subgroup_pin() {
         let anv = [t8]
             .into_iter()
             .filter(move |&s| coopmat_shape_trusted(trust, s));
-        select_f16_coopmat_shape(anv, cm8, cm8_sg8, usable, pins_8, pins_16)
+        let request = Tile8Request {
+            cm8_sg8,
+            gemm_cm8: cm8,
+            pins_8,
+            pins_16,
+        };
+        select_f16_coopmat_shape(anv, usable, request)
     };
     for flags in four_flags() {
         let [cm8, cm8_sg8, pins_8, pins_16] = flags;
@@ -175,9 +181,15 @@ fn each_8x8_opt_in_selects_the_tile_only_with_its_own_subgroup_pin() {
         assert_eq!(pick(true, flags), want, "{flags:?}");
         assert_eq!(pick(false, flags), None, "{flags:?}, masked off");
         // A 16x16x16 device keeps the production tile whatever the parameters say.
+        let request = Tile8Request {
+            cm8_sg8,
+            gemm_cm8: cm8,
+            pins_8,
+            pins_16,
+        };
         for shapes in [vec![t16], vec![t8, t16], vec![t16, t8]] {
             assert_eq!(
-                select_f16_coopmat_shape(shapes.clone(), cm8, cm8_sg8, true, pins_8, pins_16),
+                select_f16_coopmat_shape(shapes.clone(), true, request),
                 Some(t16),
                 "{shapes:?} {flags:?}"
             );
@@ -244,11 +256,13 @@ fn the_8x8_bf16_tile_follows_float_cm8_alone() {
         let bf16 = |tuned: &mut crate::tuning::Tuning, shapes: &[(u32, u32, u32)]| {
             let f16 = select_f16_coopmat_shape(
                 shapes.iter().copied(),
-                tuned.gemm_cm8,
-                tuned.gemm_float_cm8,
                 true,
-                pins_8,
-                pins_16,
+                Tile8Request {
+                    cm8_sg8: tuned.gemm_float_cm8,
+                    gemm_cm8: tuned.gemm_cm8,
+                    pins_8,
+                    pins_16,
+                },
             );
             let _ = settle_cm8(&mut tuned.gemm_cm8, f16, 16, pins_16);
             let _ = settle_cm8(&mut tuned.gemm_float_cm8, f16, 8, pins_8);
@@ -1971,11 +1985,13 @@ fn flash_cm8_selects_the_tile_and_nothing_else() {
     let tile = |tuned: &crate::tuning::Tuning, pins_8| {
         select_f16_coopmat_shape(
             [COOPMAT_TILE_8],
-            tuned.gemm_cm8,
-            tuned.flash_cm8,
             true,
-            pins_8,
-            true,
+            Tile8Request {
+                cm8_sg8: tuned.flash_cm8,
+                gemm_cm8: tuned.gemm_cm8,
+                pins_8,
+                pins_16: true,
+            },
         )
     };
     assert_eq!(tile(&tuned, true), Some(COOPMAT_TILE_8));

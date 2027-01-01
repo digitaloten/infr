@@ -1,6 +1,7 @@
 //! The capability phase of device init.
 
 use super::*;
+use crate::caps::Tile8Request;
 
 /// The kernel tiers the backend will use, after driver trust and the config masks.
 #[derive(Clone, Copy)]
@@ -221,15 +222,15 @@ pub(super) fn probe_support(
         .collect();
     let has_f16 = has_f16 && vkcfg.f16;
     let f16_coopmat_usable = has_f16 && vkcfg.coopmat && !wave64;
-    let f16_shape = |gemm_cm8: bool, cm8_sg8: bool| {
-        crate::caps::select_f16_coopmat_shape(
-            trusted_f16.iter().copied(),
-            gemm_cm8,
-            cm8_sg8,
-            f16_coopmat_usable,
-            pins_8,
-            pins_16,
-        )
+    let f16_shape = |request: Tile8Request| {
+        let shapes = trusted_f16.iter().copied();
+        crate::caps::select_f16_coopmat_shape(shapes, f16_coopmat_usable, request)
+    };
+    let no_tile8 = Tile8Request {
+        cm8_sg8: false,
+        gemm_cm8: false,
+        pins_8,
+        pins_16,
     };
 
     // ── tuning: every per-device kernel parameter, resolved once ──────────────────────────
@@ -251,7 +252,7 @@ pub(super) fn probe_support(
         subgroup_max,
         wave64: sg_mode.is_wave64(),
         max_shared_memory: props.limits.max_compute_shared_memory_size,
-        matrix_units: f16_shape(false, false) == Some(infr_core::COOPMAT_TILE_16),
+        matrix_units: f16_shape(no_tile8) == Some(infr_core::COOPMAT_TILE_16),
         dot_accelerated: device_probe.dot4x8_signed_accelerated,
     };
     let (tuned, tuning_report, coopmat_f16) =
@@ -471,7 +472,7 @@ type ResolvedTuning = (
 fn resolve_tuning(
     facts: &tuning::DeviceFacts,
     cfg: &Config,
-    f16_shape: impl Fn(bool, bool) -> Option<(u32, u32, u32)>,
+    f16_shape: impl Fn(Tile8Request) -> Option<(u32, u32, u32)>,
     pins_8: bool,
     pins_16: bool,
 ) -> Result<ResolvedTuning> {
@@ -479,7 +480,12 @@ fn resolve_tuning(
         tuning: mut tuned,
         report: mut tuning_report,
     } = tuning::resolve::resolve(facts, cfg).map_err(be)?;
-    let coopmat_f16 = f16_shape(tuned.gemm_cm8, tuned.flash_cm8 || tuned.gemm_float_cm8);
+    let coopmat_f16 = f16_shape(Tile8Request {
+        cm8_sg8: tuned.flash_cm8 || tuned.gemm_float_cm8,
+        gemm_cm8: tuned.gemm_cm8,
+        pins_8,
+        pins_16,
+    });
     // Each is a tester's A/B switch, so say whether it engaged: on a 16x16x16 device,
     // or one with no usable 8x8x16 f16 tile, it changes nothing and the kernel set is the
     // default one.

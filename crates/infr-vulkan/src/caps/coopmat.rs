@@ -36,31 +36,44 @@ pub fn select_coopmat_shape(
     (allow_8x8x16 && has_8x8x16).then_some(COOPMAT_TILE_8)
 }
 
+/// The parameters that ask for [`COOPMAT_TILE_8`] as the f16 tile, and the subgroup widths the
+/// device pins. Either parameter allows the tile, each only where the device pins the width its
+/// builds run at.
+#[derive(Clone, Copy, Debug)]
+pub struct Tile8Request {
+    /// `attn_flash.cm8` (the flash prefill) or `gemm.float_cm8` (the `_cm8_sg8` float GEMMs), whose
+    /// builds pin 8: DG2's 8x8x16 XMX (`dpas.8x8`) is SIMD8-native.
+    pub cm8_sg8: bool,
+    /// `gemm.cm8`, the `native_gemm_warp` `_cm8` builds, which pin 16: they run 128 threads as 8
+    /// warps of 16 lanes and reuse the kernel's 8-warp index math.
+    pub gemm_cm8: bool,
+    /// The device pins a subgroup of 8.
+    pub pins_8: bool,
+    /// The device pins a subgroup of 16.
+    pub pins_16: bool,
+}
+
 /// The f16 cooperative-matrix tile the device runs: [`select_coopmat_shape`] over the trusted f16
-/// shapes, `None` unless the tier is `usable` (f16 and coopmat not masked off, not wave64). Either
-/// parameter allows [`COOPMAT_TILE_8`], each only where the device pins the width its builds run
-/// at:
-///
-/// * `cm8_sg8` (`attn_flash.cm8`, the flash prefill, or `gemm.float_cm8`, the `_cm8_sg8` float
-///   GEMMs), whose builds pin 8, where the device `pins_8`: DG2's 8x8x16 XMX (`dpas.8x8`) is
-///   SIMD8-native;
-/// * `gemm_cm8` (`gemm.cm8`, the `native_gemm_warp` `_cm8` builds) where it `pins_16`:
-///   those run 128 threads as 8 warps of 16 lanes and reuse the kernel's 8-warp index math.
+/// shapes, `None` unless the tier is `usable` (f16 and coopmat not masked off, not wave64).
+/// `request` says whether [`COOPMAT_TILE_8`] may be picked.
 ///
 /// The tile being picked does not say which parameter asked for it, so a route also reads its own,
 /// which [`settle_cm8`] turns off without its pin.
 ///
-/// The probe calls it twice: once with both 8x8x16 parameters false for the tuning facts
+/// The probe calls it twice: once with both parameters of `request` false for the tuning facts
 /// (`matrix_units`, which only a 16x16x16 tile sets, so a parameter cannot move it), then with the
 /// resolved parameters for the tile the device is created with.
 pub fn select_f16_coopmat_shape(
     trusted_f16_shapes: impl IntoIterator<Item = (u32, u32, u32)>,
-    gemm_cm8: bool,
-    cm8_sg8: bool,
     usable: bool,
-    pins_8: bool,
-    pins_16: bool,
+    request: Tile8Request,
 ) -> Option<(u32, u32, u32)> {
+    let Tile8Request {
+        cm8_sg8,
+        gemm_cm8,
+        pins_8,
+        pins_16,
+    } = request;
     let allow_8x8 = (cm8_sg8 && pins_8) || (gemm_cm8 && pins_16);
     select_coopmat_shape(trusted_f16_shapes, allow_8x8).filter(|_| usable)
 }
