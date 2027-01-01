@@ -795,7 +795,8 @@ this is from when Q8_0 went in chunks too. The chunks' dispatch test, and
 `mmv_mrow_chunked_rows_match_host_reference_and_separate_calls` as it was then,
 passed on both `Vulkan0` (Xe1) and `Vulkan1` (MX550) (worst abs diff: Xe1 m33
 `7.388e-5` / m180 `3.438e-4`, MX550 m33 `7.598e-5` / m180 `2.388e-4`). The
-row-tile build has run on the Arc A750 only.
+row-tile build has run on the Arc A750 and, in `infr tune check` and two depth-0
+prefill cells, on an Arc A770.
 
 **Discrete Xe1 (Arc A750, Mesa ANV 26.3.3, 2027-01-01).** On here so that a
 prefill stays int8, not for speed. Qwen3.5-0.8B `Q4_K_M`, t/s, mean of two
@@ -819,8 +820,12 @@ with a cold llama.cpp
 in none. The highest KL is 51% of its bound off and 28% on, and the highest mean
 KL 57% and 49%. `gpu_deep_tolerance_qwen35` at depth 8192 passes on both arms as
 well; its prefill KL goes from 4.81e-7 to 7.73e-7 at worst (mean 6.96e-8 to
-7.40e-8) and its decode KL from 1.13e-3 to 2.14e-3 (mean 2.07e-4 to 2.54e-4). No
-other discrete Xe1 card was measured.
+7.40e-8) and its decode KL from 1.13e-3 to 2.14e-3 (mean 2.07e-4 to 2.54e-4). An
+Arc A770 (Mesa 26.2.4) ran the whole change against main twice, not the
+parameter alone. At depth 0 the first run gave `pp512` 0.979, `pp2048` 1.005 and
+`tg64` 0.986, the second, an ABBA, 1.000, 1.010 and 1.001. `infr tune check`
+passes there with an int8-only prefill. The tolerance tests and the deep cells
+ran on the A750 only.
 
 ## RMSNorm and int8 activation quantization (`rmsnorm.*`, `quant_q8.*`)
 
