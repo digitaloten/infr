@@ -133,6 +133,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Metal `C=256` cooperative flash attention for deep wide-batch prefill**
+  (`attnflash2_c256_f16kv_hd64` and `attnflash2_c256_f16kv_hd128`): widens the
+  cooperative KV block from 64 to 256 for wide `f16` launches with `rows >= 17`
+  and effective KV span `>= 4,096` (`hd=64`) or `>= 8,192` (`hd=128`), gated on
+  `policy::flash_coop_ring_fits` and pipeline thread caps, cutting barriers and
+  rescale/`so` round-trips at depth while leaving shorter contexts, `hd=256`,
+  and `2..=16`-row launches on existing kernels.
 - **Opt-in F16/BF16 matrix prefill GEMMs for Intel Arc Alchemist**
   (`gemm.float_cm8`, default `false`): `native_gemm_warp_f16_cm8_sg8` and
   `native_gemm_warp_bf16_cm8_sg8` run float-weight prefill on the 8x8x16
