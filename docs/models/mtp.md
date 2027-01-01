@@ -221,10 +221,10 @@ Verify batches and the attention tiers:
 - **What reached those tiers before the guard:** flash needed hd 128, f16
   coopmat, `rows * nkv >= attn_flash.min_head_rows`,
   `rows >= attn_flash.min_rows` and `attn_flash.min_kv_deep` keys. nc_fa needed
-  no f16 coopmat, `rows * nkv >= attn_nc_fa.min_head_rows`, the same `min_rows`
-  and `min_kv_deep`. On Intel Xe1 ANV,
-  `intel-xe-lp-anv-integrated-attn-depth-short` lowers `min_kv_deep` and
-  `intel-xe-lp-anv-integrated-nc-fa-head-rows` lowers
+  no f16 coopmat, `rows * nkv >= attn_nc_fa.min_head_rows`,
+  `rows * nh * hd >= attn_nc_fa.min_query_elems`, the same `min_rows` and
+  `min_kv_deep`. On Intel Xe1 ANV, `intel-xe-lp-anv-integrated-attn-depth-short`
+  lowers `min_kv_deep` and `intel-xe-lp-anv-integrated-nc-fa-head-rows` lowers
   `attn_nc_fa.min_head_rows`; on the integrated RDNA2 `AMD_PROPRIETARY` part,
   `amd-proprietary-rdna2-integrated-attn-depth-short` lowers `min_kv_deep`; on
   the MX550, `nvidia-mx550-nc-fa-head-rows` raises `attn_nc_fa.min_head_rows`.

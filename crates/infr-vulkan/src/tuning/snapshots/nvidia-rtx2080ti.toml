@@ -1,6 +1,6 @@
 device = "NVIDIA GeForce RTX 2080 Ti (NvidiaTuring, NVIDIA_PROPRIETARY)"
 match = "vendor=nvidia arch=NvidiaTuring driver=NVIDIA_PROPRIETARY integrated=false device_id=0x1e07 cu=68 subgroup=32-32 driver_version=0x0"
-hash = "86a583f1"
+hash = "9307e131"
 rows = []
 
 [params]
@@ -149,6 +149,7 @@ rows = []
 "attn_nc_fa.rows" = { value = "32", source = "default" }
 "attn_nc_fa.canvas_tile" = { value = "false", source = "default" }
 "attn_nc_fa.min_head_rows" = { value = "24", source = "default" }
+"attn_nc_fa.min_query_elems" = { value = "0", source = "default" }
 "attn_split.target_chunks" = { value = "32", source = "fixed" }
 "attn_split.min_chunk" = { value = "64", source = "fixed" }
 "attn_split.decode_min_chunk" = { value = "64", source = "default" }

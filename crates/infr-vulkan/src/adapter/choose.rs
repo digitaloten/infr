@@ -278,13 +278,15 @@ pub(super) fn flash_kv_bda(t: &crate::tuning::Tuning, stage: crate::recorder::Fl
 
 /// Whether static attention takes the non-coopmat flash tier (`attn_nc_fa`): the coopmat tier's
 /// row floor ([`small_m_deep_covers`]) with its own `attn_nc_fa.min_head_rows`, since this
-/// kernel's tiles fill a GPU differently, plus the shapes it has builds for.
+/// kernel's tiles fill a GPU differently, and below [`SPLIT_K_END_ROWS`] rows its
+/// `attn_nc_fa.min_query_elems`, plus the shapes it has builds for.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is one input of this routing decision"
 )]
 pub(super) fn nc_fa_admits(
     rows: usize,
+    nh: usize,
     nkv: usize,
     hd: usize,
     kv_len: usize,
@@ -297,6 +299,8 @@ pub(super) fn nc_fa_admits(
     !f16_coopmat
         && !keeps_decode_split(rows, mtp_verify)
         && small_m_deep_covers(rows, nkv, kv_len, t.attn_nc_fa_min_head_rows, t)
+        && (rows >= SPLIT_K_END_ROWS
+            || rows.saturating_mul(nh).saturating_mul(hd) >= t.attn_nc_fa_min_query_elems)
         && !canvas
         && hd.is_multiple_of(4)
         && hd <= 512

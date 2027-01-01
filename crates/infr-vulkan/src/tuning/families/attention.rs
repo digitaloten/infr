@@ -535,6 +535,21 @@ pub(super) const PARAMS: &[Param] = &[
         set: |t, _, v| t.attn_nc_fa_min_head_rows = v.usize(),
     },
     Param {
+        family: "attn_nc_fa",
+        name: "min_query_elems",
+        kind: Kind::Host,
+        ty: uint(0, USIZE),
+        axis: Axis::None,
+        doc: "fewest query rows * query heads * head dim that take the non-coopmat flash prefill \
+              (attn_nc_fa, attn_flash_cm8) below 64 rows at attn_flash.min_kv_deep+ keys, beside \
+              attn_nc_fa.min_head_rows; fewer stay on the split-K tier. The unit is the work the \
+              flash tiles hold, so one value fits models of different head counts and head dims",
+        rule: "0: no such floor",
+        default: |_, _| Value::Uint(0),
+        get: |t, _| Value::Uint(t.attn_nc_fa_min_query_elems as u64),
+        set: |t, _, v| t.attn_nc_fa_min_query_elems = v.usize(),
+    },
+    Param {
         family: "attn_split",
         name: "target_chunks",
         kind: Kind::Fixed,

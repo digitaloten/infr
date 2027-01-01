@@ -318,6 +318,16 @@ at `attn_flash.min_kv_deep+` keys. Measured on Raphael iGPU (Mesa 26.3.1 RADV,
 `pp24@8k` `137.0` -> `138.6`, `pp28@8k` `151.9` -> `160.8`, `pp28@16k` `126.2`
 -> `135.5 t/s`.
 
+### `attn_nc_fa.min_query_elems`
+
+- **Type / default:** `0..=usize::MAX`, default `0` (no such floor).
+
+Fewest `query rows * query heads * head dim` that take `attn_nc_fa` or
+`attn_flash_cm8` below 64 query rows at `attn_flash.min_kv_deep+` keys, beside
+`attn_nc_fa.min_head_rows`. A flash launch of few rows leaves most of a large
+GPU idle, and how few is too few follows the query work, not the KV heads: a
+head count or head dim twice as large reaches the same point at half the rows.
+
 ### `attn_canvas.chunks`
 
 - **Type / default:** `1..=usize::MAX`, default `3`.

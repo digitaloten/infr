@@ -66,7 +66,8 @@ pub use layer_major::{
 ///   they are charged the shortfall beyond `attn_pv_extra` of [`head128_split_bound`] — the larger
 ///   of the adaptive per-row grid (up to 1024-key chunks, up to 1024 chunks) and the rows-batched
 ///   grid (`ATTN_MROWS_CHUNK`-key chunks, up to 1024 chunks, over the split-K rows below
-///   `attn_nc_fa.min_head_rows = 24`) — at any chunk height whose `attn_pv_extra` is smaller.
+///   `attn_nc_fa.min_head_rows = 24` or `attn_nc_fa.min_query_elems = 49152`) — at any chunk
+///   height whose `attn_pv_extra` is smaller.
 ///   Where a model carried the tile, it keeps it with a lightning indexer (its score buffer grows
 ///   with depth on every device), and a DiffusionGemma model keeps it too (a canvas mask refuses
 ///   the non-coopmat flash tier and always takes split-K over the `canvas_length` rows, whose
@@ -555,6 +556,9 @@ const ATTN_MAX_CHUNKS: u64 = 1024;
 /// Ceiling of `attn_nc_fa.min_head_rows` across built-in no-tile Vulkan tuning fixtures.
 const ATTN_NC_FA_MIN_HEAD_ROWS: usize = 24;
 
+/// Ceiling of `attn_nc_fa.min_query_elems` across built-in no-tile Vulkan tuning fixtures.
+const ATTN_NC_FA_MIN_QUERY_ELEMS: usize = 49_152;
+
 /// Default `attn_flash.min_head_rows` floor for coopmat flash prefill (`hd == 256`).
 const ATTN_FLASH_MIN_HEAD_ROWS: usize = 64;
 
@@ -586,8 +590,9 @@ fn head128_window_split_bound(cfg: &Config) -> u64 {
 ///   the adaptive per-row grid (`ATTN_SPLIT`: 64-key chunks up to 2048 keys, then up to 33 chunks;
 ///   `0` when `span_keys <= 64`, where `span > chunk` is false and split-K does not run).
 /// - At `span_keys >= ATTN_NC_FA_MIN_KV_DEEP`, the flash tier admits `rows >= 8` with
-///   `rows * n_kv >= min_head_rows`, so split-K serves at most
-///   `max(7, (min_head_rows - 1) / n_kv)` rows (capped by `batch`), pricing the adaptive grid (up
+///   `rows * n_kv >= min_head_rows` and `rows * n_head * head_dim >= min_query_elems`, so split-K
+///   serves at most `max(7, (min_head_rows - 1) / n_kv, (min_query_elems - 1) / (n_head *
+///   head_dim))` rows (capped by `batch` and 63), pricing the adaptive grid (up
 ///   to [`ATTN_SPLIT.max_chunk`] = `1024`-key chunks, up to [`ATTN_MAX_CHUNKS`] chunks) and, when
 ///   `allow_batched` is true (`hd <= 128`), the rows-batched grid ([`ATTN_MROWS_CHUNK`] = `256`-key
 ///   chunks, up to [`ATTN_MAX_CHUNKS`] chunks, `rows >= 2`), floored by the sub-8192 peak so the
@@ -597,6 +602,7 @@ fn split_bound_for(
     span_keys: usize,
     batch: usize,
     min_head_rows: usize,
+    min_query_elems: usize,
     allow_batched: bool,
 ) -> u64 {
     let span = span_keys as u64;
@@ -614,8 +620,12 @@ fn split_bound_for(
         sub_deep_rows.saturating_mul(adaptive_chunks)
     } else {
         let below_deep = sub_deep_rows.saturating_mul(ATTN_SPLIT.target_chunks as u64 + 1);
-        let max_deep_rows =
-            batch.min((ATTN_NC_FA_MIN_ROWS - 1).max((min_head_rows - 1) / cfg.n_kv.max(1))) as u64;
+        let elems_a_row = cfg.n_head.saturating_mul(cfg.max_head_dim()).max(1);
+        let max_deep_rows = (ATTN_NC_FA_MIN_ROWS - 1)
+            .max((min_head_rows - 1) / cfg.n_kv.max(1))
+            .max(min_query_elems.saturating_sub(1) / elems_a_row)
+            .min(SPLIT_K_END_ROWS - 1)
+            .min(batch) as u64;
         let adaptive_deep = max_deep_rows.saturating_mul(adaptive_chunks);
         let batched_chunks = if allow_batched && max_deep_rows >= 2 {
             span.div_ceil(ATTN_MROWS_CHUNK as u64).min(ATTN_MAX_CHUNKS)
@@ -631,16 +641,23 @@ fn split_bound_for(
         .saturating_mul(4)
 }
 
-/// [`split_bound_for`] for head-128 no-window models without the score tile (`attn_nc_fa` floor
-/// `min_head_rows = 24`, rows-batched split-K eligible).
+/// [`split_bound_for`] for head-128 no-window models without the score tile (`attn_nc_fa` floors
+/// `min_head_rows = 24` and `min_query_elems = 49152`, rows-batched split-K eligible).
 pub(super) fn head128_split_bound(cfg: &Config, span_keys: usize, batch: usize) -> u64 {
-    split_bound_for(cfg, span_keys, batch, ATTN_NC_FA_MIN_HEAD_ROWS, true)
+    split_bound_for(
+        cfg,
+        span_keys,
+        batch,
+        ATTN_NC_FA_MIN_HEAD_ROWS,
+        ATTN_NC_FA_MIN_QUERY_ELEMS,
+        true,
+    )
 }
 
 /// [`split_bound_for`] for `flash_hd256` head-256 no-window models (`attn_flash.min_head_rows = 64`
 /// default floor, rows-batched split-K ineligible above `hd = 128`).
 fn hd256_split_bound(cfg: &Config, span_keys: usize, batch: usize) -> u64 {
-    split_bound_for(cfg, span_keys, batch, ATTN_FLASH_MIN_HEAD_ROWS, false)
+    split_bound_for(cfg, span_keys, batch, ATTN_FLASH_MIN_HEAD_ROWS, 0, false)
 }
 
 /// The key chunk a short turn is priced at under a head wider than 128. This is the price's own

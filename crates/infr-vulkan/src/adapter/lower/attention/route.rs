@@ -214,6 +214,7 @@ pub(in crate::adapter) fn static_route_with(
         v_cache,
         rows,
         kv_len,
+        nh,
         nkv,
         hd,
         att_cap_rows,
@@ -320,6 +321,7 @@ pub(in crate::adapter) fn static_route_with(
             && !bidir
             && nc_fa_admits(
                 rows,
+                nh,
                 nkv,
                 hd,
                 kv_len,

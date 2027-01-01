@@ -953,6 +953,10 @@ pub(crate) struct Tuning {
     /// `attn_nc_fa.min_head_rows`: the fewest `rows * nkv` tiles below 64 rows that take the
     /// non-coopmat flash prefill (the adapter's `nc_fa_admits`).
     pub attn_nc_fa_min_head_rows: usize,
+    /// `attn_nc_fa.min_query_elems`: the fewest `rows * n_head * head_dim` query elements below 64
+    /// rows that take the non-coopmat flash prefill, beside `attn_nc_fa.min_head_rows` (the
+    /// adapter's `nc_fa_admits`); 0 sets no such floor.
+    pub attn_nc_fa_min_query_elems: usize,
     /// `attn_split.decode_min_chunk`: the chunk floor of decode split-K attention
     /// (`crate::attn_chunk`).
     pub attn_decode_min_chunk: usize,

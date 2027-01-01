@@ -227,8 +227,11 @@ fn an_mtp_verify_batch_is_not_admitted_to_flash_prefill() {
 #[test]
 fn an_mtp_verify_batch_is_not_admitted_to_nc_fa() {
     let t = crate::tuning::tests::fixture_tuning("unknown");
-    let admits =
-        |rows, mtp_verify| nc_fa_admits(rows, 8, 128, 32_000, false, false, false, mtp_verify, &t);
+    let admits = |rows, mtp_verify| {
+        nc_fa_admits(
+            rows, 16, 8, 128, 32_000, false, false, false, mtp_verify, &t,
+        )
+    };
     let last = SPLIT_K_END_ROWS - 1;
     assert!(admits(16, false));
     assert!(!admits(16, true));
@@ -251,74 +254,113 @@ fn nc_fa_admits_honors_its_own_min_head_rows() {
     // Default 24: one KV head is refused at 8, 16 and 23 rows and admitted from 24, and 8
     // rows of 4 KV heads are admitted.
     assert!(!nc_fa_admits(
-        8, 1, 128, 8_192, false, false, false, false, &t
+        8, 16, 1, 128, 8_192, false, false, false, false, &t
     ));
     assert!(!nc_fa_admits(
-        16, 1, 128, 8_192, false, false, false, false, &t
+        16, 16, 1, 128, 8_192, false, false, false, false, &t
     ));
     assert!(!nc_fa_admits(
-        23, 1, 128, 8_192, false, false, false, false, &t
+        23, 16, 1, 128, 8_192, false, false, false, false, &t
     ));
     assert!(nc_fa_admits(
-        24, 1, 128, 8_192, false, false, false, false, &t
+        24, 16, 1, 128, 8_192, false, false, false, false, &t
     ));
     assert!(nc_fa_admits(
-        8, 4, 128, 8_192, false, false, false, false, &t
+        8, 16, 4, 128, 8_192, false, false, false, false, &t
     ));
     // 64+ rows are admitted regardless of `nkv` or depth.
     assert!(nc_fa_admits(
-        64, 1, 128, 1_024, false, false, false, false, &t
+        64, 16, 1, 128, 1_024, false, false, false, false, &t
     ));
 
     // The coopmat floor does not move it either way.
     t.flash_min_head_rows = 1;
     assert!(!nc_fa_admits(
-        16, 1, 128, 8_192, false, false, false, false, &t
+        16, 16, 1, 128, 8_192, false, false, false, false, &t
     ));
     t.flash_min_head_rows = 128;
     assert!(nc_fa_admits(
-        24, 1, 128, 8_192, false, false, false, false, &t
+        24, 16, 1, 128, 8_192, false, false, false, false, &t
     ));
 
     // Lowered to 16: one KV head is admitted at 16 rows on a deep cache, still refused at 8
     // rows and below `attn_flash.min_kv_deep`.
     t.attn_nc_fa_min_head_rows = 16;
     assert!(nc_fa_admits(
-        16, 1, 128, 8_192, false, false, false, false, &t
+        16, 16, 1, 128, 8_192, false, false, false, false, &t
     ));
     assert!(!nc_fa_admits(
-        8, 1, 128, 8_192, false, false, false, false, &t
+        8, 16, 1, 128, 8_192, false, false, false, false, &t
     ));
     assert!(!nc_fa_admits(
-        16, 1, 128, 8_191, false, false, false, false, &t
+        16, 16, 1, 128, 8_191, false, false, false, false, &t
     ));
 
     // Every other term refuses on its own: a canvas mask, a q8 KV cache, a head size that is
     // not a multiple of 4 or is past 512.
     assert!(!nc_fa_admits(
-        8, 8, 128, 8_192, false, true, false, false, &t
+        8, 16, 8, 128, 8_192, false, true, false, false, &t
     ));
     assert!(!nc_fa_admits(
-        8, 8, 128, 8_192, false, false, true, false, &t
+        8, 16, 8, 128, 8_192, false, false, true, false, &t
     ));
     assert!(!nc_fa_admits(
-        8, 8, 130, 8_192, false, false, false, false, &t
+        8, 16, 8, 130, 8_192, false, false, false, false, &t
     ));
     assert!(!nc_fa_admits(
-        8, 8, 516, 8_192, false, false, false, false, &t
+        8, 16, 8, 516, 8_192, false, false, false, false, &t
     ));
     assert!(nc_fa_admits(
-        8, 8, 512, 8_192, false, false, false, false, &t
+        8, 16, 8, 512, 8_192, false, false, false, false, &t
     ));
 
     // Coopmat capability and explicit disable still refuse `nc_fa`.
     assert!(!nc_fa_admits(
-        8, 8, 128, 8_192, true, false, false, false, &t
+        8, 16, 8, 128, 8_192, true, false, false, false, &t
     ));
     t.attn_nc_fa_enabled = false;
     assert!(!nc_fa_admits(
-        8, 8, 128, 8_192, false, false, false, false, &t
+        8, 16, 8, 128, 8_192, false, false, false, false, &t
     ));
+}
+
+/// `attn_nc_fa.min_query_elems` keeps a short turn on the split-K tier by `rows * n_head * head_dim`:
+/// one value refuses and admits models of different head counts, KV head counts and head dims at the
+/// same product, `SPLIT_K_END_ROWS` rows or more ignore it, and 0 leaves every decision to
+/// `attn_nc_fa.min_head_rows`.
+#[test]
+fn nc_fa_admits_honors_min_query_elems() {
+    let mut t = crate::tuning::tests::fixture_tuning("unknown");
+    assert_eq!(t.attn_nc_fa_min_query_elems, 0);
+    let admits = |t: &crate::tuning::Tuning, rows, nh, nkv, hd| {
+        nc_fa_admits(rows, nh, nkv, hd, 8_192, false, false, false, false, t)
+    };
+    // (query heads, KV heads, head dim, the first row count that reaches 49,152)
+    let shapes = [
+        (16, 8, 128, 24),
+        (32, 8, 128, 12),
+        (8, 2, 256, 24),
+        (4, 1, 256, 48),
+    ];
+    for (nh, nkv, hd, _) in shapes {
+        let floor = t
+            .attn_nc_fa_min_head_rows
+            .div_ceil(nkv)
+            .max(t.flash_min_rows);
+        assert!(admits(&t, floor, nh, nkv, hd), "off: {nh}/{nkv}x{hd}");
+    }
+    t.attn_nc_fa_min_query_elems = 49_152;
+    for (nh, nkv, hd, first) in shapes {
+        assert!(!admits(&t, first - 1, nh, nkv, hd), "{nh}/{nkv}x{hd}");
+        assert!(admits(&t, first, nh, nkv, hd), "{nh}/{nkv}x{hd}");
+    }
+    // The KV head floor still binds on its own: 24 rows of one KV head pass it, 23 do not.
+    assert!(!admits(&t, 23, 32, 1, 128));
+    assert!(admits(&t, 24, 32, 1, 128));
+    // A turn of `SPLIT_K_END_ROWS` rows has no floor.
+    t.attn_nc_fa_min_query_elems = usize::MAX;
+    assert!(!admits(&t, SPLIT_K_END_ROWS - 1, 16, 8, 128));
+    assert!(admits(&t, SPLIT_K_END_ROWS, 16, 8, 128));
 }
 
 /// The `-DMLA_SG` tier is capability-gated at the point of use, not just by the backend's

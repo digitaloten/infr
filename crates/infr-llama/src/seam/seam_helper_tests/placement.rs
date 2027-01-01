@@ -955,15 +955,20 @@ fn a_head128_model_without_a_window_prices_short_turn_split_shortfall() {
     }
 }
 
-/// A head-128 no-window shape with one KV head (8 and 16 Q heads, 32768 keys, 23-row turn below
-/// `attn_nc_fa.min_head_rows = 24`) covers the 12.25 MB / 24.49 MB rows-batched split-K partials
-/// (`23 * n_head * 128 * 130 * 4` bytes) across turn and placement chunk heights.
+/// A head-128 no-window shape with one KV head (32768 keys) covers the rows-batched split-K partials
+/// (`turn * n_head * 128 * 130 * 4` bytes) of the longest turn that stays on split-K, across turn
+/// and placement chunk heights: 47 rows of 8 Q heads (25.03 MB) and 23 of 16 (24.49 MB), below
+/// `attn_nc_fa.min_query_elems = 49152`, and 23 of 32 Q heads (48.99 MB), below
+/// `attn_nc_fa.min_head_rows = 24`.
 #[test]
 fn a_head128_no_window_one_kv_head_covers_rows_batched_partials() {
     let ctx = 32_768usize;
-    let turn = 23usize;
     let batched_chunks = 128u64; // 32768 / 256
-    for (n_head, expected_partials) in [(8usize, 12_247_040u64), (16usize, 24_494_080u64)] {
+    for (n_head, turn, expected_partials) in [
+        (8usize, 47usize, 25_026_560u64),
+        (16, 23, 24_494_080),
+        (32, 23, 48_988_160),
+    ] {
         assert_eq!(
             expected_partials,
             turn as u64 * n_head as u64 * batched_chunks * (128 + 2) * 4
@@ -996,16 +1001,16 @@ fn a_head128_no_window_one_kv_head_covers_rows_batched_partials() {
     }
 }
 
-/// A head-128 no-window shape with two KV heads (16 Q heads, 131072 keys, 11-row turn below
-/// `attn_nc_fa.min_head_rows = 24`) covers the 46.86 MB rows-batched split-K partials
-/// (`11 * 16 * 512 * 130 * 4` bytes) and never falls as `ubatch` grows.
+/// A head-128 no-window shape with two KV heads (16 Q heads, 131072 keys, 23-row turn below
+/// `attn_nc_fa.min_query_elems = 49152`) covers the 97.98 MB rows-batched split-K partials
+/// (`23 * 16 * 512 * 130 * 4` bytes) and never falls as `ubatch` grows.
 #[test]
 fn a_head128_no_window_two_kv_heads_covers_rows_batched_partials_at_depth() {
     let ctx = 131_072usize;
-    let turn = 11usize;
+    let turn = 23usize;
     let batched_chunks = 512u64; // 131072 / 256
     let expected_partials = turn as u64 * 16 * batched_chunks * (128 + 2) * 4;
-    assert_eq!(expected_partials, 46_858_240);
+    assert_eq!(expected_partials, 97_976_320);
     let cfg = Config {
         n_layer: 1,
         n_head: 16,
