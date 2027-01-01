@@ -2966,11 +2966,12 @@ fn attention_flash2_deep_tail_and_large_v_parity() {
         be.observe_dispatches(false);
         (want, got)
     };
-    for (hd, kernel, dom_k_tail, dom_k_large) in [
-        (64usize, "attnflash2_f16kv_hd64", 140.0f32, 8.0f32),
-        (128usize, "attnflash2_f16kv_hd128", 198.0f32, 11.0f32),
-    ] {
-        let (want, got) = run_case(hd, kernel, 32768, dom_k_tail, 0.0, 1.0);
+    for (hd, dom_k_tail, dom_k_large) in
+        [(64usize, 140.0f32, 8.0f32), (128usize, 198.0f32, 11.0f32)]
+    {
+        let tail_kernel = format!("attnflash2_c256_f16kv_hd{hd}");
+        let large_v_kernel = format!("attnflash2_f16kv_hd{hd}");
+        let (want, got) = run_case(hd, &tail_kernel, 32768, dom_k_tail, 0.0, 1.0);
         let max_err = want
             .iter()
             .zip(&got)
@@ -2982,7 +2983,7 @@ fn attention_flash2_deep_tail_and_large_v_parity() {
         eprintln!("attention_flash2_deep_tail hd={hd} max_err={max_err:.6e}");
         assert!(max_err <= 5e-5, "tail hd={hd}: {max_err:.6e} > 5e-5");
 
-        let (want, got) = run_case(hd, kernel, 256, dom_k_large, 8.0, -4.0);
+        let (want, got) = run_case(hd, &large_v_kernel, 256, dom_k_large, 8.0, -4.0);
         let max_rel = want
             .iter()
             .zip(&got)
