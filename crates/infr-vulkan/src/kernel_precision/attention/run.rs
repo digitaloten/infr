@@ -10,7 +10,7 @@ pub(super) struct AttnRun {
     pub(super) tags: Vec<DispatchTag>,
     /// The device ran cooperative matrices for this run.
     pub(super) coopmat: bool,
-    /// `attn_flash_cm8` was ready for this run (`VulkanBackend::attn_cm8_ready`).
+    /// `attn_flash_cm8` takes the prefill of the case's shape (`VulkanBackend::attn_cm8_takes`).
     pub(super) attn_cm8: bool,
     /// `mla_sg`'s tier was open to the run (`kernels::mla_sg_tier`: the device pins the subgroup
     /// width its fixup sums, and the case left `mla.sg_enabled` on).
@@ -83,7 +83,7 @@ fn finish(be: &VulkanBackend, case: &AttnCase, got: Vec<f32>) -> AttnRun {
         ),
         tags: be.precision_log().tags(),
         coopmat: be.caps().f16_coopmat(),
-        attn_cm8: be.attn_cm8_ready(),
+        attn_cm8: be.attn_cm8_takes(case.nh, case.nkv, case.hd),
         mla_sg: crate::kernels::mla_sg_tier(be.tuning(), be.caps()),
         mrows_sg: be.tuning().attn_mrows_subgroup,
         unit: CoopmatUnit::of(facts.arch),
@@ -520,7 +520,10 @@ pub(super) fn unreachable_reason(case: &AttnCase, run: &AttnRun) -> Option<&'sta
         return Some("the device runs no cooperative matrices, so prefill takes attn_nc_fa");
     }
     if case.family == "attn_flash_cm8" && !run.attn_cm8 {
-        return Some("the device has no verified 8x8x16 f16 cooperative matrix at subgroup 8");
+        return Some(
+            "the device has no verified 8x8x16 f16 cooperative matrix at subgroup 8, or its driver \
+             refused the kernel, so prefill takes attn_nc_fa",
+        );
     }
     if case.stem.ends_with("_sg16") && run.mrows_sg != 16 {
         return Some(

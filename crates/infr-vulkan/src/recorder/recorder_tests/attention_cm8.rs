@@ -225,18 +225,19 @@ fn worst_error(got: &[f32], want: &[f64], max_v: f32) -> f64 {
     errors.fold(0.0, f64::max) / f64::from(max_v)
 }
 
-/// Every build agrees with an f64 reference on every shape, gives the same bits three times over,
-/// reads no cache row past the last key, and writes nothing past its
-/// output.
+/// Every build agrees with an f64 reference on every shape, gives the same bits three times over
+/// and the bits of the one-head build, reads no cache row past the last key, and writes nothing
+/// past its output.
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn cm8_attention_matches_the_host_reference() {
+    let mut one_head: Vec<Vec<f32>> = Vec::new();
     for gqa in [1, 2, 4] {
         let Some(be) = cm8_backend("cm8_attention_matches_the_host_reference", gqa, &[]) else {
             return;
         };
-        for s in SHAPES {
-            for hd in [128, 256] {
+        for (i, s) in SHAPES.iter().enumerate() {
+            for (j, hd) in [128, 256].into_iter().enumerate() {
                 let [q, k, v] = inputs(s, hd);
                 let ops = [&q[..], &k, &v];
                 let got = run(&be, s, hd, ops);
@@ -250,6 +251,13 @@ fn cm8_attention_matches_the_host_reference() {
                         .zip(&again)
                         .all(|(a, b)| a.to_bits() == b.to_bits());
                     assert!(same, "{s:?} hd {hd} heads {gqa}: two runs differ");
+                }
+                if gqa == 1 {
+                    one_head.push(got);
+                } else {
+                    let pairs = got.iter().zip(&one_head[2 * i + j]);
+                    let moved = pairs.filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    assert_eq!(moved, 0, "{s:?} hd {hd}: {gqa} heads against one");
                 }
             }
         }

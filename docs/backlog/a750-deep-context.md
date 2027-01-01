@@ -17,4 +17,6 @@ Needs a discrete Xe1 card; the only one we get figures from is a contributor's.
   decode, with the discrete rows and, further off, with the defaults before
   them. gemma-3-1b is documented as unstable in
   [`int8-activations.md`](../internals/int8-activations.md); whether this is the
-  same effect was not checked.
+  same effect was not checked. At `49f3b1020` the position fails with
+  `attn_flash.cm8` off and on, KL 6.47e-1 and 6.18e-1 (bound 2.0e-1), logit
+  deviation 9.72e-2 and 9.39e-2 (bound 9.3e-2).

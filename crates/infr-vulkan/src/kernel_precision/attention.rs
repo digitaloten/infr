@@ -240,6 +240,31 @@ fn attn_flash_cm8_matches_its_emulation() {
     run_attention_family("attn_flash_cm8");
 }
 
+/// A card with the 8x8x16 tile whose driver refuses a case's own kernel runs `attn_nc_fa` in its
+/// place, and the family skips that case with a reason instead of failing on the other kernel.
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn a_refused_cm8_kernel_skips_its_emulation_case() {
+    const NAME: &str = "a_refused_cm8_kernel_skips_its_emulation_case";
+    const REFUSED: &str = "attn_flash_cm8_hd128_g2";
+    let all = cases();
+    let case = all.iter().find(|c| c.stem == REFUSED).expect("a case");
+    let inp = case_inputs(case, 1);
+    let Some(taken) = run_case(case, &inp, scale_f32(case.hd_k())) else {
+        return;
+    };
+    if let Some(why) = unreachable_reason(case, &taken) {
+        infr_testkit::not_exercised(NAME, why);
+        return;
+    }
+    crate::TEST_KERNEL_FAIL.with(|k| k.set(Some(REFUSED)));
+    let run = run_case(case, &inp, scale_f32(case.hd_k()));
+    crate::TEST_KERNEL_FAIL.with(|k| k.set(None));
+    let run = run.expect("the device ran the case a moment ago");
+    let why = unreachable_reason(case, &run).expect("a refused kernel is a reason to skip");
+    assert!(why.contains("refused the kernel"), "{why}");
+}
+
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn attn_nc_fa_matches_its_emulation() {

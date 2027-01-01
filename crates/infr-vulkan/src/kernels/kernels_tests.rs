@@ -2264,6 +2264,8 @@ fn the_cm8_flash_builds_cover_their_shapes_within_32_kib() {
 /// The scaled score, the subtraction from it and the running sum carry `NoContraction` in every
 /// `attn_flash_cm8` build: a driver that fused them in one `GQA_G` build and not in another would
 /// break their bit identity. The only undecorated float multiplies are by 2^15 and 2^-15, exact.
+/// This reads the built SPIR-V, not the source: glslang spreads one `precise` over every value it
+/// depends on, so a `precise` whose sites another one still covers can go without failing here.
 #[test]
 fn the_cm8_flash_builds_forbid_contraction_where_bits_must_agree() {
     const OP_DECORATE: u32 = 71;

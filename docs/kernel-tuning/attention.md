@@ -137,7 +137,15 @@ On an Arc A770 (Mesa 26.2.4 ANV, Qwen3-1.7B `Q4_K_M`) `pp512` gains `+2.3%` at
 `+79.0%` at `d32768` (`421.9 -> 755.2 t/s`) in an ABBA, the same on
 `gemma-4-E4B-it` (`+1.1%` to `+2.1%`), and `pp16`–`pp64` at `d16384` gain
 `+21.7%` to `+26.4%` in a single A/B; an Arc A750 (Mesa 26.3.3 ANV, Qwen3-0.6B)
-gains `1.27x` at `d16384` and `1.46x` at `d32768`. Its output is not
+gains `1.27x` at `d16384` and `1.46x` at `d32768`. It has no row floor of its
+own. On that A750 with Qwen3-0.6B at `d16384` it takes `pp8` from `49.0` to
+`47.4 t/s` (-3.4%) and `pp32` from `185.7` to `172.7 t/s` (-7.0%) against
+`attn_nc_fa`, and leaves `pp16` about level (`94.8 -> 95.7 t/s`; ABBA at
+`03b749d07`, 2027-01-01). Its tile holds 64 rows at head dim 128 and 32 at 256,
+counted over all heads of the tile, and runs whole however few are live. That
+can explain `pp8`, not `pp32`, which fills the two-head tile this model takes.
+Why Qwen3-1.7B on the A770 gained at `pp16`–`pp64` is not explained either: the
+two runs differ in card, driver, model and commit. Its output is not
 `attn_nc_fa`'s bit for bit: greedy text changes on gemma-3-1b (not on
 Qwen3-0.6B), and on the Arc A750 `gpu_deep_tolerance_gemma3` failed with it on
 at `c5cc15aec` and fails both ways at `49f3b1020`, the known miss at position
