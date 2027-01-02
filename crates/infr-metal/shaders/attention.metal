@@ -989,7 +989,8 @@ kernel void attnflash_f16kv(device const half*  q   [[buffer(0)]],
 // softmax runs in base-2 log space (`exp2`, with `scale`, ALiBi slope, and sinks multiplied by
 // log2(e)), scales stored `half` probabilities in disjoint `sp` by `2^15` (`FLASH2_P_EXP_BIAS =
 // 15.0f`: max `32768 < 65504`, full normal `half` precision down to `2^-29`, cutoff at `2^-40`),
-// cancels that factor via `1 / S`, uses two barriers per KV step, and feeds P to the V MMA as
+// cancels that factor via `1 / S`, uses two barriers per KV step (`ALIAS_SP` overlays `sp` on `ss`
+// and adds a third loop-tail barrier), and feeds P to the V MMA as
 // half fragments against half V fragments. On edge/diagonal blocks, a live key whose scaled
 // weight underflows to `0` in `half` also skips its V load (`pw != 0.0f`); interior blocks still
 // carry `0 * V` through the MMA. In `attnflash2_body`, one barrier after the KV loop orders the
@@ -1073,13 +1074,14 @@ static inline void flash2_stage_q(device const half* q,
 // Works in base-2 log space (`exp2`) with `scale` (and ALiBi slope / sinks) scaled by log2(e),
 // scales stored `half` weights by `2^15` (max `32768 < 65504`, normal down to `2^-29`, cutoff
 // `2^-40`; cancelled by `1 / S`) into a disjoint `sp_out` buffer so each KV loop step needs only
-// two threadgroup barriers.
+// two threadgroup barriers (`ALIAS_SP` overlays `sp` on `ss` and needs a third loop-tail barrier).
 constant constexpr float FLASH2_LOG2E = 1.4426950408889634f;
 constant constexpr float FLASH2_P_EXP_BIAS = 15.0f;
-template<uint hd, uint NSG, uint C, bool BIDIR, bool WRITE_SMS, bool RESCALE_SO>
+template<uint hd, uint NSG, uint C, bool BIDIR, bool WRITE_SMS, bool RESCALE_SO,
+         bool ALIAS_SP = false>
 static inline void flash2_softmax(Flash2Args p,
                                   uint r0, uint abs0, uint ic, float alibi_slope,
-                                  threadgroup const float* ss_in,
+                                  threadgroup float* ss_io,
                                   threadgroup half* sp_out,
                                   threadgroup float* so,
                                   threadgroup float* sms,
@@ -1097,7 +1099,7 @@ static inline void flash2_softmax(Flash2Args p,
         uint absr = BIDIR ? p.pos + min(r0 + j, p.rows - 1u) : abs0 + j;
         uint2 range = flash2_kv_range<BIDIR>(p.mask_type, p.window, p.kv_len, absr);
         float m = M[jj];
-        threadgroup const float2* ss2 = (threadgroup const float2*)(ss_in + j * SH);
+        threadgroup const float2* ss2 = (threadgroup const float2*)(ss_io + j * SH);
         threadgroup half2* sp2 = (threadgroup half2*)(sp_out + j * SH);
         float2 scores[NP];
         bool2 valid[NP];
@@ -1119,12 +1121,20 @@ static inline void flash2_softmax(Flash2Args p,
         }
         float mnew = simd_max(local_max);
         float ms = exp2(m - mnew);
+        // When `sp` aliases `ss`, every lane in this simdgroup must finish reading its `float2`
+        // scores before any lane overwrites the same row. The store goes through `ss_io` so this
+        // function touches the row only as float; barrier B orders Phase 3's `half` reads.
+        if (ALIAS_SP) simdgroup_barrier(mem_flags::mem_threadgroup);
         float local_sum = 0.0f;
         for (uint kk = 0; kk < NP; kk++) {
             float2 pw = float2(valid[kk].x ? exp2((scores[kk].x - mnew) + FLASH2_P_EXP_BIAS) : 0.0f,
                                valid[kk].y ? exp2((scores[kk].y - mnew) + FLASH2_P_EXP_BIAS) : 0.0f);
             half2 pwh = half2(pw);
-            sp2[tiisg + 32u * kk] = pwh;
+            if (ALIAS_SP) {
+                ss_io[j * SH + tiisg + 32u * kk] = as_type<float>(pwh);
+            } else {
+                sp2[tiisg + 32u * kk] = pwh;
+            }
             local_sum += (float)pwh.x + (float)pwh.y;
         }
         S[jj] = S[jj] * ms + simd_sum(local_sum);
@@ -1137,7 +1147,7 @@ static inline void flash2_softmax(Flash2Args p,
     }
 }
 
-template<uint hd, uint NSG, uint C, bool BIDIR>
+template<uint hd, uint NSG, uint C, bool BIDIR, bool ALIAS_SP = false>
 inline void attnflash2_body(device const half*  q,
                             device const half*  k,
                             device const half*  v,
@@ -1152,6 +1162,7 @@ inline void attnflash2_body(device const half*  q,
                             ushort sgitg,
                             ushort tiisg) {
     constexpr uint QT = 8, NQ = QT / NSG, SH = C;
+    constexpr uint SP_SH = ALIAS_SP ? (2u * C) : C;
 
     uint ntq = (p.rows + QT - 1u) / QT;
     uint qt = tgpig.x % ntq;          // same-head tiles adjacent (SLC — see attnflash_f16kv)
@@ -1231,9 +1242,10 @@ inline void attnflash2_body(device const half*  q,
                 ps += 16u * NSG;
             }
         }
-        // Barrier A: orders `ss` writes from Phase 1 and finishes the prior step's `sp`/`so`.
+        // Barrier A: orders `ss` writes from Phase 1 and finishes the prior step's `sp`/`so`
+        // (with `ALIAS_SP`, the loop-tail barrier already finished the prior step's `sp` reads).
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        flash2_softmax<hd, NSG, C, BIDIR, false, true>(
+        flash2_softmax<hd, NSG, C, BIDIR, false, true, ALIAS_SP>(
             p, r0, abs0, ic, alibi_slope, ss, sp, so, nullptr, S, M, sgitg, tiisg);
         // Barrier B: orders `sp`/`so` writes from Phase 2 and finishes reads of `ss`.
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1246,7 +1258,7 @@ inline void attnflash2_body(device const half*  q,
             threadgroup float* sot = so + 8u * sgitg;
             for (uint ii = 0; ii < no; ii++) simdgroup_load(lo[ii], sot + 8u * NSG * ii, hd);
             device const half* pv = v + ((ulong)ic_row * p.n_kv + kvh) * hd + 8u * sgitg;
-            flash_pv<no, NSG>(lo, sp, SH, pv, kvstride, C / 8u);
+            flash_pv<no, NSG>(lo, sp, SP_SH, pv, kvstride, C / 8u);
             for (uint ii = 0; ii < no; ii++) simdgroup_store(lo[ii], sot + 8u * NSG * ii, hd);
         } else {
             uint nkeys = min(C, hi_max - ic);
@@ -1254,7 +1266,7 @@ inline void attnflash2_body(device const half*  q,
                 uint j = jj * NSG + sgitg;
                 if (r0 + j >= p.rows) continue;
                 threadgroup float4* so4 = (threadgroup float4*)so + j * hd4;
-                threadgroup const half* ps = sp + j * SH;
+                threadgroup const half* ps = sp + j * SP_SH;
                 for (uint kk = 0; kk < nkeys; kk++) {
                     float pw = (float)ps[kk];
                     if (pw != 0.0f) {
@@ -1267,6 +1279,9 @@ inline void attnflash2_body(device const half*  q,
                 }
             }
         }
+        // When `sp` aliases `ss`, keep every simdgroup from starting the next iteration's `ss`
+        // store before peers finish reading this iteration's `sp`.
+        if (ALIAS_SP && ic + C < hi_max) threadgroup_barrier(mem_flags::mem_threadgroup);
         ic_row += C;
         if (!BIDIR && p.cap_rows > 0u && ic_row == p.cap_rows) ic_row = 0u;
     }
@@ -1307,6 +1322,23 @@ kernel void attnflash2_f16kv_t(device const half*  q   [[buffer(0)]],
     threadgroup half  sp[8u * C];
     Flash2Args a = {p.rows, p.kv_len, p.n_head, p.n_kv, p.scale, p.window, p.pos, 0u, 0u, p.cap_rows};
     attnflash2_body<hd, NSG, C, false>(q, k, v, nullptr, dst, a, sq, so, ss, sp, tgpig, sgitg, tiisg);
+}
+
+template<uint hd, uint NSG, uint C>
+kernel void attnflash2_f16kv_alias_t(device const half*  q   [[buffer(0)]],
+                                     device const half*  k   [[buffer(1)]],
+                                     device const half*  v   [[buffer(2)]],
+                                     device float*       dst [[buffer(3)]],
+                                     constant AttnParams& p  [[buffer(4)]],
+                                     uint3  tgpig [[threadgroup_position_in_grid]],
+                                     ushort sgitg [[simdgroup_index_in_threadgroup]],
+                                     ushort tiisg [[thread_index_in_simdgroup]]) {
+    threadgroup half  sq[8u * hd];
+    threadgroup float so[8u * hd];
+    threadgroup float ss[8u * C];
+    Flash2Args a = {p.rows, p.kv_len, p.n_head, p.n_kv, p.scale, p.window, p.pos, 0u, 0u, p.cap_rows};
+    attnflash2_body<hd, NSG, C, false, true>(
+        q, k, v, nullptr, dst, a, sq, so, ss, (threadgroup half*)ss, tgpig, sgitg, tiisg);
 }
 
 template<uint hd, uint NSG, uint C>
@@ -1516,13 +1548,15 @@ template [[host_name("attnflash2_c128_f16kv_hd128")]]
 kernel attnflash2_c128_t attnflash2_f16kv_t<128, 4, 128>;
 // Deep wide-batch C=256 instantiations (cut barriers and rescale/so round-trips at deep KV):
 // hd=64: sq 1KB + ss 8KB + sp 4KB + sms/sscale 64B = 13.1KB shared, register-resident O + q_reg.
+// Keeps disjoint `sp`: already below 16KB; aliasing regressed L1B by 0.25-0.31%.
 typedef decltype(attnflash2_f16kv_rego_t<64, 4, 256>) attnflash2_c256_rego_t;
 template [[host_name("attnflash2_c256_f16kv_hd64")]]
 kernel attnflash2_c256_rego_t attnflash2_f16kv_rego_t<64, 4, 256>;
-// hd=128: sq 2KB + so 4KB + ss 8KB + sp 4KB = 18KB shared.
-typedef decltype(attnflash2_f16kv_t<128, 4, 256>) attnflash2_c256_t;
+// hd=128: `sp` aliases `ss` via row pitch 2*C halfs — sq 2KB + so 4KB + ss 8KB = 14KB shared
+// (consistent with Apple9's 16KB occupancy boundary, outweighing the extra loop-tail barrier).
+typedef decltype(attnflash2_f16kv_alias_t<128, 4, 256>) attnflash2_c256_t;
 template [[host_name("attnflash2_c256_f16kv_hd128")]]
-kernel attnflash2_c256_t attnflash2_f16kv_t<128, 4, 256>;
+kernel attnflash2_c256_t attnflash2_f16kv_alias_t<128, 4, 256>;
 // DiffusionGemma's hd=256 sliding-window canvas layers: the same shared memory as hd=256 above.
 typedef decltype(attnflash2_canvas_f16kv_t<256, 4, 64>) attnflash2_canvas_t;
 template [[host_name("attnflash2_canvas_f16kv_hd256")]]
