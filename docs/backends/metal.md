@@ -212,9 +212,11 @@ O(kv_len) chain:
   `min(pos + rows / 2, window)` of at least 4,096 at `hd=64` or 8,192 at
   `hd=128`), `attnflash2_c256_f16kv_hd64`
   (`attnflash2_f16kv_rego_t<64, 4, 256>`, 13.1 KiB shared) and
-  `attnflash2_c256_f16kv_hd128` (`attnflash2_f16kv_t<128, 4, 256>`, 18 KiB
-  shared) widen the KV block to `C=256` to cut barriers and `so`/rescale
-  round-trips (`C=256` on `hd=64` stays register-resident; `hd=256` stays at
+  `attnflash2_c256_f16kv_hd128` (`attnflash2_f16kv_alias_t<128, 4, 256>`, 14
+  KiB shared) widen the KV block to `C=256` to cut barriers and `so`/rescale
+  round-trips (`C=256` on `hd=64` stays register-resident with disjoint `sp`;
+  `hd=128` aliases `sp` into `ss` at row pitch `2*C` halfs with a loop-tail
+  barrier to drop below Apple9's 16 KiB occupancy boundary; `hd=256` stays at
   `C=64`; requiring `rows >= 256` keeps shorter launches off the wider scalar
   diagonal pass on unaligned contexts). On wrapped sliding-window ring caches
   (wide launches with `rows * n_head >= 256`) whose row capacity is a multiple
