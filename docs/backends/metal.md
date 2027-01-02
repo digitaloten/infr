@@ -197,23 +197,27 @@ O(kv_len) chain:
   `attnflash2_body_rego` run softmax in base-2 log space (`exp2`, scaling
   `scale`, ALiBi slopes, and sinks by log2(e)), store `2^15`-scaled `half`
   probabilities (max `32768 < 65504`, full normal precision down to `2^-29`,
-  cutoff `2^-40`; cancelled by `1 / S`) in a disjoint `sp` buffer for
-  `half`×`half`->`f32` `simdgroup_matrix` P·V, pair QK^T score fragments so Q
-  loads once per pair, and use two threadgroup barriers per KV step (with one
-  post-loop barrier in `attnflash2_body` before the row-split O/S epilogue). At
-  `hd=64`, `attnflash2_f16kv_hd64` runs `attnflash2_f16kv_rego_t`, keeping both
-  its two O fragments and its `q_reg[hd/8]` half Q fragments resident in
-  registers across the KV loop (4.1 KiB shared memory). Wider shapes (`hd=128`,
-  `hd=256`, `C=128`, and `attnflash2_canvas_f16kv_hd256`) keep O staged in
-  threadgroup `so` (9, 15, 12, and 15 KiB shared memory respectively) because
-  holding 4–8 O fragments live across QK^T and softmax hits
-  register-pressure/occupancy cliffs on M3 Pro. For deep non-windowed causal
-  launches (`rows >= 256`, `window == 0`, and average causal prefix
-  `pos + rows / 2` of at least 4,096 at `hd=64` or 8,192 at `hd=128`),
-  `attnflash2_c256_f16kv_hd64` (`attnflash2_f16kv_rego_t<64, 4, 256>`, 13.1 KiB
-  shared) and `attnflash2_c256_f16kv_hd128` (`attnflash2_f16kv_t<128, 4, 256>`,
-  18 KiB shared) widen the KV block to `C=256` to cut barriers and `so`/rescale
-  round-trips (`C=256` on `hd=64` stays register-resident; `hd=256` stays at
+  cutoff `2^-40`; cancelled by `1 / S`) in a disjoint `sp` buffer (except
+  `attnflash2_c256_f16kv_hd128`, which overlays `sp` on `ss` and adds a third
+  barrier between KV steps) for `half`×`half`->`f32` `simdgroup_matrix` P·V,
+  pair QK^T score fragments so Q loads once per pair, and use two threadgroup
+  barriers per KV step (with one post-loop barrier in `attnflash2_body` before
+  the row-split O/S epilogue). At `hd=64`, `attnflash2_f16kv_hd64` runs
+  `attnflash2_f16kv_rego_t`, keeping both its two O fragments and its
+  `q_reg[hd/8]` half Q fragments resident in registers across the KV loop (4.1
+  KiB shared memory). Wider shapes (`hd=128`, `hd=256`, `C=128`, and
+  `attnflash2_canvas_f16kv_hd256`) keep O staged in threadgroup `so` (9, 15, 12,
+  and 15 KiB shared memory respectively) because holding 4–8 O fragments live
+  across QK^T and softmax hits register-pressure/occupancy cliffs on M3 Pro. For
+  deep non-windowed causal launches (`rows >= 256`, `window == 0`, and average
+  causal prefix `pos + rows / 2` of at least 4,096 at `hd=64` or 8,192 at
+  `hd=128`), `attnflash2_c256_f16kv_hd64`
+  (`attnflash2_f16kv_rego_t<64, 4, 256>`, 13.1 KiB shared) and
+  `attnflash2_c256_f16kv_hd128` (`attnflash2_f16kv_alias_t<128, 4, 256>`, 14 KiB
+  shared) widen the KV block to `C=256` to cut barriers and `so`/rescale
+  round-trips (`C=256` on `hd=64` stays register-resident with disjoint `sp`;
+  `hd=128` aliases `sp` into `ss` at row pitch `2*C` halfs with a loop-tail
+  barrier, consistent with Apple9's 16 KiB occupancy boundary; `hd=256` stays at
   `C=64`; requiring `rows >= 256` keeps shorter launches off the wider scalar
   diagonal pass on unaligned contexts). On wrapped sliding-window ring caches
   (wide launches with `rows * n_head >= 256`) whose row capacity is a multiple
