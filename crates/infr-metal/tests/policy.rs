@@ -1343,3 +1343,44 @@ fn hyper_mix_bound_matches_host() {
         "elementwise_norms.metal's altup_predict cache is no longer sized by HC_MAX"
     );
 }
+
+#[test]
+fn prefer_quant_cmm64_requires_at_least_128_rows_aligned_width_and_even_32_strips() {
+    for (m, want) in [
+        (0usize, false),
+        (32, false),
+        (64, false),
+        (96, false),
+        (127, false),
+        (128, true),
+        (129, false),
+        (160, false),
+        (161, true),
+        (180, true),
+        (192, true),
+        (193, false),
+        (224, false),
+        (225, true),
+        (256, true),
+        (480, false),
+        (512, true),
+        (544, false),
+        (576, true),
+    ] {
+        assert_eq!(policy::prefer_quant_cmm64(m, 128), want, "m={m} out_f=128");
+    }
+    for (out_f, want) in [
+        (0usize, true),
+        (63, false),
+        (64, true),
+        (65, false),
+        (127, false),
+        (128, true),
+    ] {
+        assert_eq!(
+            policy::prefer_quant_cmm64(128, out_f),
+            want,
+            "m=128 out_f={out_f}"
+        );
+    }
+}

@@ -726,8 +726,8 @@ RT_KERNEL(linear_f32_rt, DEC16_F32)
 // per K-step (128 threads = the whole 64x32 weight tile), and x is cast f32->f16 inline during
 // staging (no separate cast pass). Each simdgroup owns a 32-output x 16-token quadrant as 8 f32
 // accumulators; a partial token tile stages through threadgroup memory and row-guards the copy,
-// so every tile takes the MMA path. Requires out_f % 64 == 0 and in_f % 32 == 0; other shapes
-// fall back to the per-simdgroup HGEMM.
+// so every tile takes the MMA path. Requires out_f % 64 == 0 and in_f % 32 == 0; wide even-strip
+// m >= 128 shapes route to linear_*_cmm64, and other shapes fall back to the per-simdgroup HGEMM.
 #define CMM_UNROLL(x) _Pragma("clang loop unroll(full)") for (x)
 #define CMM_KERNEL_TYPED(NAME, DEC, WTYPE, WMAT, XTYPE, XVEC, XMAT, SHWORDS, SBOFF)             \
 kernel void NAME(device const float*  x     [[buffer(0)]],                                       \
@@ -857,6 +857,141 @@ kernel void NAME(device const float*  x     [[buffer(0)]],                      
     CMM_KERNEL_TYPED(NAME, DEC, bfloat, simdgroup_bfloat8x8, float, float4, simdgroup_float8x8, 2048, 1024)
 #define CMM_F32_KERNEL(NAME, DEC)                                                                 \
     CMM_KERNEL_TYPED(NAME, DEC, float, simdgroup_float8x8, float, float4, simdgroup_float8x8, 3072, 2048)
+
+// Wide-prefill 64x64 cooperative GEMM (256 threads / 8 simdgroups, 8.03 KiB shared): halves weight
+// loads relative to CMM_KERNEL while all 256 threads cooperatively issue coalesced 128 B activation
+// loads (4 threads per row). Drops the three simdgroup_barrier(mem_flags::mem_none) calls inside the
+// K=32 MMA loop (matching SMM_KERNEL and attention.metal). Partial or row-scaled tiles stage in two
+// 32-row halves through shraw[0..2047].
+#define CMM64_KERNEL(NAME, DEC)                                                                   \
+kernel void NAME(device const float*  x     [[buffer(0)]],                                        \
+                 device const uchar*  codes [[buffer(1)]],                                        \
+                 device const uchar*  scm   [[buffer(2)]],                                        \
+                 device const uchar*  dd    [[buffer(3)]],                                        \
+                 device float*        dst   [[buffer(4)]],                                        \
+                 device const float*  srow  [[buffer(5)]],                                        \
+                 constant QLinParams& p     [[buffer(6)]],                                        \
+                 uint gid  [[thread_position_in_grid]],                                           \
+                 uint lane [[thread_index_in_simdgroup]],                                         \
+                 uint sgid [[simdgroup_index_in_threadgroup]]) {                                  \
+    uint tgix = gid / 256u;                                                                       \
+    uint nto = p.out_f / 64u;                                                                     \
+    uint ntm = (p.m + 63u) / 64u;                                                                 \
+    if (tgix >= ntm * nto) return;                                                                \
+    /* for m <= 512 (ntm <= 8) vary token tiles fastest; above that, keep weight tiles fastest */ \
+    uint to = (ntm <= 8u) ? (tgix / ntm) : (tgix % nto);                                          \
+    uint tm = (ntm <= 8u) ? (tgix % ntm) : (tgix / nto);                                          \
+    uint ro = to * 64u;                                                                           \
+    uint rt = tm * 64u;                                                                           \
+    uint tid = sgid * 32u + lane;                                                                 \
+    uint nr1 = min(64u, p.m - rt);                                                                \
+    uint sg_o = sgid & 1u;                                                                        \
+    uint sg_m = sgid >> 1;                                                                        \
+    threadgroup float shraw[2056];                                                                \
+    threadgroup half* sa = (threadgroup half*)shraw;                                              \
+    threadgroup half* sb = (threadgroup half*)(shraw + 1024);                                     \
+    threadgroup uint* sg_scaled = (threadgroup uint*)(shraw + 2048);                              \
+    uint lr0 = tid >> 1;                                                                          \
+    uint il0 = tid & 1u;                                                                          \
+    uint lr1 = tid >> 2;                                                                          \
+    uint iyk = (tid & 3u) * 8u;                                                                   \
+    uint lr1c = min(lr1, nr1 - 1u);                                                               \
+    float my_s = srow[rt + lr1c];                                                                 \
+    float my_inv_s = f16_inv_scale_from_scale(my_s);                                              \
+    {                                                                                             \
+        uint sg_any = simd_any(my_s != 1.0f) ? 1u : 0u;                                           \
+        if (lane == 0u) sg_scaled[sgid] = sg_any;                                                 \
+    }                                                                                             \
+    simdgroup_half8x8 ma[4];                                                                      \
+    simdgroup_half8x8 mb[2];                                                                      \
+    simdgroup_float8x8 mc[8];                                                                     \
+    CMM_UNROLL(uint i = 0; i < 8u; i++) mc[i] = simdgroup_float8x8(0.0f);                         \
+    uint nb = p.in_f >> 4;                                                                        \
+    for (uint k0 = 0; k0 < p.in_f; k0 += 32u) {                                                   \
+        half wkh[16];                                                                             \
+        if (sgid < 4u) {                                                                          \
+            ulong bi = (ulong)(ro + lr0) * nb + (ulong)(k0 >> 4) + il0;                           \
+            float wk[16];                                                                         \
+            DEC(wk)                                                                               \
+            CMM_UNROLL(uint i = 0; i < 16u; i++) wkh[i] = (half)wk[i];                            \
+        }                                                                                         \
+        device const float4* yy =                                                                 \
+            (device const float4*)(x + (ulong)(rt + lr1c) * p.in_f + k0 + iyk);                   \
+        half4 yv0 = half4(yy[0] * my_inv_s);                                                      \
+        half4 yv1 = half4(yy[1] * my_inv_s);                                                      \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                          \
+        if (sgid < 4u) {                                                                          \
+            uint sy = lr0 >> 3;                                                                   \
+            uint lx = lr0 & 7u;                                                                   \
+            CMM_UNROLL(uint i = 0; i < 16u; i++) {                                                \
+                uint sx = 2u * il0 + (i >> 3);                                                    \
+                sa[64u * (8u * sx + sy) + 8u * (i & 7u) + lx] = wkh[i];                           \
+            }                                                                                     \
+        }                                                                                         \
+        {                                                                                         \
+            uint ib = 8u * (tid & 3u) + (lr1 >> 3);                                               \
+            uint ly = lr1 & 7u;                                                                   \
+            threadgroup half4* sb4 = (threadgroup half4*)(sb + 64u * ib + 8u * ly);               \
+            sb4[0] = yv0;                                                                         \
+            sb4[1] = yv1;                                                                         \
+        }                                                                                         \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                          \
+        threadgroup const half* lsma = sa + 4u * 64u * sg_o;                                      \
+        threadgroup const half* lsmb = sb + 2u * 64u * sg_m;                                      \
+        CMM_UNROLL(uint ik = 0; ik < 4u; ik++) {                                                  \
+            CMM_UNROLL(uint i = 0; i < 4u; i++) simdgroup_load(ma[i], lsma + 64u * i, 8);         \
+            CMM_UNROLL(uint i = 0; i < 2u; i++) simdgroup_load(mb[i], lsmb + 64u * i, 8);         \
+            CMM_UNROLL(uint i = 0; i < 8u; i++)                                                   \
+                simdgroup_multiply_accumulate(mc[i], mb[i >> 2], ma[i & 3u], mc[i]);              \
+            lsma += 8u * 64u;                                                                     \
+            lsmb += 8u * 64u;                                                                     \
+        }                                                                                         \
+    }                                                                                             \
+    if (p.in_f == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);                            \
+    bool any_scaled = (sg_scaled[0] | sg_scaled[1] | sg_scaled[2] | sg_scaled[3] |                \
+                       sg_scaled[4] | sg_scaled[5] | sg_scaled[6] | sg_scaled[7]) != 0u;          \
+    if (rt + 64u <= p.m && !any_scaled) {                                                         \
+        device float* C = dst + (ro + 32u * sg_o) +                                               \
+                          (ulong)(rt + 16u * sg_m) * p.out_f;                                     \
+        CMM_UNROLL(uint i = 0; i < 8u; i++)                                                       \
+            simdgroup_store(mc[i], C + 8u * (i & 3u) + 8u * p.out_f * (i >> 2), p.out_f);         \
+    } else {                                                                                      \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                          \
+        if (sg_m < 2u) {                                                                          \
+            threadgroup float* tc = shraw + 32u * sg_o + (16u * sg_m) * 64u;                      \
+            CMM_UNROLL(uint i = 0; i < 8u; i++)                                                   \
+                simdgroup_store(mc[i], tc + 8u * (i & 3u) + 8u * 64u * (i >> 2), 64u);            \
+        }                                                                                         \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                          \
+        if (sgid == 0u) {                                                                         \
+            uint lim0 = min(32u, nr1);                                                            \
+            for (uint j = lane; j < lim0; j += 32u) {                                             \
+                float rs = srow[rt + j];                                                          \
+                device float* d2 = dst + ro + (ulong)(rt + j) * p.out_f;                          \
+                threadgroup const float* c2 = shraw + j * 64u;                                    \
+                for (uint i = 0; i < 64u; i++) d2[i] = c2[i] * rs;                                \
+            }                                                                                     \
+        }                                                                                         \
+        if (nr1 > 32u) {                                                                          \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                      \
+            if (sg_m >= 2u) {                                                                     \
+                threadgroup float* tc = shraw + 32u * sg_o + (16u * (sg_m - 2u)) * 64u;           \
+                CMM_UNROLL(uint i = 0; i < 8u; i++)                                               \
+                    simdgroup_store(mc[i], tc + 8u * (i & 3u) + 8u * 64u * (i >> 2), 64u);        \
+            }                                                                                     \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                      \
+            if (sgid == 0u) {                                                                     \
+                uint lim1 = nr1 - 32u;                                                            \
+                for (uint j = lane; j < lim1; j += 32u) {                                         \
+                    float rs = srow[rt + 32u + j];                                                \
+                    device float* d2 = dst + ro + (ulong)(rt + 32u + j) * p.out_f;                \
+                    threadgroup const float* c2 = shraw + j * 64u;                                \
+                    for (uint i = 0; i < 64u; i++) d2[i] = c2[i] * rs;                            \
+                }                                                                                 \
+            }                                                                                     \
+        }                                                                                         \
+    }                                                                                             \
+}
 
 // Split-K cooperative GEMM for SMALL-m deep-k shapes (a chat turn's short suffix prefill,
 // speculative verify's k+1 rows): at m <= 64 the plain tile launches few
@@ -1068,6 +1203,38 @@ CMM_KERNEL(linear_iq1m_cmm, DEC16_IQ1M)
 CMM_KERNEL(linear_q6k_cmm, DEC16_Q6K)
 CMM_KERNEL(linear_q2k_cmm, DEC16_Q2K)
 CMM_KERNEL(linear_q3k_cmm, DEC16_Q3K)
+
+CMM64_KERNEL(linear_quik4_cmm64, DEC16_K4)
+CMM64_KERNEL(linear_quik6_cmm64, DEC16_K6)
+CMM64_KERNEL(linear_quik8_cmm64, DEC16_K8)
+CMM64_KERNEL(linear_q4k_cmm64, DEC16_Q4K_WIDE)
+CMM64_KERNEL(linear_q5k_cmm64, DEC16_Q5K_WIDE)
+CMM64_KERNEL(linear_q8_0_cmm64, DEC16_Q8_0)
+CMM64_KERNEL(linear_q5_0_cmm64, DEC16_Q5_0)
+CMM64_KERNEL(linear_q4_0_cmm64, DEC16_Q4_0)
+CMM64_KERNEL(linear_q5_1_cmm64, DEC16_Q5_1)
+CMM64_KERNEL(linear_q4_1_cmm64, DEC16_Q4_1)
+CMM64_KERNEL(linear_mxfp4_cmm64, DEC16_MXFP4)
+CMM64_KERNEL(linear_nvfp4_cmm64, DEC16_NVFP4)
+CMM64_KERNEL(linear_q2_0_cmm64, DEC16_Q2_0)
+CMM64_KERNEL(linear_pq2_0_cmm64, DEC16_PQ2_0)
+CMM64_KERNEL(linear_tq2_0_cmm64, DEC16_TQ2_0)
+CMM64_KERNEL(linear_tq1_0_cmm64, DEC16_TQ1_0)
+CMM64_KERNEL(linear_ptq1_0_cmm64, DEC16_PTQ1_0)
+CMM64_KERNEL(linear_q1_0_cmm64, DEC16_Q1_0)
+CMM64_KERNEL(linear_pq1_0_cmm64, DEC16_PQ1_0)
+CMM64_KERNEL(linear_iq4xs_cmm64, DEC16_IQ4XS)
+CMM64_KERNEL(linear_iq4nl_cmm64, DEC16_IQ4NL)
+CMM64_KERNEL(linear_iq2xxs_cmm64, DEC16_IQ2XXS)
+CMM64_KERNEL(linear_iq3xxs_cmm64, DEC16_IQ3XXS)
+CMM64_KERNEL(linear_iq3s_cmm64, DEC16_IQ3S)
+CMM64_KERNEL(linear_iq2s_cmm64, DEC16_IQ2S)
+CMM64_KERNEL(linear_iq2xs_cmm64, DEC16_IQ2XS)
+CMM64_KERNEL(linear_iq1s_cmm64, DEC16_IQ1S)
+CMM64_KERNEL(linear_iq1m_cmm64, DEC16_IQ1M)
+CMM64_KERNEL(linear_q6k_cmm64, DEC16_Q6K)
+CMM64_KERNEL(linear_q2k_cmm64, DEC16_Q2K)
+CMM64_KERNEL(linear_q3k_cmm64, DEC16_Q3K)
 CMM_F16_KERNEL(linear_f16_cmm, DEC16_F16)
 CMM_BF16_KERNEL(linear_bf16_cmm, DEC16_BF16)
 CMM_F32_KERNEL(linear_f32_cmm, DEC16_F32)

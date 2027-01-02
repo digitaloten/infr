@@ -139,9 +139,11 @@ fn q4k_q5k_use_wide_headers_only_for_cooperative_prefill() {
     let moe = include_str!("../shaders/moe.metal");
     asserts_token_seq(moe, "CMM_KERNEL(linear_q4k_cmm, DEC16_Q4K_WIDE)");
     asserts_token_seq(moe, "CMM_KERNEL(linear_q5k_cmm, DEC16_Q5K_WIDE)");
+    asserts_token_seq(moe, "CMM64_KERNEL(linear_q4k_cmm64, DEC16_Q4K_WIDE)");
+    asserts_token_seq(moe, "CMM64_KERNEL(linear_q5k_cmm64, DEC16_Q5K_WIDE)");
     let compact = despace(moe);
-    assert_eq!(compact.matches("DEC16_Q4K_WIDE").count(), 1);
-    assert_eq!(compact.matches("DEC16_Q5K_WIDE").count(), 1);
+    assert_eq!(compact.matches("DEC16_Q4K_WIDE").count(), 2);
+    assert_eq!(compact.matches("DEC16_Q5K_WIDE").count(), 2);
 
     asserts_token_seq(moe, "GEMV_KERNEL(linear_q5k, DEC16_Q5K)");
     asserts_token_seq(moe, "RT_KERNEL(linear_q4k_rt, DEC16_Q4K)");
@@ -704,4 +706,37 @@ fn the_compiled_library_holds_the_kernels_read_from_the_sources() {
         .map(|s| s.to_string())
         .collect();
     assert_eq!(have, library_kernels());
+}
+
+#[test]
+fn wide_prefill_cmm64_uses_coalesced_64x64_tile() {
+    let moe = include_str!("../shaders/moe.metal");
+    asserts_token_seq(moe, "#define CMM64_KERNEL(NAME, DEC)");
+    asserts_token_seq(moe, "uint ib = 8u * (tid & 3u) + (lr1 >> 3);");
+    asserts_token_seq(moe, "CMM64_KERNEL(linear_q4k_cmm64, DEC16_Q4K_WIDE)");
+    asserts_token_seq(moe, "CMM64_KERNEL(linear_q5_0_cmm64, DEC16_Q5_0)");
+    asserts_token_seq(moe, "CMM64_KERNEL(linear_q6k_cmm64, DEC16_Q6K)");
+}
+
+#[test]
+fn cmm_and_cmm64_instantiate_matching_decoders() {
+    let moe = include_str!("../shaders/moe.metal");
+    let parse_pairs = |macro_name: &str, suffix: &str| {
+        let prefix = format!("{macro_name}(");
+        moe.lines()
+            .filter_map(|line| {
+                let inner = line.trim().strip_prefix(&prefix)?.strip_suffix(')')?;
+                let (name, dec) = inner.split_once(',')?;
+                let base = name.trim().strip_suffix(suffix)?;
+                Some((base.to_string(), dec.trim().to_string()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let cmm = parse_pairs("CMM_KERNEL", "_cmm");
+    let cmm64 = parse_pairs("CMM64_KERNEL", "_cmm64");
+    assert_eq!(cmm.len(), 31, "expected 31 CMM_KERNEL instantiations");
+    assert_eq!(
+        cmm, cmm64,
+        "CMM_KERNEL and CMM64_KERNEL bases/decoders must match 1:1"
+    );
 }

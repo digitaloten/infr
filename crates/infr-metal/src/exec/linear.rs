@@ -69,6 +69,7 @@ pub(super) fn quant_mrv_kern(base: &str) -> Option<(&'static str, usize)> {
 pub(super) struct QuiLinearKerns {
     pub(super) hmm: &'static str,
     pub(super) cmm: &'static str,
+    pub(super) cmm64: &'static str,
     pub(super) cmm_ks: &'static str,
     pub(super) rt: &'static str,
     pub(super) smm_rt1: &'static str,
@@ -81,6 +82,7 @@ pub(super) fn qui_linear_kerns(base: &str) -> Option<QuiLinearKerns> {
             QuiLinearKerns {
                 hmm: concat!($b, "_hmm"),
                 cmm: concat!($b, "_cmm"),
+                cmm64: concat!($b, "_cmm64"),
                 cmm_ks: concat!($b, "_cmm_ks"),
                 rt: concat!($b, "_rt"),
                 smm_rt1: concat!($b, "_smm_rt1"),
@@ -237,9 +239,10 @@ pub(super) fn is_quant_linear_dtype(wdt: DType) -> bool {
         )
 }
 
-/// Whether a quantized `Op::Linear` will route through `linear_cmm` / `linear_cmm_ks` and read
-/// scratch tag 27 (`srow`). Matches the dispatch checks in `MetalBackend::linear_quant` so fused
-/// producers only run when a consumer reads the scale they write.
+/// Whether a quantized `Op::Linear` will route through `linear_cmm` / `linear_cmm64` /
+/// `linear_cmm_ks` and read scratch tag 27 (`srow`). Matches the dispatch checks in
+/// `MetalBackend::linear_quant` so fused producers only run when a consumer reads the scale they
+/// write.
 pub(super) fn quant_linear_reads_srow(
     wdt: DType,
     m: usize,
@@ -410,6 +413,25 @@ impl MetalBackend {
         let cmm_kern = kerns.cmm;
         let q5k_rt = self.metal().q5k_rt;
         args.p.extend_from_slice(&qw.dshift.to_ne_bytes());
+        // Cooperative 64x64 tile (256 threads, coalesced 128 B activation loads) for wide prefill
+        // (`m >= CMM64_MIN_ROWS`, `out_f % 64 == 0`, even 32-row strip count). Checked before
+        // `cmm`/`hmm` pipeline fetches so shorter or odd-strip runs never build `*_cmm64`
+        // pipelines. Falls through cleanly to `linear_cmm` if a device caps the pipeline below
+        // 256 threads.
+        if crate::policy::prefer_quant_cmm64(m, out_f) {
+            let cmm64_pso = self.pipelines.get(kerns.cmm64)?;
+            if cmm64_pso.max_total_threads_per_threadgroup() >= 256 {
+                return self.linear_cmm64(
+                    r,
+                    &QuantLinear {
+                        args: &args,
+                        qw,
+                        off,
+                    },
+                    cmm64_pso,
+                );
+            }
+        }
         // Register-tiled small-M kernel (`m = 4..=16`, `in_f % 64 == 0`, `out_f <= 65535`),
         // checked before `cmm`/`hmm` pipeline fetches so pure small-M runs do not build unused
         // cooperative GEMM pipelines. Respects the measured `IQ4_NL` / `Q5_K` `m = 4` `_rt`
@@ -647,6 +669,49 @@ impl MetalBackend {
             p,
             sgs * 32,
             32,
+        );
+        r.loc[dst.0 as usize] = Loc::Device;
+        Ok(())
+    }
+
+    /// The cooperative 64x64 quantized tile (256 threads, coalesced 128 B activation loads).
+    fn linear_cmm64(&self, r: &mut Resident, q: &QuantLinear<'_>, pso: Pso) -> Result<()> {
+        let QuantLinear {
+            args,
+            ref qw,
+            off:
+                QuiOffsets {
+                    codes_off,
+                    scm_off,
+                    dd_off,
+                },
+        } = *q;
+        let LinearArgs {
+            ref bx,
+            ref p,
+            m,
+            in_f,
+            out_f,
+            dst,
+            ..
+        } = *args;
+        let srow = self.row_scale_f16(r, bx, m, in_f, 27)?;
+        let bd = self.dev_dst(r, dst, m * out_f)?;
+        self.encode_tg_off(
+            r,
+            &pso,
+            &[
+                (bx.as_ref(), 0),
+                (&qw.codes, codes_off),
+                (&qw.scm, scm_off),
+                (&qw.dd, dd_off),
+                (bd.as_ref(), 0),
+                (srow.as_ref(), 0),
+            ],
+            1 << 4,
+            p,
+            m.div_ceil(64) * (out_f / 64) * 256,
+            256,
         );
         r.loc[dst.0 as usize] = Loc::Device;
         Ok(())

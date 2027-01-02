@@ -88,15 +88,30 @@ single-generation lifetime:
 Per-format `DEC16_*` macros decode the 16-element block with global index `bi`
 into `wk[16]`; the following kernel shapes instantiate each format:
 
-| shape                             | route                                                                                   | precision                                |
-| --------------------------------- | --------------------------------------------------------------------------------------- | ---------------------------------------- |
-| `linear_*` GEMV                   | m == 1 (decode)                                                                         | exact f32 (bit-for-bit dequant, f32 dot) |
-| `linear_*_ks` k-split GEMV        | m == 1, row groups ≤ 4096 AND k deep enough to feed 4 simdgroups twice                  | exact f32, reassociated                  |
-| `linear_*_smm_rt1` / `_smm_rt2`   | 4 ≤ m ≤ 16 (rt1: 4–8, rt2: 9–16), in_f % 64 == 0, out_f ≤ 65535 (`kernels.metal.smm`)   | exact f32 (register-tiled 8x8 MMA)       |
-| `linear_*_rt` row-tiled           | 1 < m < 16, or out_f % 16 ≠ 0 (when SMM is off or inapplicable, and 4-row exceptions)   | exact f32                                |
-| `linear_*_cmm_ks` split-K GEMM    | 17 ≤ m ≤ 64 (or m ≥ 2 if SMM/`_mrv` skip it), out_f % 64 == 0, in_f ≥ 256, underfilled  | f16 operands, f32 accumulate, f32 reduce |
-| `linear_*_cmm` cooperative GEMM   | m > 64 (or m ≥ 2 if SMM/`_mrv` skip it & `quant_cmm_ksplit` is `None`), out_f % 64 == 0 | f16 operands, f32 accumulate             |
-| `linear_*_hmm` per-simdgroup GEMM | m > 16 (or m ≥ 16 when SMM is off/inapplicable) && out_f % 16 == 0 (fallback)           | f16 operands, f32 accumulate             |
+| shape                             | route                                                                                  | precision                                |
+| --------------------------------- | -------------------------------------------------------------------------------------- | ---------------------------------------- |
+| `linear_*` GEMV                   | m == 1 (decode)                                                                        | exact f32 (bit-for-bit dequant, f32 dot) |
+| `linear_*_ks` k-split GEMV        | m == 1, row groups ≤ 4096 AND k deep enough to feed 4 simdgroups twice                 | exact f32, reassociated                  |
+| `linear_*_smm_rt1` / `_smm_rt2`   | 4 ≤ m ≤ 16 (rt1: 4–8, rt2: 9–16), in_f % 64 == 0, out_f ≤ 65535 (`kernels.metal.smm`)  | exact f32 (register-tiled 8x8 MMA)       |
+| `linear_*_rt` row-tiled           | 1 < m < 16, or out_f % 16 ≠ 0 (when SMM is off or inapplicable, and 4-row exceptions)  | exact f32                                |
+| `linear_*_cmm_ks` split-K GEMM    | 17 ≤ m ≤ 64 (or m ≥ 2 if SMM/`_mrv` skip it), out_f % 64 == 0, in_f ≥ 256, underfilled | f16 operands, f32 accumulate, f32 reduce |
+| `linear_*_cmm` cooperative GEMM   | 64 < m < 128, or odd 32-row strips (`m % 64 ∈ 1..=32`), out_f % 64 == 0                | f16 operands, f32 accumulate             |
+| `linear_*_cmm64` wide GEMM        | m ≥ 128, `m % 64` is 0 or 33..=63, out_f % 64 == 0 (falls back to `_cmm` if cap < 256) | f16 operands, f32 accumulate             |
+| `linear_*_hmm` per-simdgroup GEMM | m > 16 (or m ≥ 16 when SMM is off/inapplicable) && out_f % 16 == 0 (fallback)          | f16 operands, f32 accumulate             |
+
+For `m >= 128` with `out_f % 64 == 0` and an even number of 32-row strips
+(`m % 64` is `0` or `33..=63`; `policy::prefer_quant_cmm64`), `linear_*_cmm64`
+widens the cooperative tile to 64-output × 64-token per 256-thread threadgroup
+(8 simdgroups, 8.03 KiB shared memory: `sa` 4 KiB, `sb` 4 KiB, and 8 `sg_scaled`
+words), cutting weight loads in half while all 256 threads cooperatively issue
+coalesced 128-byte activation loads (4 threads per row). It drops the three
+`simdgroup_barrier(mem_flags::mem_none)` calls inside the K=32 MMA loop
+(matching `SMM_KERNEL` and `attention.metal`) and stages partial or row-scaled
+tiles in two 32-row halves through the shared buffer. Below 128 rows (`m <= 64`
+keeps split-K `linear_*_cmm_ks`, `m = 65..=127` keeps `linear_*_cmm`) and on odd
+32-row strip counts (`m % 64` in `1..=32`, where a 64-row tile computes an extra
+32-row strip over `linear_*_cmm`), `policy::prefer_quant_cmm64` stays on the
+32×64 path without compiling `*_cmm64` pipelines.
 
 The cooperative GEMM is the mul_mm shape (ported from llama.cpp and adapted to
 the DEC16 decoders): a 64-output × 32-token tile per 128-thread threadgroup,
@@ -128,13 +143,13 @@ llama.cpp trade); its parity tests compare against a reference that rounds
 operands identically, keeping the tolerance at 1e-3 instead of testing nothing
 with a loosened bound.
 
-For half-cast quantized prefill GEMMs (`linear_*_cmm` / `linear_*_cmm_ks`),
-`rmsnorm_srow_f32` and 256-lane `gatedactfused_srow_f32` (falling back to
-`gatedactfused_f32` when the pipeline cap is below 256) emit tag-27 `srow`
-directly outside tape recording when `next_linear_reads_srow` confirms the next
-op is a `Linear` that consumes `dst` on the `cmm` route. `Resident::srow_cache`
-reuses `(src, m, k)` across consecutive same-input projections until a write to
-`src` or `srow` or `flush` clears it.
+For half-cast quantized prefill GEMMs (`linear_*_cmm` / `linear_*_cmm64` /
+`linear_*_cmm_ks`), `rmsnorm_srow_f32` and 256-lane `gatedactfused_srow_f32`
+(falling back to `gatedactfused_f32` when the pipeline cap is below 256) emit
+tag-27 `srow` directly outside tape recording when `next_linear_reads_srow`
+confirms the next op is a `Linear` that consumes `dst` on the `cmm` route.
+`Resident::srow_cache` reuses `(src, m, k)` across consecutive same-input
+projections until a write to `src` or `srow` or `flush` clears it.
 
 ## Attention routing
 

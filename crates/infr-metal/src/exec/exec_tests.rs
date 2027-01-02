@@ -581,6 +581,7 @@ fn qui_linear_kerns_are_format_matched() {
             qui_linear_kerns(base).unwrap_or_else(|| panic!("no registry entry for base {base}"));
         assert_eq!(k.hmm, format!("{base}_hmm").as_str());
         assert_eq!(k.cmm, format!("{base}_cmm").as_str());
+        assert_eq!(k.cmm64, format!("{base}_cmm64").as_str());
         assert_eq!(k.rt, format!("{base}_rt").as_str());
         let expected_cmm_ks = format!("{base}_cmm_ks");
         assert_eq!(k.cmm_ks, expected_cmm_ks.as_str());

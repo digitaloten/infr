@@ -19,6 +19,7 @@ mod attention_c256;
 mod attention_decode_split;
 mod attention_gqa;
 mod attention_kv;
+mod cmm64;
 mod compress_pool;
 mod decode_tape;
 mod decode_tape_dyn;

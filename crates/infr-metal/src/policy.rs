@@ -1166,6 +1166,22 @@ impl BackendId {
     }
 }
 
+/// Minimum token rows `m` for the 64x64 cooperative quantized GEMM (`linear_*_cmm64`). Below 128
+/// rows, `m <= 64` keeps split-K (`linear_*_cmm_ks`) and `m = 65..=127` pays a mostly-empty second
+/// 64-row tile plus the staged partial epilogue, regressing against `linear_*_cmm`.
+pub const CMM64_MIN_ROWS: usize = 128;
+
+/// Whether a quantized `Op::Linear` with shape `(m, out_f)` should route to the 64x64 cooperative
+/// GEMM (`linear_*_cmm64`).
+///
+/// Requires `m >= CMM64_MIN_ROWS`, `out_f` a multiple of 64, and an even number of 32-row strips
+/// (`m % 64` is `0` or in `33..=63`, i.e., `m.div_ceil(64) * 2 == m.div_ceil(32)`). When `m % 64`
+/// falls in `1..=32`, a 64-row tile computes an extra 32-row strip over `linear_*_cmm`, which
+/// regresses across `m = 129..=480`.
+pub fn prefer_quant_cmm64(m: usize, out_f: usize) -> bool {
+    m >= CMM64_MIN_ROWS && out_f.is_multiple_of(64) && m.div_ceil(64) * 2 == m.div_ceil(32)
+}
+
 /// Choose `(ksplit, kchunk)` for quantized split-K cooperative GEMM (`linear_*_cmm_ks` +
 /// `cmm_ks_reduce`) at small and mid row counts (`m <= 64`) where the plain 32x64 tile underfills
 /// the GPU.
