@@ -82,7 +82,7 @@ fn deep_prefill_attention_has_c256_kv_chunks() {
     asserts_token_seq(src, "host_name(\"attnflash2_c256_f16kv_hd64\")");
     asserts_token_seq(src, "host_name(\"attnflash2_c256_f16kv_hd128\")");
     asserts_token_seq(src, "attnflash2_f16kv_rego_t<64, 4, 256>");
-    asserts_token_seq(src, "attnflash2_f16kv_t<128, 4, 256>");
+    asserts_token_seq(src, "attnflash2_f16kv_alias_t<128, 4, 256>");
 }
 
 #[test]
