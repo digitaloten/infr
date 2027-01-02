@@ -1133,6 +1133,11 @@ impl BackendId {
     }
 }
 
+/// Minimum token rows `m` for the 64x64 cooperative quantized GEMM (`linear_*_cmm64`). Below 64
+/// rows, half-empty 64-row tiles regress against the 32x64 `linear_*_cmm` kernel, so `m < 64`
+/// stays on `linear_*_cmm` / `linear_*_cmm_ks`.
+pub const CMM64_MIN_ROWS: usize = 64;
+
 /// Choose `(ksplit, kchunk)` for quantized split-K cooperative GEMM (`linear_*_cmm_ks` +
 /// `cmm_ks_reduce`) at small and mid row counts (`m <= 64`) where the plain 32x64 tile underfills
 /// the GPU.

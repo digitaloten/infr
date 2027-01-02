@@ -581,6 +581,7 @@ fn qui_linear_kerns_are_format_matched() {
             qui_linear_kerns(base).unwrap_or_else(|| panic!("no registry entry for base {base}"));
         assert_eq!(k.hmm, format!("{base}_hmm").as_str());
         assert_eq!(k.cmm, format!("{base}_cmm").as_str());
+        assert_eq!(k.cmm64, format!("{base}_cmm64").as_str());
         assert_eq!(k.rt, format!("{base}_rt").as_str());
         let expected_cmm_ks = format!("{base}_cmm_ks");
         assert_eq!(k.cmm_ks, expected_cmm_ks.as_str());
@@ -1914,7 +1915,7 @@ fn counters_mode_gives_row_scale_and_the_following_cmm_their_own_device_rows() {
 
     const TEST: &str = "counters_mode_gives_row_scale_and_the_following_cmm_their_own_device_rows";
     // Q4_K block: 256 values in 144 bytes. All-zero blocks are valid (scale 0.0) and enough to
-    // route m=72 (above the m <= 64 split-K band) through `row_scale_f16` + `linear_q4k_cmm`; the
+    // route m=72 (above CMM64_MIN_ROWS) through `row_scale_f16` + `linear_q4k_cmm64`; the
     // values are not under test.
     const Q4K_BLOCK_BYTES: usize = 144;
     let (m, in_f, out_f) = (72usize, 256usize, 128usize);
@@ -1961,7 +1962,7 @@ fn counters_mode_gives_row_scale_and_the_following_cmm_their_own_device_rows() {
     be.execute(plan.as_ref(), &bindings).unwrap();
     be.execute(plan.as_ref(), &bindings).unwrap();
     let names = be.dispatched_kernel_names();
-    for k in ["row_scale_f16", "linear_q4k_cmm"] {
+    for k in ["row_scale_f16", "linear_q4k_cmm64"] {
         assert!(
             names.contains(&k),
             "expected `{k}` to dispatch; saw {names:?}"
@@ -1973,10 +1974,10 @@ fn counters_mode_gives_row_scale_and_the_following_cmm_their_own_device_rows() {
         .device_row("row_scale_f16")
         .expect("a device row for row_scale_f16");
     let (cmm_calls, cmm_time) = pr
-        .device_row("linear_q4k_cmm")
+        .device_row("linear_q4k_cmm64")
         .expect("a device row of its own for the GEMM after row_scale_f16");
     assert_eq!(scale_calls, 2, "one row_scale_f16 dispatch per forward");
-    assert_eq!(cmm_calls, 2, "one linear_q4k_cmm dispatch per forward");
+    assert_eq!(cmm_calls, 2, "one linear_q4k_cmm64 dispatch per forward");
     assert!(cmm_time > std::time::Duration::ZERO);
     assert_eq!(pr.device_row("Linear"), None, "counters rows name kernels");
 }

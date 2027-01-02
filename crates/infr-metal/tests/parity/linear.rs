@@ -542,7 +542,7 @@ fn linear_woff_q8_0_coop_gemm() {
     let wf = rand_f32(256 * in_f, 36);
     let wb = quantize_q8_0(&wf);
     for (m, expect, forbid) in [
-        (72usize, "linear_q8_0_cmm", "linear_q8_0_cmm_ks"),
+        (72usize, "linear_q8_0_cmm64", "linear_q8_0_cmm_ks"),
         (40usize, "linear_q8_0_cmm_ks", "linear_q8_0_cmm"),
     ] {
         check_linear_woff_kernel(
@@ -580,7 +580,7 @@ fn linear_woff_q4k_coop_gemm() {
     let (in_f, slices) = (256usize, [128usize, 64, 64]);
     let wb = synth_q4k(256 * in_f, 38);
     for (m, expect, forbid) in [
-        (72usize, "linear_q4k_cmm", "linear_q4k_cmm_ks"),
+        (72usize, "linear_q4k_cmm64", "linear_q4k_cmm_ks"),
         (40usize, "linear_q4k_cmm_ks", "linear_q4k_cmm"),
     ] {
         check_linear_woff_kernel(
@@ -603,7 +603,7 @@ fn linear_woff_q5k_coop_gemm() {
     let (in_f, slices) = (256usize, [128usize, 64, 64]);
     let wb = synth_q5k(256 * in_f, 124);
     for (m, expect, forbid) in [
-        (72usize, "linear_q5k_cmm", "linear_q5k_cmm_ks"),
+        (72usize, "linear_q5k_cmm64", "linear_q5k_cmm_ks"),
         (40usize, "linear_q5k_cmm_ks", "linear_q5k_cmm"),
     ] {
         check_linear_woff_kernel(
@@ -877,7 +877,7 @@ fn linear_q5_0_coop_gemm_matches_dequant_reference() {
     let (in_f, out_f) = (256usize, 128usize);
     let wb = synth_q5_0(out_f * in_f, 100);
     for (m, expect, forbid) in [
-        (72usize, "linear_q5_0_cmm", "linear_q5_0_cmm_ks"),
+        (72usize, "linear_q5_0_cmm64", "linear_q5_0_cmm_ks"),
         (40usize, "linear_q5_0_cmm_ks", "linear_q5_0_cmm"),
     ] {
         check_quant_linear_parity_kernel(
@@ -922,7 +922,7 @@ fn linear_q4_0_coop_gemm_matches_dequant_reference() {
     let wf = rand_f32(out_f * in_f, 104);
     let wb = quantize_q4_0(&wf);
     for (m, expect, forbid) in [
-        (72usize, "linear_q4_0_cmm", "linear_q4_0_cmm_ks"),
+        (72usize, "linear_q4_0_cmm64", "linear_q4_0_cmm_ks"),
         (40usize, "linear_q4_0_cmm_ks", "linear_q4_0_cmm"),
     ] {
         check_quant_linear_parity_kernel(
@@ -977,7 +977,7 @@ fn linear_q4_1_coop_gemm_matches_dequant_reference() {
     let (in_f, out_f) = (256usize, 128usize);
     let wb = synth_q4_1(out_f * in_f, 112);
     for (m, expect, forbid) in [
-        (72usize, "linear_q4_1_cmm", "linear_q4_1_cmm_ks"),
+        (72usize, "linear_q4_1_cmm64", "linear_q4_1_cmm_ks"),
         (40usize, "linear_q4_1_cmm_ks", "linear_q4_1_cmm"),
     ] {
         check_quant_linear_parity_kernel(
@@ -1030,7 +1030,7 @@ fn linear_q5_1_coop_gemm_matches_dequant_reference() {
     let (in_f, out_f) = (256usize, 128usize);
     let wb = synth_q5_1(out_f * in_f, 116);
     for (m, expect, forbid) in [
-        (72usize, "linear_q5_1_cmm", "linear_q5_1_cmm_ks"),
+        (72usize, "linear_q5_1_cmm64", "linear_q5_1_cmm_ks"),
         (40usize, "linear_q5_1_cmm_ks", "linear_q5_1_cmm"),
     ] {
         check_quant_linear_parity_kernel(
@@ -1181,7 +1181,7 @@ fn linear_mxfp4_coop_gemm_matches_dequant_reference() {
     let (in_f, out_f) = (256usize, 128usize);
     let wb = synth_mxfp4(out_f * in_f, 132);
     for (m, expect, forbid) in [
-        (72usize, "linear_mxfp4_cmm", "linear_mxfp4_cmm_ks"),
+        (72usize, "linear_mxfp4_cmm64", "linear_mxfp4_cmm_ks"),
         (40usize, "linear_mxfp4_cmm_ks", "linear_mxfp4_cmm"),
     ] {
         check_quant_linear_parity_kernel(
@@ -1234,7 +1234,7 @@ fn linear_nvfp4_coop_gemm_matches_dequant_reference() {
     let (in_f, out_f) = (256usize, 128usize);
     let wb = synth_nvfp4(out_f * in_f, 136);
     for (m, expect, forbid) in [
-        (72usize, "linear_nvfp4_cmm", "linear_nvfp4_cmm_ks"),
+        (72usize, "linear_nvfp4_cmm64", "linear_nvfp4_cmm_ks"),
         (40usize, "linear_nvfp4_cmm_ks", "linear_nvfp4_cmm"),
     ] {
         check_quant_linear_parity_kernel(
@@ -1294,7 +1294,7 @@ fn linear_q2_0_coop_gemm_matches_dequant_reference() {
     let (in_f, out_f) = (320usize, 128usize);
     let wb = synth_q2_0_codec(64, out_f * in_f, 142);
     for (m, expect, forbid) in [
-        (72usize, "linear_q2_0_cmm", "linear_q2_0_cmm_ks"),
+        (72usize, "linear_q2_0_cmm64", "linear_q2_0_cmm_ks"),
         (40usize, "linear_q2_0_cmm_ks", "linear_q2_0_cmm"),
     ] {
         check_quant_linear_parity_kernel(
@@ -1358,7 +1358,7 @@ fn linear_pq2_0_coop_gemm_matches_dequant_reference() {
     let (in_f, out_f) = (384usize, 128usize);
     let wb = synth_q2_0_codec(128, out_f * in_f, 152);
     for (m, expect, forbid) in [
-        (72usize, "linear_pq2_0_cmm", "linear_pq2_0_cmm_ks"),
+        (72usize, "linear_pq2_0_cmm64", "linear_pq2_0_cmm_ks"),
         (40usize, "linear_pq2_0_cmm_ks", "linear_pq2_0_cmm"),
     ] {
         check_quant_linear_parity_kernel(
@@ -1415,7 +1415,7 @@ fn linear_tq2_0_coop_gemm_matches_dequant_reference() {
     let (in_f, out_f) = (512usize, 128usize);
     let wb = synth_tq2_0(out_f * in_f, 146);
     for (m, expect, forbid) in [
-        (72usize, "linear_tq2_0_cmm", "linear_tq2_0_cmm_ks"),
+        (72usize, "linear_tq2_0_cmm64", "linear_tq2_0_cmm_ks"),
         (40usize, "linear_tq2_0_cmm_ks", "linear_tq2_0_cmm"),
     ] {
         check_quant_linear_parity_kernel(
@@ -1475,7 +1475,7 @@ fn linear_tq1_0_coop_gemm_matches_dequant_reference() {
     let (in_f, out_f) = (512usize, 128usize);
     let wb = synth_tq1_0_codec(256, out_f * in_f, 150);
     for (m, expect, forbid) in [
-        (72usize, "linear_tq1_0_cmm", "linear_tq1_0_cmm_ks"),
+        (72usize, "linear_tq1_0_cmm64", "linear_tq1_0_cmm_ks"),
         (40usize, "linear_tq1_0_cmm_ks", "linear_tq1_0_cmm"),
     ] {
         check_quant_linear_parity_kernel(
@@ -1539,7 +1539,7 @@ fn linear_ptq1_0_coop_gemm_matches_dequant_reference() {
     let (in_f, out_f) = (640usize, 128usize);
     let wb = synth_tq1_0_codec(128, out_f * in_f, 162);
     for (m, expect, forbid) in [
-        (72usize, "linear_ptq1_0_cmm", "linear_ptq1_0_cmm_ks"),
+        (72usize, "linear_ptq1_0_cmm64", "linear_ptq1_0_cmm_ks"),
         (40usize, "linear_ptq1_0_cmm_ks", "linear_ptq1_0_cmm"),
     ] {
         check_quant_linear_parity_kernel(
@@ -1603,7 +1603,7 @@ fn linear_q1_0_coop_gemm_matches_dequant_reference() {
     let (in_f, out_f) = (640usize, 128usize);
     let wb = synth_q1_0_codec(128, out_f * in_f, 172);
     for (m, expect, forbid) in [
-        (72usize, "linear_q1_0_cmm", "linear_q1_0_cmm_ks"),
+        (72usize, "linear_q1_0_cmm64", "linear_q1_0_cmm_ks"),
         (40usize, "linear_q1_0_cmm_ks", "linear_q1_0_cmm"),
     ] {
         check_quant_linear_parity_kernel(
@@ -1664,7 +1664,7 @@ fn linear_pq1_0_coop_gemm_matches_dequant_reference() {
     let (in_f, out_f) = (576usize, 128usize);
     let wb = synth_q1_0_codec(64, out_f * in_f, 182);
     for (m, expect, forbid) in [
-        (72usize, "linear_pq1_0_cmm", "linear_pq1_0_cmm_ks"),
+        (72usize, "linear_pq1_0_cmm64", "linear_pq1_0_cmm_ks"),
         (40usize, "linear_pq1_0_cmm_ks", "linear_pq1_0_cmm"),
     ] {
         check_quant_linear_parity_kernel(
@@ -1838,7 +1838,7 @@ fn linear_q4k_gemm_matches_dequant_reference() {
     );
 }
 
-// out_f % 64 == 0 routes m=72 to single-pass `linear_*_cmm` (two full 32-row tiles + 8-row
+// out_f % 64 == 0 routes m=72 to single-pass `linear_*_cmm64` (one full 64-row tile + 8-row
 // partial) and m=40 to split-K `linear_*_cmm_ks` (one full 32-row tile + 8-row partial).
 // Same f16-operand reference as the other GEMM tests.
 #[test]
@@ -1847,7 +1847,7 @@ fn linear_q4k_coop_gemm_matches_dequant_reference() {
     let (in_f, out_f) = (256usize, 128usize);
     let wb = synth_q4k(out_f * in_f, 32);
     for (m, expect, forbid) in [
-        (72usize, "linear_q4k_cmm", "linear_q4k_cmm_ks"),
+        (72usize, "linear_q4k_cmm64", "linear_q4k_cmm_ks"),
         (40usize, "linear_q4k_cmm_ks", "linear_q4k_cmm"),
     ] {
         check_quant_linear_parity_kernel(
@@ -1868,7 +1868,7 @@ fn linear_q6k_coop_gemm_matches_dequant_reference() {
     let (in_f, out_f) = (256usize, 128usize);
     let wb = synth_q6k(out_f * in_f, 33);
     for (m, expect, forbid) in [
-        (72usize, "linear_q6k_cmm", "linear_q6k_cmm_ks"),
+        (72usize, "linear_q6k_cmm64", "linear_q6k_cmm_ks"),
         (40usize, "linear_q6k_cmm_ks", "linear_q6k_cmm"),
     ] {
         check_quant_linear_parity_kernel(
@@ -2017,7 +2017,7 @@ fn check_large_activation_gemm_parity_cfg(
 #[ignore = "requires a Metal GPU"]
 fn linear_large_activations_cmm_parity() {
     // m=72 stays above the m <= 64 split-K band and covers two full 32-row tiles plus an 8-row
-    // partial tile on `linear_q4k_cmm`.
+    // partial tile on `linear_q4k_cmm64`.
     let (m, in_f, out_f) = (72usize, 256usize, 128usize);
     check_large_activation_gemm_parity(
         DType::Q4K,
@@ -2026,7 +2026,7 @@ fn linear_large_activations_cmm_parity() {
         in_f,
         out_f,
         2.5e-3,
-        &["row_scale_f16", "linear_q4k_cmm"],
+        &["row_scale_f16", "linear_q4k_cmm64"],
     );
 }
 
@@ -2034,10 +2034,8 @@ fn linear_large_activations_cmm_parity() {
 #[ignore = "requires a Metal GPU"]
 fn cmm_scaled_row_flag_detects_each_simdgroup_and_clean_tile() {
     use infr_gguf::dequant::dequant_block;
-    // Five full 32-row tiles (m=160 stays above the m <= 64 split-K band): tiles 0..=3 each have
-    // a single loud row (> f16::MAX) in one distinct simdgroup (0..=3), so dropping any term from
-    // `sg_scaled[0] | sg_scaled[1] | sg_scaled[2] | sg_scaled[3]` fails; tile 4 has no loud rows
-    // and takes the direct full-tile `simdgroup_store` path.
+    // m=160 (above the split-K band) exercises scaled full 64-row tiles on `linear_q4k_cmm64`
+    // across multiple simdgroups plus a trailing partial tile (rows 128..159).
     let (m, in_f, out_f) = (160usize, 256usize, 128usize);
     let dtype = DType::Q4K;
     let wbytes = synth_q4k(out_f * in_f, 244);
@@ -2073,7 +2071,7 @@ fn cmm_scaled_row_flag_detects_each_simdgroup_and_clean_tile() {
     be.observe_dispatches(true);
     let mtl = run(&be, &g, &bound, dst, m * out_f);
     let names = be.dispatched_kernel_names();
-    for k in ["row_scale_f16", "linear_q4k_cmm"] {
+    for k in ["row_scale_f16", "linear_q4k_cmm64"] {
         assert!(
             names.contains(&k),
             "expected Metal kernel `{k}` to dispatch; saw {names:?}"

@@ -130,9 +130,11 @@ fn q4k_q5k_use_wide_headers_only_for_cooperative_prefill() {
     let moe = include_str!("../shaders/moe.metal");
     asserts_token_seq(moe, "CMM_KERNEL(linear_q4k_cmm, DEC16_Q4K_WIDE)");
     asserts_token_seq(moe, "CMM_KERNEL(linear_q5k_cmm, DEC16_Q5K_WIDE)");
+    asserts_token_seq(moe, "CMM64_KERNEL(linear_q4k_cmm64, DEC16_Q4K_WIDE)");
+    asserts_token_seq(moe, "CMM64_KERNEL(linear_q5k_cmm64, DEC16_Q5K_WIDE)");
     let compact = despace(moe);
-    assert_eq!(compact.matches("DEC16_Q4K_WIDE").count(), 1);
-    assert_eq!(compact.matches("DEC16_Q5K_WIDE").count(), 1);
+    assert_eq!(compact.matches("DEC16_Q4K_WIDE").count(), 2);
+    assert_eq!(compact.matches("DEC16_Q5K_WIDE").count(), 2);
 
     asserts_token_seq(moe, "GEMV_KERNEL(linear_q5k, DEC16_Q5K)");
     asserts_token_seq(moe, "RT_KERNEL(linear_q4k_rt, DEC16_Q4K)");
@@ -695,4 +697,14 @@ fn the_compiled_library_holds_the_kernels_read_from_the_sources() {
         .map(|s| s.to_string())
         .collect();
     assert_eq!(have, library_kernels());
+}
+
+#[test]
+fn wide_prefill_cmm64_uses_coalesced_64x64_tile() {
+    let moe = include_str!("../shaders/moe.metal");
+    asserts_token_seq(moe, "#define CMM64_KERNEL(NAME, DEC)");
+    asserts_token_seq(moe, "uint ib = 8u * (tid & 3u) + (lr1 >> 3);");
+    asserts_token_seq(moe, "CMM64_KERNEL(linear_q4k_cmm64, DEC16_Q4K_WIDE)");
+    asserts_token_seq(moe, "CMM64_KERNEL(linear_q5_0_cmm64, DEC16_Q5_0)");
+    asserts_token_seq(moe, "CMM64_KERNEL(linear_q6k_cmm64, DEC16_Q6K)");
 }
