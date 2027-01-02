@@ -1343,3 +1343,9 @@ fn hyper_mix_bound_matches_host() {
         "elementwise_norms.metal's altup_predict cache is no longer sized by HC_MAX"
     );
 }
+
+#[test]
+fn cmm64_min_rows_stays_above_split_k_and_partial_two_tile_band() {
+    assert_eq!(policy::CMM64_MIN_ROWS, 128);
+    const { assert!(policy::CMM64_MIN_ROWS > 64) };
+}

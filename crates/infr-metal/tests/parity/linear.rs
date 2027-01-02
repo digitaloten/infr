@@ -1838,8 +1838,8 @@ fn linear_q4k_gemm_matches_dequant_reference() {
     );
 }
 
-// out_f % 64 == 0 routes m=72 to single-pass `linear_*_cmm` (two full 32-row tiles + 8-row
-// partial) and m=40 to split-K `linear_*_cmm_ks` (one full 32-row tile + 8-row partial).
+// out_f % 64 == 0 routes m=72 to single-pass `linear_*_cmm` (below CMM64_MIN_ROWS=128) and
+// m=40 to split-K `linear_*_cmm_ks` (one full 32-row tile + 8-row partial).
 // Same f16-operand reference as the other GEMM tests.
 #[test]
 #[ignore = "requires a Metal GPU"]
@@ -2016,8 +2016,8 @@ fn check_large_activation_gemm_parity_cfg(
 #[test]
 #[ignore = "requires a Metal GPU"]
 fn linear_large_activations_cmm_parity() {
-    // m=72 stays above the m <= 64 split-K band and covers two full 32-row tiles plus an 8-row
-    // partial tile on `linear_q4k_cmm`.
+    // m=72 stays above the m <= 64 split-K band (and below CMM64_MIN_ROWS=128) and covers two
+    // full 32-row tiles plus an 8-row partial tile on `linear_q4k_cmm`.
     let (m, in_f, out_f) = (72usize, 256usize, 128usize);
     check_large_activation_gemm_parity(
         DType::Q4K,
@@ -2034,10 +2034,8 @@ fn linear_large_activations_cmm_parity() {
 #[ignore = "requires a Metal GPU"]
 fn cmm_scaled_row_flag_detects_each_simdgroup_and_clean_tile() {
     use infr_gguf::dequant::dequant_block;
-    // Five full 32-row tiles (m=160 stays above the m <= 64 split-K band): tiles 0..=3 each have
-    // a single loud row (> f16::MAX) in one distinct simdgroup (0..=3), so dropping any term from
-    // `sg_scaled[0] | sg_scaled[1] | sg_scaled[2] | sg_scaled[3]` fails; tile 4 has no loud rows
-    // and takes the direct full-tile `simdgroup_store` path.
+    // m=160 (above the split-K band) exercises scaled full 64-row tiles on `linear_q4k_cmm64`
+    // across multiple simdgroups plus a trailing partial tile (rows 128..159).
     let (m, in_f, out_f) = (160usize, 256usize, 128usize);
     let dtype = DType::Q4K;
     let wbytes = synth_q4k(out_f * in_f, 244);
@@ -2073,7 +2071,7 @@ fn cmm_scaled_row_flag_detects_each_simdgroup_and_clean_tile() {
     be.observe_dispatches(true);
     let mtl = run(&be, &g, &bound, dst, m * out_f);
     let names = be.dispatched_kernel_names();
-    for k in ["row_scale_f16", "linear_q4k_cmm"] {
+    for k in ["row_scale_f16", "linear_q4k_cmm64"] {
         assert!(
             names.contains(&k),
             "expected Metal kernel `{k}` to dispatch; saw {names:?}"
